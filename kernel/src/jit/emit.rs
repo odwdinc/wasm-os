@@ -329,15 +329,27 @@ impl<'a> CodeBuf<'a> {
         self.emit_mem_modrm(dst, base, offset);
     }
 
-    // Helper for memory addressing with displacement
+    // Helper for memory addressing with displacement.
+    //
+    // x86-64 special cases that require a SIB byte:
+    //   enc=4 (RSP / R12): ModRM rm=4 always means "SIB follows" — a plain
+    //                       [RSP+disp] would decode as [RAX+...] without it.
+    //   enc=5 (RBP / R13): ModRM rm=5 with mod=0 means [RIP+disp32], not
+    //                       [RBP], so offset==0 must be encoded as mod=1 disp8=0.
     fn emit_mem_modrm(&mut self, reg: Reg, base: Reg, offset: i32) {
-        if offset == 0 && base.enc() != 5 {
-            self.emit_u8(0x00 | (reg.enc() << 3) | base.enc());
+        let base_enc = base.enc();
+        // enc=4 (RSP/R12) always needs a SIB byte: [base+disp] = ModRM(rm=4) + SIB(0x24).
+        let needs_sib = base_enc == 4;
+        if offset == 0 && base_enc != 5 {
+            self.emit_u8(0x00 | (reg.enc() << 3) | base_enc);
+            if needs_sib { self.emit_u8(0x24); } // SIB: scale=0, no index, base=RSP/R12
         } else if offset >= -128 && offset <= 127 {
-            self.emit_u8(0x40 | (reg.enc() << 3) | base.enc());
+            self.emit_u8(0x40 | (reg.enc() << 3) | base_enc);
+            if needs_sib { self.emit_u8(0x24); }
             self.emit_u8(offset as u8);
         } else {
-            self.emit_u8(0x80 | (reg.enc() << 3) | base.enc());
+            self.emit_u8(0x80 | (reg.enc() << 3) | base_enc);
+            if needs_sib { self.emit_u8(0x24); }
             self.emit_i32(offset);
         }
     }
@@ -417,21 +429,120 @@ impl<'a> CodeBuf<'a> {
         }
     }
 
+    /// Overwrite one byte at `pos` in the buffer (for patching rel8 offsets).
+    pub fn patch_byte(&mut self, pos: usize, val: u8) {
+        if pos < self.buf.len() {
+            self.buf[pos] = val;
+        }
+    }
+
     // ── CMP ───────────────────────────────────────────────────────────────────
 
-    /// `cmp reg, 0`  (TEST reg, reg)
+    /// `test reg, reg`  (sets ZF if reg == 0)
     pub fn emit_test_rr(&mut self, reg: Reg) {
         self.emit_rex_rr(reg, reg);
         self.emit_u8(0x85);
         self.emit_modrm_rr(reg, reg);
     }
 
-    /// `cmp reg, imm32`
+    /// `cmp dst, src`  (64-bit comparison, sets flags)
+    pub fn emit_cmp_rr(&mut self, dst: Reg, src: Reg) {
+        self.emit_rex_rr(src, dst); // REX with reg=src, rm=dst
+        self.emit_u8(0x3B);         // CMP r64, r/m64
+        self.emit_modrm_rr(dst, src);
+    }
+
+    /// `cmp reg, imm32`  (64-bit compare with sign-extended imm32)
     pub fn emit_cmp_ri32(&mut self, reg: Reg, imm: i32) {
         if reg.needs_rex() { self.emit_u8(0x49); } else { self.emit_rex_w(); }
         self.emit_u8(0x81);
         self.emit_u8(0xF8 | reg.enc()); // ModRM: /7
         self.emit_i32(imm);
+    }
+
+    /// `and reg, imm32`  (64-bit AND with sign-extended imm32; use 0xFFFF_FFFFu32 as i32 for wrap)
+    pub fn emit_and_ri32(&mut self, reg: Reg, imm: i32) {
+        if reg.needs_rex() { self.emit_u8(0x49); } else { self.emit_rex_w(); }
+        self.emit_u8(0x81);
+        self.emit_u8(0xE0 | reg.enc()); // ModRM: /4 for AND
+        self.emit_i32(imm);
+    }
+
+    /// `movsxd dst64, src32`  (sign-extend 32-bit register to 64 bits)
+    pub fn emit_movsxd_r64_r32(&mut self, dst: Reg, src: Reg) {
+        self.emit_rex_rr(dst, src);
+        self.emit_u8(0x63); // MOVSXD r64, r/m32
+        self.emit_modrm_rr(dst, src);
+    }
+
+    /// `movsx dst64, src8`  (sign-extend 8-bit register to 64 bits)
+    pub fn emit_movsx_r64_r8(&mut self, dst: Reg, src: Reg) {
+        self.emit_rex_rr(dst, src);
+        self.emit_u8(0x0F);
+        self.emit_u8(0xBE); // MOVSX r64, r/m8
+        self.emit_modrm_rr(dst, src);
+    }
+
+    /// `movsx dst64, src16`  (sign-extend 16-bit register to 64 bits)
+    pub fn emit_movsx_r64_r16(&mut self, dst: Reg, src: Reg) {
+        self.emit_rex_rr(dst, src);
+        self.emit_u8(0x0F);
+        self.emit_u8(0xBF); // MOVSX r64, r/m16
+        self.emit_modrm_rr(dst, src);
+    }
+
+    /// `and rsp, -16`  (align RSP to 16-byte boundary, rounds down)
+    pub fn emit_and_rsp_align16(&mut self) {
+        self.emit_rex_w();
+        self.emit_u8(0x83);
+        self.emit_u8(0xE4); // ModRM: /4 rm=RSP
+        self.emit_u8(0xF0); // imm8 = -16 (0xF0)
+    }
+
+    /// `mov rax, imm64` then `add rax, imm32_offset`  — emit a 64-bit address + small offset.
+    /// Shorter than: two separate full-width moves.  Used to address fields in static structs.
+    pub fn emit_mov_ri64_and_offset(&mut self, dst: Reg, base: u64, offset_bytes: i32) {
+        self.emit_mov_ri64(dst, base);
+        if offset_bytes != 0 {
+            // add dst, imm8 or imm32
+            if dst.needs_rex() { self.emit_u8(0x49); } else { self.emit_rex_w(); }
+            if offset_bytes >= -128 && offset_bytes <= 127 {
+                self.emit_u8(0x83);
+                self.emit_u8(0xC0 | dst.enc()); // /0 = ADD r/m64, imm8
+                self.emit_u8(offset_bytes as u8);
+            } else {
+                self.emit_u8(0x81);
+                self.emit_u8(0xC0 | dst.enc());
+                self.emit_i32(offset_bytes);
+            }
+        }
+    }
+
+    /// Emit a 64-bit absolute load: `mov rax, [imm64]` (64-bit address in code).
+    /// Emits: `mov rax, imm64; mov rax, [rax]`
+    pub fn emit_load_abs64(&mut self, dst: Reg, addr: u64) {
+        self.emit_mov_ri64(Reg::Rax, addr);
+        // mov dst, [rax]
+        let rex = 0x48
+            | (if dst.needs_rex()  { 0x04 } else { 0 });
+        self.emit_u8(rex);
+        self.emit_u8(0x8B);
+        self.emit_u8(0x00 | (dst.enc() << 3) | Reg::Rax.enc()); // ModRM mod=0, dst, [rax]
+    }
+
+    /// Emit a 64-bit absolute store: `mov [imm64], src` via scratch RAX.
+    /// Emits: `push rax; mov rax, addr; mov [rax], src; pop rax`  (clobbers nothing if src≠rax)
+    /// For Sprint 4 use only (simple, not optimized).
+    pub fn emit_store_abs64_via_rax(&mut self, addr: u64, src: Reg) {
+        // Use R11 as scratch (caller-saved)
+        self.emit_mov_ri64(Reg::R11, addr);
+        self.emit_store_mem(src, Reg::R11, 0);
+    }
+
+    /// Emit a 64-bit absolute load into dst via R11 scratch.
+    pub fn emit_load_abs64_via_r11(&mut self, dst: Reg, addr: u64) {
+        self.emit_mov_ri64(Reg::R11, addr);
+        self.emit_load_mem(dst, Reg::R11, 0);
     }
 
     // ── CALL ─────────────────────────────────────────────────────────────────

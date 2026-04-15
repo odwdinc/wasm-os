@@ -95,7 +95,9 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // Must be after memory::init() (find_pte needs the phys_mem_offset) and
     // before scheduler::run() (JIT'd fn ptrs may be called from tasks).
     jit::make_jit_executable();
-    println!("jit: code buffer marked executable ({} KiB)", crate::jit::JIT_BUF_SIZE / 1024);
+    println!("jit: code buffer base={:#x} size={} KiB",
+        crate::jit::jit_buf_base(),
+        crate::jit::JIT_BUF_SIZE / 1024);
     // Calibrate RDTSC against one PIT tick for sub-ms uptime_ms() accuracy.
     drivers::pit::calibrate_tsc();
     println!("pit: TSC calibrated ({} MHz)", drivers::pit::tsc_mhz());

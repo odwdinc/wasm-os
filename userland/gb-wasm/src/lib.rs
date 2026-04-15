@@ -1,21 +1,14 @@
 #![no_std]
 extern crate alloc;
-
+mod debug;
 use alloc::vec::Vec;
 use alloc::vec;
 use alloc::boxed::Box;
-
+use alloc::string::String;
 use rgy::{Config, Key, Stream, VRAM_HEIGHT, VRAM_WIDTH};
-
-// ── Global allocator ──────────────────────────────────────────────────────────
-#[global_allocator]
-static ALLOC: wee_alloc::WeeAlloc = wee_alloc::WeeAlloc::INIT;
-
-// ── Panic handler ─────────────────────────────────────────────────────────────
-#[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! {
-    core::arch::wasm32::unreachable()
-}
+use crate::debug::Debugger;
+use core::panic::PanicInfo;
+use core::fmt::Write;
 
 // ── Host function imports ─────────────────────────────────────────────────────
 extern "C" {
@@ -40,6 +33,72 @@ macro_rules! dbg_int {
     };
 }
 
+// ── Global allocator ──────────────────────────────────────────────────────────
+#[global_allocator]
+static ALLOC: wee_alloc::WeeAlloc = wee_alloc::WeeAlloc::INIT;
+
+// ── Panic handler ─────────────────────────────────────────────────────────────
+#[panic_handler]
+fn panic(info: &PanicInfo) -> ! {
+    dbg_print!("!!! PANIC !!!\n");
+    
+    if let Some(loc) = info.location() {
+        dbg_print!("  Location: ");
+        dbg_print!(loc.file());
+        dbg_print!(":");
+        unsafe { print_int(loc.line() as i32); }
+        dbg_print!(":");
+        unsafe { print_int(loc.column() as i32); }
+        dbg_print!("\n");
+        
+        // Specific check for wee_alloc allocation failure
+        if loc.file().contains("alloc.rs") && loc.line() == 573 {
+            dbg_print!("  >>> This is a wee_alloc allocation failure! <<<\n");
+            dbg_print!("  Possible causes:\n");
+            dbg_print!("    1. Out of memory (WASM memory limit exceeded)\n");
+            dbg_print!("    2. Requested allocation size is too large\n");
+            dbg_print!("    3. Memory fragmentation\n");
+            dbg_print!("    4. Double free or memory corruption\n");
+        }
+    }
+    
+    dbg_print!("  Message: ");
+    
+    // Check payload for specific types first
+    let payload = info.payload();
+    if let Some(layout) = payload.downcast_ref::<core::alloc::Layout>() {
+        dbg_print!("Out of memory! Requested size: ");
+        unsafe { print_int(layout.size() as i32); }
+        dbg_print!(" bytes, align: ");
+        unsafe { print_int(layout.align() as i32); }
+    } else if let Some(s) = payload.downcast_ref::<&str>() {
+        dbg_print!(s);
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        dbg_print!(s.as_str());
+    } else {
+        // Try to get as string from PanicMessage
+        if let Some(msg_str) = info.message().as_str() {
+            dbg_print!(msg_str);
+        } else {
+            dbg_print!("(formatted message - cannot display without fmt)");
+        }
+    }
+    
+    dbg_print!("\n");
+    dbg_print!("  Aborting...\n");
+    core::arch::wasm32::unreachable()
+}
+
+// Simple writer for formatting
+struct DbgWriter;
+
+impl core::fmt::Write for DbgWriter {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        dbg_print!(s);
+        Ok(())
+    }
+}
+
 struct Hardware {
     display: Vec<Vec<u32>>,
 }
@@ -61,9 +120,11 @@ impl rgy::Hardware for Hardware {
         for (x, col) in buffer.iter().enumerate() {
             self.display[x][y] = *col;
         }
-        // unsafe {
-        //     fb_blit(self.display.as_ptr() as i32, VRAM_HEIGHT.try_into().unwrap(), VRAM_WIDTH.try_into().unwrap());
-        // }
+        if y == 0 {
+            unsafe {
+                fb_blit(self.display.as_ptr() as i32, VRAM_HEIGHT.try_into().unwrap(), VRAM_WIDTH.try_into().unwrap());
+            }
+        }
     }
 
     fn joypad_pressed(&mut self, key: Key) -> bool {
@@ -92,10 +153,9 @@ impl rgy::Hardware for Hardware {
 
     fn sched(&mut self) -> bool {
         // `true` to continue, `false` to stop the emulator.
-        dbg_print!("[gb] It's running!\n");
         // Yield to the cooperative scheduler so the shell and network stack
         // stay responsive between frames.
-        // unsafe { sleep_ms(0); }
+        unsafe { sleep_ms(0); }
         true
     }
 
@@ -110,7 +170,7 @@ impl rgy::Hardware for Hardware {
 }
 
 // ── ROM loading ───────────────────────────────────────────────────────────────
-fn load_rom( name: &[u8]) -> Option<(Vec<u8>)> {
+fn load_rom( name: &[u8]) -> Option<Vec<u8>> {
     let size = unsafe {
         fs_size(name.as_ptr() as i32, name.len() as i32)
     };
@@ -159,5 +219,6 @@ pub extern "C" fn main(){
     // // Create the hardware instance.
     let hw = Hardware::new();
     dbg_print!("[gb] running\n");
-    rgy::run(cfg, &rom, hw);
+    // rgy::run(cfg, &rom, hw);
+    rgy::run_debug(cfg, &rom, hw, Debugger::new());
 }

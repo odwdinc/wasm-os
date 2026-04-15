@@ -44,6 +44,16 @@
 
 pub mod emit;
 pub mod compile;
+
+// ── Sprint 4 runtime tables ───────────────────────────────────────────────────
+//
+// JIT_FN_TABLE: absolute-function-index → JIT function pointer (as usize, 0 = not compiled).
+// Populated by `compile_jit` after all functions are compiled.
+// JIT code indexes this at runtime for JIT→JIT calls so that recursive functions
+// work correctly (the table is fully populated before any JIT'd function runs).
+pub const JIT_TABLE_SIZE: usize = 512; // must equal MAX_FUNCS
+pub static mut JIT_FN_TABLE: [usize; JIT_TABLE_SIZE] = [0usize; JIT_TABLE_SIZE];
+
 // ── JIT code buffer ───────────────────────────────────────────────────────────
 
 /// Total size of the JIT code buffer in bytes.
@@ -104,6 +114,11 @@ pub fn jit_alloc(len: usize) -> Option<*mut u8> {
 /// How many bytes have been emitted so far.
 pub fn jit_used() -> usize {
     unsafe { JIT_FILL }
+}
+
+/// Base virtual address of the JIT code buffer.
+pub fn jit_buf_base() -> usize {
+    unsafe { JIT_BUF.0.as_ptr() as usize }
 }
 
 /// Reset the fill cursor to zero (invalidates all previously emitted code).

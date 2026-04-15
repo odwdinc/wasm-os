@@ -86,21 +86,21 @@ ms/frame drops measurably (target: <600ms). Opcode counter validates throughput 
 **Goal:** JIT handles all control flow nes.wasm uses. NES CPU/PPU emulation can run JIT'd.
 
 ### Deliverables:
-* [ ] **Two-pass compiler** — pass 1: reuse `pre_scan_body_jumps` jump-table data already built at instantiation to resolve all `block`/`loop`/`if` → `end`/`else` PC pairs. Pass 2: emit x86, patching forward `rel32` references with `CodeBuf::patch_rel32`.
-* [ ] **`block`** → record end label position; `br 0` inside → `jmp end_label`
-* [ ] **`loop`** → record start label; `br 0` inside → `jmp start_label`
-* [ ] **`if` / `else` / `end`** → pop condition, `test rax, rax` + `jz else_or_end_label`
-* [ ] **`br N`** → unwind N control frames, `jmp` to target label
-* [ ] **`br_if N`** → `pop rcx; test rcx, rcx; jnz target`
-* [ ] **`br_table`** → emit a jump table in the code buffer: `cmp i, count; cmovae i, count; jmp [rip + table + i*8]`
-* [ ] **`select`** → `pop cond; pop b; pop a; test cond,cond; cmovz a, b; push a`
-* [ ] **`call` between JIT functions** → `call [jit_fn_ptr]` direct
-* [ ] **`call` to host fn** → emit `mov rdi, mem_base; mov rsi, globals_base; mov rdx, host_fn_ptr; call rdx` — marshal vstack in/out around host call
-* [ ] **Type conversion opcodes** (required by nes.wasm):
+* [x] **Two-pass compiler** — single-pass with forward-patch list per ctrl frame; `CodeBuf::patch_rel32` resolves all `block`/`loop`/`if` → `end`/`else` targets at OP_END/OP_ELSE.
+* [x] **`block`** → record end label position; `br 0` inside → `jmp end_label`
+* [x] **`loop`** → record start label; `br 0` inside → `jmp start_label`
+* [x] **`if` / `else` / `end`** → pop condition, `test rax, rax` + `jz else_or_end_label`
+* [x] **`br N`** → unwind N control frames, `jmp` to target label
+* [x] **`br_if N`** → `pop rcx; test rcx, rcx; jnz target`
+* [x] **`br_table`** → chain of `cmp`/`je rel32` per entry (correct; not a hardware jump table)
+* [x] **`select`** → `pop cond; pop b; pop a; test cond,cond; cmovz a, b; push a`
+* [x] **`call` between JIT functions** → load fn ptr from `JIT_FN_TABLE[idx]` at runtime; `call rax`; supports self-recursion and forward refs
+* [x] **`call` to host fn** → marshal args into `JIT_HOST_VSTACK`, call `jit_call_host` trampoline, check `JIT_HOST_STATUS`/`JIT_YIELDED`
+* [x] **Type conversion opcodes** (required by nes.wasm):
   - `i32.wrap_i64` → `and rax, 0xFFFFFFFF`
   - `i64.extend_i32_s` → `movsxd rax, eax`
   - `i64.extend_i32_u` → `mov eax, eax` (zero-extends implicitly)
-* [ ] **Sign-extension opcodes** (required by nes.wasm):
+* [x] **Sign-extension opcodes** (required by nes.wasm):
   - `i32.extend8_s` → `movsx eax, al`
   - `i32.extend16_s` → `movsx eax, ax`
   - `i64.extend8_s` / `i64.extend16_s` / `i64.extend32_s` → `movsx rax, al/ax/eax`
@@ -113,18 +113,13 @@ nes.wasm functions compile via JIT. First JIT-driven NES frame completes. Target
 **Goal:** All opcodes that nes.wasm emits are handled by JIT. Zero interpreter fallback on hot path.
 
 ### Deliverables:
-* [ ] **Memory loads** — `i32.load`, `i32.load8_u`, `i32.load8_s`, `i32.load16_u`, `i32.load16_s`, `i64.load`, all narrow i64 loads → emit bounds check (`cmp ea, mem_pages*65536; jae trap`) + `movzx`/`movsx`/`mov` from `[R15 + ea]`
-* [ ] **Memory stores** — `i32.store`, `i32.store8`, `i32.store16`, `i64.store`, narrow i64 stores → bounds check + `mov [R15 + ea], ...`
-* [ ] **Float load/store** — `f32.load` (0x2A), `f64.load` (0x2B), `f32.store` (0x38), `f64.store` (0x39) — treat as opaque bit patterns (`i32`/`i64`); same emit as integer loads/stores of the same width. nes.wasm does not perform float arithmetic but the opcodes appear in wee_alloc.
-* [ ] **`memory.size`** → `push current_pages` (load from instance state)
-* [ ] **`memory.grow`** → call a host-side helper that attempts to extend `current_pages`; pushes new page count or -1. Required: `wee_alloc` inside nes.wasm calls this at startup.
-* [ ] **Globals** — `global.get N` / `global.set N` → load/store `[R14 + N*8]`
-* [ ] **Remaining i32 ops** — `i32.eqz`, `i32.eq`, `i32.ne`, `i32.lt_s/u`, `i32.gt_s/u`, `i32.ge_s/u`, `i32.le_s/u`, `i32.clz` (`lzcnt`), `i32.ctz` (`tzcnt`), `i32.popcnt`, `i32.div_s/u`, `i32.rem_s/u`
-* [ ] **i64 arithmetic** (entire group — missing from earlier sprints):
-  - `i64.add/sub/mul/and/or/xor/shl/shr_u/shr_s/rotl/rotr`
-  - `i64.eqz/eq/ne/lt_s/u/gt_s/u/ge_s/u/le_s/u`
-  - `i64.clz/ctz/popcnt`
-  - `i64.div_s/u`, `i64.rem_s/u`
+* [x] **Memory loads** — all i32/i64 loads (including all narrow sign/zero-extend variants) + f32/f64 loads as opaque bit patterns. Bounds-checked via `JIT_MEM_LEN` static; trap on out-of-bounds.
+* [x] **Memory stores** — all i32/i64 stores (including narrow) + f32/f64 stores. Same bounds check.
+* [x] **`memory.size`** → load `JIT_CURRENT_PAGES`, push.
+* [x] **`memory.grow`** → `jit_memory_grow` trampoline; updates `JIT_CURRENT_PAGES` + `JIT_MEM_LEN`; interpreter `memory.grow` handler also keeps statics in sync.
+* [x] **Globals** — `global.get N` / `global.set N` → `[R14 + N*8]` (landed in Sprint 4).
+* [x] **Remaining i32 ops** — all comparisons, clz/ctz/popcnt, div/rem (landed in Sprint 4).
+* [x] **i64 arithmetic** — full group (landed in Sprint 4).
 * [ ] **`call_indirect`** → emit table bounds check + type-signature check + `call [table + idx*8]`
 * [ ] **Fallback audit** — add a `static mut JIT_MISS_COUNT: u64` incremented whenever the interpreter is entered for a function that was expected to be JIT'd. Print at frame report. Target: zero misses during NES run.
 

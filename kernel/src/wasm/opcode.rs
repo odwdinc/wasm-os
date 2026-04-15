@@ -83,6 +83,11 @@ pub const OP_I64_SHR_S:     u8 = 0x87;
 pub const OP_I64_SHR_U:     u8 = 0x88;
 pub const OP_I64_ROTL:      u8 = 0x89;
 pub const OP_I64_ROTR:      u8 = 0x8A;
+// float loads/stores — treated as opaque bit patterns (i32/i64 width)
+pub const OP_F32_LOAD:  u8 = 0x2A;
+pub const OP_F64_LOAD:  u8 = 0x2B;
+pub const OP_F32_STORE: u8 = 0x38;
+pub const OP_F64_STORE: u8 = 0x39;
 // narrow loads
 pub const OP_I32_LOAD8_S:  u8 = 0x2C;
 pub const OP_I32_LOAD16_S: u8 = 0x2E;

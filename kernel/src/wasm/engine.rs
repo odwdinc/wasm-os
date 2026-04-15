@@ -64,7 +64,7 @@ pub fn take_pending_sleep_ms() -> u32 {
 // ── Capacity limits ───────────────────────────────────────────────────────────
 
 /// Maximum WASM pages (64 KiB each) any module may request.
-pub const MAX_MEM_PAGES: u32  = 32;
+pub const MAX_MEM_PAGES: u32  = 64;
 /// Maximum simultaneously live instances.
 pub const MAX_INSTANCES: usize = 4;
 const PAGE_SIZE: usize = 65536;

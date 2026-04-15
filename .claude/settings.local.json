@@ -12,5 +12,6 @@
       "Bash(curl:*)",
       "Bash(wat2wasm /work/userland/arith/arith.wat -o /work/userland/arith/arith.wasm)"
     ]
-  }
+  },
+  "outputStyle": "default"
 }

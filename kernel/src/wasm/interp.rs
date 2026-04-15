@@ -42,7 +42,7 @@ pub const MAX_TABLE:      usize = 512;
 const NULL_FUNC: u32 = u32::MAX; // sentinel for an uninitialised table entry
 
 /// Maximum total block/loop/if nesting depth across all live call frames.
-pub const MAX_CTRL_DEPTH: usize = 128;
+pub const MAX_CTRL_DEPTH: usize = 1024;
 /// Depth of the value stack (`i64` entries).
 pub const STACK_DEPTH:    usize = 256;
 /// Maximum call-stack depth (number of simultaneously live call frames).
@@ -93,6 +93,12 @@ pub static mut OPCODE_COUNT: u64 = 0;
 /// Per-function call counts indexed by absolute function index.
 /// Incremented on every `call` and `call_indirect` dispatch.
 pub static mut FUNC_CALL_COUNT: [u32; MAX_FUNCS] = [0u32; MAX_FUNCS];
+
+/// Last JIT function index invoked from the interpreter's JIT fast-path.
+/// Used by the exception handler to print context on a JIT crash.
+pub static mut LAST_JIT_CALLEE: usize = 0;
+/// Locals pointer (RDX) passed to the last interpreter→JIT call.
+pub static mut LAST_JIT_LOCALS: usize = 0;
 
 /// Signature for a kernel host function callable from WASM.
 ///
@@ -446,41 +452,117 @@ impl<'a> Interpreter<'a> {
     pub fn compile_jit(&mut self) {
         #[cfg(feature = "kernel_jit")]
         {
-            use crate::jit::compile::jit_compile_body;
+            use crate::jit::compile::{jit_compile_body, CallTarget, JIT_YIELDED};
             use crate::jit::emit::CodeBuf;
+
+            // Build the call-target table.  This gives the JIT compiler everything it
+            // needs to emit direct host calls and indirect JIT→JIT calls.
+            let mut targets = [CallTarget {
+                fn_ptr: 0, n_params: 0, n_results: 0, is_host: false, may_yield: false,
+            }; MAX_FUNCS];
+
+            // Host imports: fill from host_fns table.
+            for i in 0..self.import_count {
+                if let Some(hf) = self.host_fns[i] {
+                    let type_idx   = self.all_func_types[i];
+                    let n_p = if type_idx < self.type_count { self.type_param_counts[type_idx]  } else { 0 };
+                    let n_r = if type_idx < self.type_count { self.type_result_counts[type_idx] } else { 0 };
+                    targets[i] = CallTarget {
+                        fn_ptr:   hf as usize,
+                        n_params:  n_p,
+                        n_results: n_r,
+                        is_host:   true,
+                        // Mark sleep_ms and yield as yield-capable so callers can check.
+                        // We don't try to identify them by pointer here; instead, the JIT
+                        // code always emits yield-check after host calls (jit_call_host
+                        // sets JIT_YIELDED on Err(Yielded)).
+                        may_yield: true,
+                    };
+                }
+            }
+
+            // Defined functions: JIT fn pointers filled in after compilation.
+            for bi in 0..self.body_count {
+                let abs_idx  = self.import_count + bi;
+                let type_idx = self.func_type_indices[bi];
+                let n_p = if type_idx < self.type_count { self.type_param_counts[type_idx]  } else { 0 };
+                let n_r = if type_idx < self.type_count { self.type_result_counts[type_idx] } else { 0 };
+                targets[abs_idx] = CallTarget {
+                    fn_ptr: 0, // filled below after compilation
+                    n_params: n_p, n_results: n_r,
+                    is_host: false, may_yield: false,
+                };
+            }
 
             // Compile into a stack-allocated scratch buffer, then copy only the
             // used bytes into the JIT pool to avoid wasting space on failures.
-            const MAX_FN_BYTES: usize = 4096;
+            const MAX_FN_BYTES: usize = 65536;
             let mut tmp = [0u8; MAX_FN_BYTES];
 
-            for bi in 0..self.body_count {
-                let abs_idx  = self.import_count + bi;
-                let body     = self.bodies[bi];
-                let type_idx = self.func_type_indices[bi];
+            let mem_len = self.current_pages as usize * 65536;
 
-                let n_params  = if type_idx < self.type_count { self.type_param_counts[type_idx]  } else { 0 };
-                let n_results = if type_idx < self.type_count { self.type_result_counts[type_idx] } else { 0 };
-                let total_locals = n_params + self.local_counts[bi];
+            // Initialise memory statics so JIT-emitted bounds checks and
+            // memory.size/grow use the correct values at runtime.
+            unsafe {
+                crate::jit::compile::JIT_MEM_LEN       = mem_len;
+                crate::jit::compile::JIT_CURRENT_PAGES = self.current_pages as u64;
+                crate::jit::compile::JIT_MAX_PAGES     = self.max_pages as u64;
+            }
 
-                tmp[..].fill(0);
-                let mut buf = CodeBuf::new(&mut tmp);
+            // Multi-pass: loop until no new functions compile.  Each pass lets
+            // functions that call forward-referenced callees retry once those
+            // callees compiled in a previous pass.
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for bi in 0..self.body_count {
+                    let abs_idx = self.import_count + bi;
+                    if self.jit_fns[abs_idx].is_some() { continue; } // already compiled
 
-                if !jit_compile_body(body, total_locals, n_results, &mut buf) {
-                    continue; // unsupported opcode — interpreter fallback
-                }
+                    let body      = self.bodies[bi];
+                    let n_params  = targets[abs_idx].n_params;
+                    let n_results = targets[abs_idx].n_results;
+                    let n_declared = self.local_counts[bi];
 
-                let code_size = buf.len();
-                if code_size == 0 { continue; }
+                    tmp[..].fill(0);
+                    let mut buf = CodeBuf::new(&mut tmp);
 
-                let Some(dst) = crate::jit::jit_alloc(code_size) else {
-                    crate::println!("[jit] buffer exhausted at func {}", abs_idx);
-                    break;
-                };
-                unsafe {
-                    core::ptr::copy_nonoverlapping(tmp.as_ptr(), dst, code_size);
-                    let fn_ptr: JitFn = core::mem::transmute(dst);
-                    self.jit_fns[abs_idx] = Some(fn_ptr);
+                    let ok = jit_compile_body(
+                        body, n_params, n_declared, n_results,
+                        &targets[..self.import_count + self.body_count],
+                        self.import_count,
+                        mem_len,
+                        abs_idx,
+                        &mut buf,
+                    );
+                    if !ok { continue; }
+
+                    let code_size = buf.len();
+                    if code_size == 0 { continue; }
+                    // Reject functions that exactly filled the scratch buffer —
+                    // CodeBuf silently drops writes when full, so the epilogue
+                    // (ret) may have been lost, causing fall-through into the
+                    // next function's code.
+                    if code_size == MAX_FN_BYTES {
+                        crate::println!("[jit] fn abs={} body={} TRUNCATED at {} bytes — rejecting",
+                            abs_idx, bi, MAX_FN_BYTES);
+                        continue;
+                    }
+
+                    let Some(dst) = crate::jit::jit_alloc(code_size) else {
+                        crate::println!("[jit] buffer exhausted at func {}", abs_idx);
+                        break;
+                    };
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(tmp.as_ptr(), dst, code_size);
+                        let fn_ptr: JitFn = core::mem::transmute(dst);
+                        self.jit_fns[abs_idx] = Some(fn_ptr);
+                        crate::jit::JIT_FN_TABLE[abs_idx] = dst as usize;
+                        targets[abs_idx].fn_ptr = dst as usize;
+                        // crate::println!("[jit] fn abs={} body={} @ 0x{:x} sz={}",
+                            // abs_idx, bi, dst as usize, code_size);
+                    }
+                    changed = true;
                 }
             }
 
@@ -488,6 +570,27 @@ impl<'a> Interpreter<'a> {
                 .iter().filter(|f| f.is_some()).count();
             crate::println!("[jit] compiled {}/{} functions ({} bytes used)",
                 compiled, self.body_count, crate::jit::jit_used());
+            // Print rejection breakdown.
+            unsafe {
+                use crate::jit::compile::*;
+                if JIT_REJECT_MULTIRET > 0 {
+                    crate::println!("[jit] reject multiret={}",  JIT_REJECT_MULTIRET);
+                }
+                if JIT_REJECT_CALL_INDIRECT > 0 {
+                    crate::println!("[jit] reject call_indirect={}", JIT_REJECT_CALL_INDIRECT);
+                }
+                if JIT_REJECT_FWD_CALL > 0 {
+                    crate::println!("[jit] reject fwd_call={}", JIT_REJECT_FWD_CALL);
+                }
+                let ops = &JIT_REJECT_OPS;
+                if ops.iter().any(|&c| c > 0) {
+                    crate::print!("[jit] reject opcodes:");
+                    for (op, &count) in ops.iter().enumerate() {
+                        if count > 0 { crate::print!(" 0x{:02X}({})", op, count); }
+                    }
+                    crate::println!("");
+                }
+            }
         }
     }
 
@@ -1080,6 +1183,11 @@ impl<'a> Interpreter<'a> {
                         self.mem[old_bytes..new_bytes].fill(0);
                         self.current_pages = old + delta;
                         active_mem = self.current_pages as usize * PAGE_SIZE; // update cache
+                        #[cfg(feature = "kernel_jit")]
+                        unsafe {
+                            crate::jit::compile::JIT_CURRENT_PAGES = self.current_pages as u64;
+                            crate::jit::compile::JIT_MEM_LEN       = active_mem;
+                        }
                         self.v_push(old as i64)?;
                     } else {
                         self.v_push(-1i64)?;
@@ -1457,6 +1565,11 @@ impl<'a> Interpreter<'a> {
                                 locals[i] = self.v_pop()?;
                             }
 
+                            // Record the last interp→JIT call so we can see it in crash output.
+                            unsafe {
+                                crate::wasm::interp::LAST_JIT_CALLEE    = callee;
+                                crate::wasm::interp::LAST_JIT_LOCALS    = locals.as_mut_ptr() as usize;
+                            }
                             let jit_result = unsafe {
                                 jit_fn(
                                     self.mem.as_mut_ptr(),
@@ -1479,6 +1592,15 @@ impl<'a> Interpreter<'a> {
                                             callee, jit_result, sr
                                         );
                                     }
+                                }
+                            }
+
+                            // Check if the JIT function propagated a yield.
+                            #[cfg(feature = "kernel_jit")]
+                            unsafe {
+                                if crate::jit::compile::JIT_YIELDED {
+                                    crate::jit::compile::JIT_YIELDED = false;
+                                    return Err(InterpError::Yielded);
                                 }
                             }
 
@@ -1527,6 +1649,60 @@ impl<'a> Interpreter<'a> {
                         self.push_frame(callee_body)?;
                     }
                     continue 'outer;
+                }
+
+                // ── 0xFC — miscellaneous extended opcodes ────────────────────
+                0xFC => {
+                    let (sub, n) = read_u32_leb128(&body[pc..])
+                        .ok_or(InterpError::MalformedCode)?;
+                    pc += n;
+                    match sub {
+                        // i32/i64.trunc_sat_f32/f64 (0–7): treat float bits as
+                        // integer — just leave TOS as-is (we store all values as i64).
+                        0..=7 => { /* no-op: value already on stack */ }
+
+                        // memory.init (8): not supported — trap.
+                        8 => {
+                            pc += skip_leb128(body, pc).unwrap_or(0); // data idx
+                            pc += 1;                                   // mem 0x00
+                            return Err(InterpError::UnknownOpcode(0xFC));
+                        }
+                        // data.drop (9): no-op (no passive segments tracked).
+                        9 => {
+                            pc += skip_leb128(body, pc).unwrap_or(0); // data idx
+                        }
+                        // memory.copy (10): memmove within linear memory.
+                        // Stack: [dst: i32, src: i32, count: i32] (TOS = count)
+                        10 => {
+                            pc += 1; // dst mem index (0x00)
+                            pc += 1; // src mem index (0x00)
+                            let count = self.v_pop()? as u32 as usize;
+                            let src   = self.v_pop()? as u32 as usize;
+                            let dst   = self.v_pop()? as u32 as usize;
+                            if src.saturating_add(count) > active_mem
+                                || dst.saturating_add(count) > active_mem
+                            {
+                                return Err(InterpError::MemOutOfBounds);
+                            }
+                            self.mem.copy_within(src..src + count, dst);
+                        }
+                        // memory.fill (11): memset within linear memory.
+                        // Stack: [dst: i32, val: i32, count: i32] (TOS = count)
+                        11 => {
+                            pc += 1; // mem index (0x00)
+                            let count = self.v_pop()? as u32 as usize;
+                            let val   = self.v_pop()? as u8;
+                            let dst   = self.v_pop()? as u32 as usize;
+                            if dst.saturating_add(count) > active_mem {
+                                return Err(InterpError::MemOutOfBounds);
+                            }
+                            self.mem[dst..dst + count].fill(val);
+                        }
+                        _ => {
+                            crate::println!("[wasm] unknown 0xFC sub-opcode: {}", sub);
+                            return Err(InterpError::UnknownOpcode(0xFC));
+                        }
+                    }
                 }
 
                 other => {

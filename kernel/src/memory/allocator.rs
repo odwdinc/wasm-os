@@ -10,7 +10,7 @@
 
 use core::alloc::{GlobalAlloc, Layout};
 
-const HEAP_SIZE: usize = 8 * 1024 * 1024; // 8 MiB
+const HEAP_SIZE: usize = 20 * 1024 * 1024; // 20 MiB
 
 #[repr(C, align(16))]
 struct HeapBuf([u8; HEAP_SIZE]);
