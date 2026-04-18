@@ -1,5 +1,18 @@
+#![no_std]
+extern crate alloc;
+
 use alloc::string::String;
 use alloc::vec::Vec;
+use alloc::vec;
+use alloc::format;
+use crate::alloc::string::ToString;
+
+
+// ── Panic handler ─────────────────────────────────────────────────────────────
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    core::arch::wasm32::unreachable()
+}
 
 // ---------------- Tokenizer & Parsing ----------------
 #[derive(Debug, Copy, Clone)]
@@ -1537,86 +1550,184 @@ fn compress_locals(locals: &[Local]) -> Vec<(u32, ValType)> {
     groups
 }
 
-// ---------------- Run function ----------------
-pub fn run(argv: &[&str]) {
-    if argv.is_empty() {
-        crate::println!("usage: asm <name>.wat");
-        return;
-    }
+// ── Global allocator ──────────────────────────────────────────────────────────
+#[global_allocator]
+static ALLOC: wee_alloc::WeeAlloc = wee_alloc::WeeAlloc::INIT;
 
-    let name = argv[0];
+// ── Host function imports ─────────────────────────────────────────────────────
+extern "C" {
+    fn fs_read(name_ptr: i32, name_len: i32, buf_ptr: i32, buf_cap: i32) -> i32;
+    fn fs_write(name_ptr: i32, name_len: i32, buf_ptr: i32, buf_len: i32) -> i32;
+    fn print(ptr: i32, len: i32);
+    fn args_get(buf_ptr: i32, buf_cap: i32) -> i32;
+}
+
+macro_rules! dbg_print {
+    ($s:expr) => {
+        unsafe { print($s.as_ptr() as i32, $s.len() as i32); }
+    };
+    ($($arg:tt)*) => {
+        unsafe { 
+            let s = format!($($arg)*);
+            print(s.as_ptr() as i32, s.len() as i32);
+        }
+    };
+}
+
+// Helper function to read a file using the external call
+fn read_file_via_external(name: &str) -> Option<Vec<u8>> {
+    // Allocate buffer (you might need to adjust size or implement retry logic)
+    let mut buffer = vec![0u8; 4096]; // Start with 4KB
+    
+    unsafe {
+        let result = fs_read(
+            name.as_ptr() as i32,
+            name.len() as i32,
+            buffer.as_mut_ptr() as i32,
+            buffer.len() as i32
+        );
+        
+        if result < 0 {
+            None // Error reading file
+        } else if result as usize <= buffer.len() {
+            buffer.truncate(result as usize);
+            Some(buffer)
+        } else {
+            // Buffer was too small, result contains needed size
+            let needed_size = result as usize;
+            let mut bigger_buffer = vec![0u8; needed_size];
+            let result2 = fs_read(
+                name.as_ptr() as i32,
+                name.len() as i32,
+                bigger_buffer.as_mut_ptr() as i32,
+                bigger_buffer.len() as i32
+            );
+            
+            if result2 < 0 {
+                None
+            } else {
+                bigger_buffer.truncate(result2 as usize);
+                Some(bigger_buffer)
+            }
+        }
+    }
+}
+
+// Write file using external call
+fn write_file_via_external(name: &str, data: &[u8]) -> bool {
+    unsafe {
+        let result = fs_write(
+            name.as_ptr() as i32,
+            name.len() as i32,
+            data.as_ptr() as i32,
+            data.len() as i32
+        );
+        
+        result >= 0 // Return true if write succeeded
+    }
+}
+
+// Get command-line arguments
+fn get_args() -> Vec<String> {
+    unsafe {
+        // First call to get total size needed
+        let needed_size = args_get(0 as i32, 0 as i32);
+
+        if needed_size <= 0 {
+            return Vec::new();
+        }
+        
+        // Allocate buffer of needed size
+        let mut buffer = vec![0u8; needed_size as usize];
+        let result = args_get(
+            buffer.as_mut_ptr() as i32,
+            buffer.len() as i32
+        );
+        
+        if result <= 0 {
+            return Vec::new();
+        }        
+        // Parse the buffer into arguments
+        // Format is: arg1\0arg2\0arg3\0\0
+        let mut args = Vec::new();
+        let mut start = 0;
+        
+        for i in 0..result as usize {
+            if buffer[i] == 0 {
+                if start < i {
+                    let arg = core::str::from_utf8(&buffer[start..i])
+                        .unwrap_or("")
+                        .to_string();
+                    args.push(arg);
+                    start = i + 1;
+                } else {
+                    start = i + 1;
+                }
+            }
+        }
+        
+        args
+    }
+}
+
+// ---------------- Run function ----------------
+#[no_mangle]
+pub extern "C" fn main() {
+
+    let args = get_args();
+
+    if args.is_empty() {
+        dbg_print!("usage: asm <name>.wat\n");
+        return;
+
+    }
+    let name = &args[0];
 
     if !is_wat_file(name) {
-        crate::println!("asm: {}: expected .wat file", name);
+        dbg_print!("asm: {}: expected .wat file\n", name);
         return;
     }
 
-    let fat_path  = resolve_fat_path(name);
     let wasm_name = wat_to_wasm_name(name);
-    let wasm_path = resolve_fat_path(&wasm_name);
+    let wasm_path = &wasm_name;
 
-    let data = match crate::fs::fat::fat_read_path(&fat_path) {
-        None    => { crate::println!("asm: {}: no such file", name); return; }
+    let data = match read_file_via_external(&name) {
+        None    => { dbg_print!("asm: {}: no such file\n", name); return; }
         Some(d) => d,
     };
 
     let wat_source = match core::str::from_utf8(&data) {
         Ok(s)  => s,
-        Err(_) => { crate::println!("asm: {}: invalid utf-8", name); return; }
+        Err(_) => { dbg_print!("asm: {}: invalid utf-8\n", name); return; }
     };
 
-    crate::print!("{}", wat_source);
-    if !wat_source.ends_with('\n') { crate::println!(); }
+    dbg_print!("{}", wat_source);
+    if !wat_source.ends_with('\n') { dbg_print!("\n"); }
 
-    crate::println!("asm: parsing WAT source");
+    dbg_print!("asm: parsing WAT source\n");
     let mut parser = Parser::new(wat_source);
 
-    crate::println!("asm: parsing module");
+    dbg_print!("asm: parsing module\n");
     let module = parser.parse_module();
 
-    crate::println!(
-        "asm: {} type(s), {} import(s), {} func(s), {} memory, {} export(s), {} data seg(s)",
+    dbg_print!(
+        "asm: {} type(s), {} import(s), {} func(s), {} memory, {} export(s), {} data seg(s)\n",
         module.types.len(), module.imports.len(), module.funcs.len(),
         module.memories.len(), module.exports.len(), module.data.len()
     );
 
-    crate::println!("asm: emitting WASM binary");
+    dbg_print!("asm: emitting WASM binary\n");
     let mut emitter = WasmEmitter::new();
     emitter.emit_module(&module);
     let wasm_bytes = emitter.finish();
     let len = wasm_bytes.len();
 
-    let fat_ok = crate::fs::fat::fat_write_file(&wasm_path, &wasm_bytes);
+    let fat_ok = write_file_via_external(&wasm_path, &wasm_bytes);
 
-    let mem_ok = match crate::fs::alloc_write_buf(&wasm_bytes) {
-        Some(static_buf) => {
-            crate::fs::register_file(&wasm_name, static_buf);
-            true
-        }
-        None => false,
-    };
-
-    if fat_ok || mem_ok {
-        crate::println!("saved {} ({} bytes)", wasm_name, len);
+    if fat_ok {
+        dbg_print!("saved {} ({} bytes)\n", wasm_name, len);
     } else {
-        crate::println!("asm: save failed");
-    }
-}
-
-fn resolve_fat_path(name: &str) -> String {
-    if name.starts_with('/') {
-        String::from(name)
-    } else {
-        let cwd = crate::shell::get_cwd();
-        if cwd == "/" {
-            String::from(name)
-        } else {
-            let dir = cwd.trim_start_matches('/');
-            let mut s = String::from(dir);
-            s.push('/');
-            s.push_str(name);
-            s
-        }
+        dbg_print!("asm: save failed\n");
     }
 }
 

@@ -278,52 +278,17 @@ pub extern "C" fn main() {
     let mut last_report_ops:  i64  = unsafe { wasm_opcount() };
 
     loop {
-        let frame_start = unsafe { uptime_ms() };
-
-        // Run exactly one NES frame worth of emulation.
-        // Yield every ~32K cpu steps so the scheduler stays alive even if
-        // a frame is slow or the PPU never fires (prevents kernel freeze).
-        let mut steps_this_frame: u32 = 0;
-        let mut ticks_this_frame: u32 = 0;
-        // dbg_print!("[nes] fc=");
-        // dbg_int!(unsafe { FRAME_COUNT as i32 });
-        // dbg_print!("[nes] frame_counter=");
-        // dbg_int!(frame_counter as i32);
-
         while frame_counter  == unsafe { FRAME_COUNT } {
             while cpu.cycle > 0 {
                 cpu.mem.bus.tick();
-                ticks_this_frame += 1;
             }
             cpu.step();
-            // steps_this_frame += 1;
-            // if steps_this_frame & 0xfff == 0 {   // every 4095 steps
-            //     dbg_print!("[nes] live steps=");
-            //     dbg_int!(steps_this_frame as i32);
-            //     dbg_print!(" ticks=");
-            //     dbg_int!(ticks_this_frame as i32);
-            //     dbg_print!(" fc=");
-            //     dbg_int!(unsafe { FRAME_COUNT as i32 });
-            //     dbg_print!(" cyc=");
-            //     dbg_int!(cpu.cycle as i32);
-            //     dbg_print!("\n");
-            //     unsafe { sleep_ms(0); }
-            // }
-            // // Hard timeout: 5M steps with no frame completion = stuck
-            // if steps_this_frame >= 5_000_000 {
-            //     dbg_print!("[nes] TIMEOUT no vblank after 5M steps ticks=");
-            //     dbg_int!(ticks_this_frame as i32);
-            //     dbg_print!("\n");
-            //     break;
-            // }
-
         }
         frame_counter = unsafe { FRAME_COUNT };
 
-        let now = unsafe { uptime_ms() };
-
         // Print timing stats once per 30 frames (~500 ms at 30 fps).
-        if frame_counter - last_report_frame >= 30 || frame_counter == 2 || frame_counter == 3 {
+        if frame_counter - last_report_frame >= 30 {
+            let now = unsafe { uptime_ms() };
             let elapsed_total = now - last_report_time;
             let frames_done   = frame_counter - last_report_frame;
             // ms per frame = elapsed / frames (integer approximation)
@@ -358,10 +323,10 @@ pub extern "C" fn main() {
 
         // If we finished the frame faster than 16 ms, sleep the remainder to
         // cap at ~60 fps and avoid busy-spinning.
-        let elapsed = now - frame_start;
-        if elapsed < 16 {
-            unsafe { sleep_ms(16 - elapsed); }
-        }
+        // let elapsed = now - frame_start;
+        // if elapsed < 16 {
+        //     unsafe { sleep_ms(16 - elapsed); }
+        // }
     }
 }
 

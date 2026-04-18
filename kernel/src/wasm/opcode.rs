@@ -25,6 +25,8 @@ pub const OP_I32_STORE:     u8 = 0x36;
 pub const OP_I32_STORE8:    u8 = 0x3A;
 pub const OP_MEMORY_SIZE:   u8 = 0x3F;
 pub const OP_MEMORY_GROW:   u8 = 0x40;
+// ── 0xFC — miscellaneous extended opcodes ───────────────────────────────
+pub const OP_MISCELLANEOUS_0XFC: u8 = 0xFC;
 pub const OP_I32_CONST:     u8 = 0x41;
 pub const OP_I32_EQZ:       u8 = 0x45;
 pub const OP_I32_EQ:        u8 = 0x46;

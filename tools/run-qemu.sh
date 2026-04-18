@@ -56,9 +56,6 @@ if ! command -v qemu-system-x86_64 &>/dev/null; then
     exit 1
 fi
 
-# Prefer disk.img (virtio-blk, configurable size) over fs.img.
-# fs.img is the embedded fallback baked into the kernel binary via include_bytes!
-# and is always available regardless of what QEMU mounts.
 FS_DRIVE=""
 if [ -f "$ROOT/disk.img" ]; then
     FS_DRIVE="-drive format=raw,file=$ROOT/disk.img,if=virtio"

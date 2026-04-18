@@ -4,11 +4,10 @@ mod debug;
 use alloc::vec::Vec;
 use alloc::vec;
 use alloc::boxed::Box;
-use alloc::string::String;
+// use alloc::string::String;
 use rgy::{Config, Key, Stream, VRAM_HEIGHT, VRAM_WIDTH};
 use crate::debug::Debugger;
 use core::panic::PanicInfo;
-use core::fmt::Write;
 
 // ── Host function imports ─────────────────────────────────────────────────────
 extern "C" {
@@ -19,17 +18,12 @@ extern "C" {
     fn print(ptr: i32, len: i32);
     fn print_int(n: i32);
     fn uptime_ms() -> i32;
-    fn wasm_opcount() -> i64;
+    // fn wasm_opcount() -> i64;
 }
 
 macro_rules! dbg_print {
     ($s:expr) => {
         unsafe { print($s.as_ptr() as i32, $s.len() as i32); }
-    };
-}
-macro_rules! dbg_int {
-    ($n:expr) => {
-        unsafe { print_int($n as i32); }
     };
 }
 
@@ -64,72 +58,64 @@ fn panic(info: &PanicInfo) -> ! {
     
     dbg_print!("  Message: ");
     
-    // Check payload for specific types first
-    let payload = info.payload();
-    if let Some(layout) = payload.downcast_ref::<core::alloc::Layout>() {
-        dbg_print!("Out of memory! Requested size: ");
-        unsafe { print_int(layout.size() as i32); }
-        dbg_print!(" bytes, align: ");
-        unsafe { print_int(layout.align() as i32); }
-    } else if let Some(s) = payload.downcast_ref::<&str>() {
-        dbg_print!(s);
-    } else if let Some(s) = payload.downcast_ref::<String>() {
-        dbg_print!(s.as_str());
-    } else {
-        // Try to get as string from PanicMessage
-        if let Some(msg_str) = info.message().as_str() {
-            dbg_print!(msg_str);
-        } else {
-            dbg_print!("(formatted message - cannot display without fmt)");
-        }
-    }
+    // // Check payload for specific types first
+    // let payload = info.payload();
+    // if let Some(layout) = payload.downcast_ref::<core::alloc::Layout>() {
+    //     dbg_print!("Out of memory! Requested size: ");
+    //     unsafe { print_int(layout.size() as i32); }
+    //     dbg_print!(" bytes, align: ");
+    //     unsafe { print_int(layout.align() as i32); }
+    // } else if let Some(s) = payload.downcast_ref::<&str>() {
+    //     dbg_print!(s);
+    // } else if let Some(s) = payload.downcast_ref::<String>() {
+    //     dbg_print!(s.as_str());
+    // } else {
+    //     // Try to get as string from PanicMessage
+    //     if let Some(msg_str) = info.message().as_str() {
+    //         dbg_print!(msg_str);
+    //     } else {
+    //         dbg_print!("(formatted message - cannot display without fmt)");
+    //     }
+    // }
     
     dbg_print!("\n");
     dbg_print!("  Aborting...\n");
     core::arch::wasm32::unreachable()
 }
 
-// Simple writer for formatting
-struct DbgWriter;
-
-impl core::fmt::Write for DbgWriter {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        dbg_print!(s);
-        Ok(())
-    }
-}
-
 struct Hardware {
-    display: Vec<Vec<u32>>,
+    display: Vec<u32>,
 }
 
 impl Hardware {
     fn new() -> Self {
         // Create a frame buffer with the size VRAM_WIDTH * VRAM_HEIGHT.
-        let display = vec![vec![0u32; VRAM_HEIGHT]; VRAM_WIDTH];
+        // let display = vec![vec![0u32; VRAM_HEIGHT]; VRAM_WIDTH];
 
-        Self { display }
+        Self { display: alloc::vec![0u32; VRAM_HEIGHT * VRAM_WIDTH] }
     }
 }
 
 impl rgy::Hardware for Hardware {
     fn vram_update(&mut self, line: usize, buffer: &[u32]) {
-        // `line` corresponds to the y coordinate.
-        let y = line;
-
+        
         for (x, col) in buffer.iter().enumerate() {
-            self.display[x][y] = *col;
+            self.display[line * VRAM_WIDTH + x as usize] = *col;
         }
-        if y == 0 {
+
+        if line == 0 {
             unsafe {
                 fb_blit(self.display.as_ptr() as i32, VRAM_HEIGHT.try_into().unwrap(), VRAM_WIDTH.try_into().unwrap());
             }
         }
     }
 
-    fn joypad_pressed(&mut self, key: Key) -> bool {
+    fn joypad_pressed(&mut self, _key: Key) -> bool {
         // Read a keyboard device and check if the `key` is pressed or not.
         // dbg_print!("[gb] Check if {:?} is pressed\n", key);
+        // Yield to the cooperative scheduler so the shell and network stack
+        // stay responsive between frames.
+        unsafe { sleep_ms(0); }
         false
     }
 
@@ -138,7 +124,7 @@ impl rgy::Hardware for Hardware {
     }
 
     fn clock(&mut self) -> u64 {
-    	let mut last_report_time: i32  = unsafe { uptime_ms() };
+    	let last_report_time: i32  = unsafe { uptime_ms() };
         last_report_time as u64
     }
 
@@ -153,9 +139,6 @@ impl rgy::Hardware for Hardware {
 
     fn sched(&mut self) -> bool {
         // `true` to continue, `false` to stop the emulator.
-        // Yield to the cooperative scheduler so the shell and network stack
-        // stay responsive between frames.
-        unsafe { sleep_ms(0); }
         true
     }
 

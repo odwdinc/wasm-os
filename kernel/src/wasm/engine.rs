@@ -27,6 +27,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use super::loader::{load, find_export, read_memory_min_pages, for_each_func_import,
                     LoadError, read_u32_leb128};
 use super::interp::{Interpreter, InterpError, HostFn, MAX_FUNCS, STACK_DEPTH, read_i32_leb128};
+use alloc::vec::Vec;
 
 // ── Args buffer ──────────────────────────────────────────────────────────────
 //
@@ -40,12 +41,46 @@ static mut ARGS_LEN: usize = 0;
 
 /// Store `args` so the next module can read them via `args_get`.
 /// Accepts the raw space-joined argument string (everything after the module name).
+// pub fn set_args(args: &str) {
+//     unsafe {
+//         let bytes = args.as_bytes();
+//         let len = bytes.len().min(ARGS_CAP);
+//         ARGS_BUF[..len].copy_from_slice(&bytes[..len]);
+//         ARGS_LEN = len;
+//         crate::println!("[set_args] ARGS_LEN:{}", ARGS_LEN);
+//     }
+
+// }
+
 pub fn set_args(args: &str) {
     unsafe {
-        let bytes = args.as_bytes();
-        let len = bytes.len().min(ARGS_CAP);
-        ARGS_BUF[..len].copy_from_slice(&bytes[..len]);
-        ARGS_LEN = len;
+        // Split the space-joined string back into individual args
+        let individual_args: Vec<&str> = args.split_whitespace().collect();
+        
+        let mut offset = 0;
+        for arg in individual_args {
+            let bytes = arg.as_bytes();
+            let len = bytes.len();
+            
+            if offset + len + 1 > ARGS_CAP {
+                break; // Out of space
+            }
+            
+            ARGS_BUF[offset..offset + len].copy_from_slice(bytes);
+            offset += len;
+            ARGS_BUF[offset] = 0; // null terminate this arg
+            offset += 1;
+        }
+        
+        // Add final double null
+        if offset + 1 <= ARGS_CAP {
+            ARGS_BUF[offset] = 0;
+            ARGS_BUF[offset + 1] = 0;
+            ARGS_LEN = offset + 2;
+        } else if offset <= ARGS_CAP {
+            ARGS_BUF[offset] = 0;
+            ARGS_LEN = offset + 1;
+        }
     }
 }
 
@@ -158,6 +193,10 @@ fn host_print(vstack: &mut [i64], vsp: &mut usize, mem: &mut [u8]) -> Result<(),
     let ptr = vstack[*vsp - 2] as usize;
     *vsp -= 2;
     let end = ptr.saturating_add(len).min(mem.len());
+    // Temporary debug: log ptr/len for small prints to diagnose JIT bug
+    // if len <= 4 && ptr >= 100 && ptr <= 120 {
+    //     crate::println!("[dbg] print(ptr={}, len={}) bytes={:?}", ptr, len, &mem[ptr..end]);
+    // }
     if let Ok(s) = core::str::from_utf8(&mem[ptr..end]) {
         crate::print!("{}", s);
     }
@@ -415,7 +454,7 @@ fn host_args_get(vstack: &mut [i64], vsp: &mut usize, mem: &mut [u8]) -> Result<
         let len = ARGS_LEN;
         let end = ptr.saturating_add(len);
         if end > mem.len() || len > cap {
-            -1
+            len as i64
         } else {
             mem[ptr..ptr + len].copy_from_slice(&ARGS_BUF[..len]);
             len as i64
@@ -484,6 +523,7 @@ fn host_fb_blit(vstack: &mut [i64], vsp: &mut usize, mem: &mut [u8]) -> Result<(
     let width  = vstack[*vsp - 2] as usize;
     let ptr    = vstack[*vsp - 3] as usize;
     *vsp -= 3;
+    
     let pixel_count = width.saturating_mul(height);
     let byte_count  = pixel_count.saturating_mul(4);
     if ptr.saturating_add(byte_count) > mem.len() { return Ok(()); }
@@ -493,6 +533,33 @@ fn host_fb_blit(vstack: &mut [i64], vsp: &mut usize, mem: &mut [u8]) -> Result<(
     let pixels: &[u32] = unsafe {
         core::slice::from_raw_parts(mem.as_ptr().add(ptr) as *const u32, pixel_count)
     };
+    // Debug: count non-zero pixels in full frame, sample corners
+    let nonzero_total = pixels.iter().filter(|&&p| p != 0).count();
+    let s0 = pixels.get(0).copied().unwrap_or(0);
+    let s1 = pixels.get(pixel_count / 4).copied().unwrap_or(0);
+    let s2 = pixels.get(pixel_count / 2).copied().unwrap_or(0);
+    let s3 = pixels.get(pixel_count - 1).copied().unwrap_or(0);
+    crate::println!("[fb_blit] ptr=0x{:x} {}x{} nonzero={}/{} samples=[{:08x},{:08x},{:08x},{:08x}]",
+        ptr, width, height, nonzero_total, pixel_count, s0, s1, s2, s3);
+    // Scan 64 KB before and after the buffer for any non-zero u32
+    let scan_start = ptr.saturating_sub(65536);
+    let scan_end   = (ptr + byte_count + 65536).min(mem.len()).saturating_sub(3);
+    let mut first_nz_off: Option<(isize, u32)> = None;
+    let mut nz_count = 0usize;
+    let mut i = scan_start;
+    while i < scan_end {
+        let v = u32::from_le_bytes([mem[i], mem[i+1], mem[i+2], mem[i+3]]);
+        if v != 0 {
+            if first_nz_off.is_none() { first_nz_off = Some((i as isize - ptr as isize, v)); }
+            nz_count += 1;
+        }
+        i += 4;
+    }
+    if let Some((off, val)) = first_nz_off {
+        crate::println!("[fb_blit] first nonzero in scan: ptr{:+} = 0x{:08x}, total_nz_u32={}", off, val, nz_count);
+    } else {
+        crate::println!("[fb_blit] scan ±64KB: all zero (nz=0)");
+    }
     crate::vga::blit_rgb32(pixels, width, height);
     Ok(())
 }
@@ -774,7 +841,8 @@ pub fn init_host_fns() {
     register_host("env", "fs_read",    host_fs_read);
     register_host("env", "fs_write",   host_fs_write);
     register_host("env", "fs_size",    host_fs_size);
-    register_host("env", "args_get",     host_args_get);
+    register_host("env", "args_get",   host_args_get);
+
     register_host("env", "fb_set_pixel", host_fb_set_pixel);
     register_host("env", "fb_present",   host_fb_present);
     register_host("env", "fb_blit",      host_fb_blit);

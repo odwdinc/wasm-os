@@ -37,6 +37,12 @@ impl Reg {
     #[inline] pub fn enc(self) -> u8 { (self as u8) & 7 }
     /// True if the register needs a REX extension bit (R8–R15).
     #[inline] pub fn needs_rex(self) -> bool { (self as u8) >= 8 }
+    /// Zero-extend register value to u32.
+    #[inline] pub fn as_u32(self) -> u32 { self as u32 }
+    /// Zero-extend register value to u64.
+    #[inline] pub fn as_u64(self) -> u64 { self as u64 }
+    /// Zero-extend register value to u8.
+    #[inline] pub fn as_u8(self) -> u8 { self as u8 }
 }
 
 

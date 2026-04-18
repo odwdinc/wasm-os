@@ -3,16 +3,13 @@
 #
 # Usage:  pack-fs.sh [--disk-size SIZE] [file ...]
 #
-# Creates two images in $REPO_ROOT:
+# Creates image in $REPO_ROOT:
 #
-#   fs.img   — 2 MiB FAT12 embedded fallback.  Size is fixed and must match
-#               RAM_FAT_SIZE in kernel/src/fs/fat.rs (used with include_bytes!).
 #
 #   disk.img — FAT virtio-blk disk at SIZE (default: 32M).  mkfs.fat
 #               auto-selects FAT12/16/32 based on the size you choose.
 #               Any size ≥ 2M is accepted.
 #
-# Both images receive the same set of files in their root directory.
 #
 # Requires: mkfs.fat (dosfstools), mcopy (mtools)
 set -e
@@ -20,7 +17,6 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-FSIMG="$ROOT/fs.img"
 DISKIMG="$ROOT/disk.img"
 
 # ── Argument parsing ──────────────────────────────────────────────────────────
@@ -92,21 +88,13 @@ if ! command -v mcopy &>/dev/null; then
     exit 1
 fi
 
-# ── Build fs.img — fixed 2 MiB FAT12 embedded fallback ───────────────────────
-
-FS_BYTES=$((2 * 1024 * 1024))   # must match RAM_FAT_SIZE in kernel/src/fs/fat.rs
-FS_SECTORS=$((FS_BYTES / 512))
-
-dd if=/dev/zero of="$FSIMG" bs=512 count="$FS_SECTORS" status=none
-"$MKFSFAT" -F 12 -n "KERNELFS" "$FSIMG" >/dev/null
-
 # ── Build disk.img — configurable virtio-blk disk ────────────────────────────
 
 dd if=/dev/zero of="$DISKIMG" bs=512 count="$DISK_SECTORS" status=none
 # Let mkfs.fat pick FAT12/16/32 based on size.
 "$MKFSFAT" -n "KERNELDISK" "$DISKIMG" >/dev/null
 
-# ── Copy files into both images ───────────────────────────────────────────────
+# ── Copy files into image ───────────────────────────────────────────────
 
 export MTOOLS_SKIP_CHECK=1
 COUNT=0
@@ -114,11 +102,9 @@ COUNT=0
 for f in "${FILES[@]}"; do
     name="$(basename "$f")"
     size="$(wc -c < "$f")"
-    mcopy -o -i "$FSIMG"   "$f" "::/$name"
     mcopy -o -i "$DISKIMG" "$f" "::/$name"
     echo "  packed: $name ($size bytes)"
     COUNT=$((COUNT + 1))
 done
 
-echo "fs.img:   FAT12, ${FS_BYTES} bytes, $COUNT file(s)  [embedded fallback]"
 echo "disk.img: FAT,   ${DISK_BYTES} bytes, $COUNT file(s)  [virtio-blk, --disk-size $DISK_SIZE]"

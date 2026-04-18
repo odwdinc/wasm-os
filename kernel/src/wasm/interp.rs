@@ -501,12 +501,16 @@ impl<'a> Interpreter<'a> {
 
             let mem_len = self.current_pages as usize * 65536;
 
-            // Initialise memory statics so JIT-emitted bounds checks and
-            // memory.size/grow use the correct values at runtime.
+            // Initialise runtime statics used by JIT-emitted code.
             unsafe {
                 crate::jit::compile::JIT_MEM_LEN       = mem_len;
                 crate::jit::compile::JIT_CURRENT_PAGES = self.current_pages as u64;
                 crate::jit::compile::JIT_MAX_PAGES     = self.max_pages as u64;
+                // Publish WASM function table for call_indirect dispatch.
+                let tsz = self.table_size.min(MAX_TABLE);
+                crate::jit::compile::JIT_WASM_TABLE[..tsz].copy_from_slice(&self.table[..tsz]);
+                crate::jit::compile::JIT_WASM_TABLE_SIZE = tsz as u32;
+                crate::jit::compile::JIT_MISS_COUNT = 0;
             }
 
             // Multi-pass: loop until no new functions compile.  Each pass lets
@@ -533,6 +537,9 @@ impl<'a> Interpreter<'a> {
                         self.import_count,
                         mem_len,
                         abs_idx,
+                        &self.type_param_counts[..self.type_count],
+                        &self.type_result_counts[..self.type_count],
+                        self.type_count,
                         &mut buf,
                     );
                     if !ok { continue; }
@@ -568,8 +575,9 @@ impl<'a> Interpreter<'a> {
 
             let compiled = self.jit_fns[self.import_count..]
                 .iter().filter(|f| f.is_some()).count();
-            crate::println!("[jit] compiled {}/{} functions ({} bytes used)",
-                compiled, self.body_count, crate::jit::jit_used());
+            crate::println!("[jit] compiled {}/{} functions ({} bytes used), table_size={}",
+                compiled, self.body_count, crate::jit::jit_used(),
+                unsafe { crate::jit::compile::JIT_WASM_TABLE_SIZE });
             // Print rejection breakdown.
             unsafe {
                 use crate::jit::compile::*;
@@ -1443,7 +1451,7 @@ impl<'a> Interpreter<'a> {
                 0xBF => {} // f64.reinterpret_i64 — bits already correct, no-op
 
                 // ── saturating trunc (0xFC prefix) ────────────────────────────
-                0xFC => {
+                opcode::OP_MISCELLANEOUS_0XFC => {
                     let (sub_op, consumed) = read_u32_leb128(&body[pc..])
                         .ok_or(InterpError::MalformedCode)?;
                     pc += consumed;
@@ -1497,7 +1505,7 @@ impl<'a> Interpreter<'a> {
                             let _dst  = self.v_pop()? as usize;
                             if count != 0 {
                                 crate::println!("[wasm] memory.init with count={} not supported", count);
-                                return Err(InterpError::UnknownOpcode(0xFC));
+                                return Err(InterpError::UnknownOpcode(opcode::OP_MISCELLANEOUS_0XFC));
                             }
                         }
                         9 => { // data.drop <seg>
@@ -1527,7 +1535,7 @@ impl<'a> Interpreter<'a> {
                         sub => {
                             crate::println!("[wasm] unknown 0xFC sub-opcode: 0x{:02X} ({})", sub, sub);
                             let _ = sub;
-                            return Err(InterpError::UnknownOpcode(0xFC));
+                            return Err(InterpError::UnknownOpcode(opcode::OP_MISCELLANEOUS_0XFC));
                         }
                     }
                 }
@@ -1611,6 +1619,8 @@ impl<'a> Interpreter<'a> {
                         }
 
                         // ── Interpreter fallback ───────────────────────────
+                        #[cfg(feature = "kernel_jit")]
+                        unsafe { crate::jit::compile::JIT_MISS_COUNT += 1; }
                         self.push_frame(callee_body)?;
                     }
                     continue 'outer;
@@ -1652,7 +1662,7 @@ impl<'a> Interpreter<'a> {
                 }
 
                 // ── 0xFC — miscellaneous extended opcodes ────────────────────
-                0xFC => {
+                opcode::OP_MISCELLANEOUS_0XFC => {
                     let (sub, n) = read_u32_leb128(&body[pc..])
                         .ok_or(InterpError::MalformedCode)?;
                     pc += n;
@@ -1665,7 +1675,7 @@ impl<'a> Interpreter<'a> {
                         8 => {
                             pc += skip_leb128(body, pc).unwrap_or(0); // data idx
                             pc += 1;                                   // mem 0x00
-                            return Err(InterpError::UnknownOpcode(0xFC));
+                            return Err(InterpError::UnknownOpcode(opcode::OP_MISCELLANEOUS_0XFC));
                         }
                         // data.drop (9): no-op (no passive segments tracked).
                         9 => {
@@ -1700,7 +1710,7 @@ impl<'a> Interpreter<'a> {
                         }
                         _ => {
                             crate::println!("[wasm] unknown 0xFC sub-opcode: {}", sub);
-                            return Err(InterpError::UnknownOpcode(0xFC));
+                            return Err(InterpError::UnknownOpcode(opcode::OP_MISCELLANEOUS_0XFC));
                         }
                     }
                 }
@@ -1860,7 +1870,7 @@ fn pre_scan_body_jumps(
             0x43 => { i += 4; }         // f32.const: 4-byte IEEE literal
             0x44 => { i += 8; }         // f64.const: 8-byte IEEE literal
             // 0xFC prefix (saturating trunc, bulk-memory): sub-opcode LEB128.
-            0xFC => { i += skip_leb128(body, i).unwrap_or(0); }
+            opcode::OP_MISCELLANEOUS_0XFC => { i += skip_leb128(body, i).unwrap_or(0); }
             // All other opcodes: no immediates.
             _ => {}
         }
@@ -1925,7 +1935,7 @@ fn scan_block_end(body: &[u8], start: usize) -> Option<(usize, usize)> {
             0x44 => { i += 8; }
             // 0xFC prefix (saturating trunc, bulk-memory, etc.): consume sub-opcode.
             // Without this, sub-opcodes 0x02–0x05 would be mis-read as block/loop/if/else.
-            0xFC => { i += skip_leb128(body, i)?; }
+            opcode::OP_MISCELLANEOUS_0XFC => { i += skip_leb128(body, i)?; }
             // All other opcodes have no immediates.
             _ => {}
         }

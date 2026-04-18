@@ -42,7 +42,7 @@ OLD_HASH=""
 if [[ "$NEW_HASH" == "$OLD_HASH" ]]; then
     echo "Filesystem unchanged, skipping build."
 else
-    echo "Changes detected, rebuilding fs.img..."
+    echo "Changes detected, rebuilding disk.img..."
     "$SCRIPT_DIR/pack-fs.sh" "${ALL_FS_FILES[@]}"
     echo "$NEW_HASH" > "$STAMP_FILE"
 fi

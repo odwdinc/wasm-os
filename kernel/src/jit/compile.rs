@@ -28,7 +28,7 @@
 
 use super::emit::{CodeBuf, Cond, Reg};
 use crate::wasm::loader::read_u32_leb128;
-use crate::wasm::interp::{read_i32_leb128, read_i64_leb128, HostFn, InterpError, MAX_LOCALS};
+use crate::wasm::interp::{read_i32_leb128, read_i64_leb128, HostFn, InterpError, MAX_LOCALS, MAX_TABLE};
 use crate::wasm::opcode;
 use core::ptr::addr_of_mut;
 
@@ -60,6 +60,15 @@ pub static mut JIT_MEM_LEN: usize = 0;
 pub static mut JIT_CURRENT_PAGES: u64 = 0;
 /// Maximum allowed pages — set once at module instantiation.
 pub static mut JIT_MAX_PAGES: u64 = 0;
+
+/// WASM function table (element section), indexed by indirect call index → absolute function index.
+/// u32::MAX = null (uninitialised).
+pub static mut JIT_WASM_TABLE: [u32; MAX_TABLE] = [u32::MAX; MAX_TABLE];
+/// Number of valid entries in JIT_WASM_TABLE.
+pub static mut JIT_WASM_TABLE_SIZE: u32 = 0;
+
+/// Number of times a defined WASM function was dispatched via the interpreter instead of JIT.
+pub static mut JIT_MISS_COUNT: u64 = 0;
 
 /// Trampoline called from JIT code when invoking a host function.
 ///
@@ -106,6 +115,31 @@ pub unsafe extern "C" fn jit_memory_grow(delta: u64, mem_ptr: *mut u8) -> i64 {
         old as i64
     } else {
         -1
+    }
+}
+
+/// Called from JIT code to implement `memory.copy`.
+/// Stack order (TOS first): count, src, dst  → args: dst, src, count, mem_ptr.
+#[no_mangle]
+pub unsafe extern "C" fn jit_memory_copy(dst: u64, src: u64, count: u64, mem_ptr: *mut u8) {
+    let n = count as usize;
+    if n == 0 { return; }
+    let d = dst as usize;
+    let s = src as usize;
+    if d.saturating_add(n) <= JIT_MEM_LEN && s.saturating_add(n) <= JIT_MEM_LEN {
+        core::ptr::copy(mem_ptr.add(s), mem_ptr.add(d), n);
+    }
+}
+
+/// Called from JIT code to implement `memory.fill`.
+/// Stack order (TOS first): count, val, dst  → args: dst, val, count, mem_ptr.
+#[no_mangle]
+pub unsafe extern "C" fn jit_memory_fill(dst: u64, val: u64, count: u64, mem_ptr: *mut u8) {
+    let n = count as usize;
+    if n == 0 { return; }
+    let d = dst as usize;
+    if d.saturating_add(n) <= JIT_MEM_LEN {
+        core::ptr::write_bytes(mem_ptr.add(d), val as u8, n);
     }
 }
 
@@ -159,23 +193,23 @@ const BLANK_TARGET: CallTarget = CallTarget {
 
 #[inline(always)]
 fn jit_host_vstack_addr() -> u64 {
-    unsafe { addr_of_mut!(JIT_HOST_VSTACK) as u64 }
+    addr_of_mut!(JIT_HOST_VSTACK) as u64
 }
 #[inline(always)]
 fn jit_host_vsp_addr() -> u64 {
-    unsafe { addr_of_mut!(JIT_HOST_VSP) as u64 }
+    addr_of_mut!(JIT_HOST_VSP) as u64
 }
 #[inline(always)]
 fn jit_host_status_addr() -> u64 {
-    unsafe { addr_of_mut!(JIT_HOST_STATUS) as u64 }
+   addr_of_mut!(JIT_HOST_STATUS) as u64 
 }
 #[inline(always)]
 fn jit_yielded_addr() -> u64 {
-    unsafe { addr_of_mut!(JIT_YIELDED) as u64 }
+    addr_of_mut!(JIT_YIELDED) as u64
 }
 #[inline(always)]
 fn jit_fn_table_addr() -> u64 {
-    unsafe { addr_of_mut!(crate::jit::JIT_FN_TABLE) as u64 }
+    addr_of_mut!(crate::jit::JIT_FN_TABLE) as u64
 }
 #[inline(always)]
 fn jit_call_host_addr() -> u64 {
@@ -183,15 +217,31 @@ fn jit_call_host_addr() -> u64 {
 }
 #[inline(always)]
 fn jit_mem_len_addr() -> u64 {
-    unsafe { addr_of_mut!(JIT_MEM_LEN) as u64 }
+    addr_of_mut!(JIT_MEM_LEN) as u64
 }
 #[inline(always)]
 fn jit_current_pages_addr() -> u64 {
-    unsafe { addr_of_mut!(JIT_CURRENT_PAGES) as u64 }
+    addr_of_mut!(JIT_CURRENT_PAGES) as u64
 }
 #[inline(always)]
 fn jit_memory_grow_fn_addr() -> u64 {
     jit_memory_grow as usize as u64
+}
+#[inline(always)]
+fn jit_wasm_table_addr() -> u64 {
+    addr_of_mut!(JIT_WASM_TABLE) as u64
+}
+#[inline(always)]
+fn jit_wasm_table_size_addr() -> u64 {
+    addr_of_mut!(JIT_WASM_TABLE_SIZE) as u64
+}
+#[inline(always)]
+fn jit_memory_copy_fn_addr() -> u64 {
+    jit_memory_copy as usize as u64
+}
+#[inline(always)]
+fn jit_memory_fill_fn_addr() -> u64 {
+    jit_memory_fill as usize as u64
 }
 
 // ── Main compile function ─────────────────────────────────────────────────────
@@ -204,7 +254,7 @@ fn jit_memory_grow_fn_addr() -> u64 {
 /// * `result_count`     — 0 or 1 (multi-result → reject).
 /// * `targets`          — call dispatch table, indexed by absolute function index.
 /// * `import_count`     — split point between host imports and defined functions.
-/// * `mem_len`          — byte length of linear memory (for host-call marshal).
+/// * `_mem_len`         — initial linear memory byte length (unused; host calls read JIT_MEM_LEN at runtime).
 /// * `buf`              — destination code buffer.
 ///
 /// Returns `true` on success, `false` on any unsupported opcode.
@@ -215,8 +265,11 @@ pub fn jit_compile_body(
     result_count:      usize,
     targets:           &[CallTarget],
     _import_count:     usize,
-    mem_len:           usize,
+    _mem_len:          usize,
     func_abs_idx:      usize,   // absolute index of the function being compiled
+    type_param_counts:  &[usize],
+    type_result_counts: &[usize],
+    type_count:         usize,
     buf:               &mut CodeBuf,
 ) -> bool {
     if result_count > 1 { unsafe { JIT_REJECT_MULTIRET += 1; } return false; }
@@ -526,7 +579,7 @@ pub fn jit_compile_body(
                     }
                 }
                 if tgt.is_host {
-                    emit_host_call(buf, callee, tgt.n_params, tgt.n_results, tgt.fn_ptr, mem_len);
+                    emit_host_call(buf, callee, tgt.n_params, tgt.n_results, tgt.fn_ptr);
                     // Check for yield/trap after host call.
                     emit_host_call_check(buf, tgt.n_results);
                 } else {
@@ -546,10 +599,16 @@ pub fn jit_compile_body(
                 }
             }
 
-            // call_indirect: not yet implemented.
+            // call_indirect: runtime table lookup + JIT dispatch.
             opcode::OP_CALL_INDIRECT => {
-                unsafe { JIT_REJECT_CALL_INDIRECT += 1; }
-                return false;
+                let Some((type_idx, n1)) = read_u32_leb128(&body[ip..]) else { return false; };
+                let Some((_, n2))       = read_u32_leb128(&body[ip + n1..]) else { return false; };
+                ip += n1 + n2; // skip type_idx and table_idx (always 0)
+                let type_idx = type_idx as usize;
+                let ci_params  = if type_idx < type_count { type_param_counts[type_idx]  } else { 0 };
+                let ci_results = if type_idx < type_count { type_result_counts[type_idx] } else { 0 };
+                emit_call_indirect(buf, ci_params, ci_results);
+                emit_yield_check!(buf);
             }
 
             // ── Select ────────────────────────────────────────────────────────
@@ -1116,6 +1175,54 @@ pub fn jit_compile_body(
                 buf.emit_push(Reg::Rax);                  // result: old_pages or -1
             }
 
+            // ── 0xFC — miscellaneous extended opcodes ─────────────────────
+            opcode::OP_MISCELLANEOUS_0XFC => {
+                let Some((sub, n)) = read_u32_leb128(&body[ip..]) else { return false; };
+                ip += n;
+                match sub {
+                    // trunc_sat (0–7): float→int, treat as no-op (value already on stack as bits)
+                    0..=7 => {}
+                    // data.drop (9): skip data segment index LEB128
+                    9 => {
+                        let Some((_, n2)) = read_u32_leb128(&body[ip..]) else { return false; };
+                        ip += n2;
+                    }
+                    // memory.copy (10): stack [dst, src, count] (TOS=count) → call trampoline
+                    10 => {
+                        if ip + 2 > body.len() { return false; }
+                        ip += 2; // skip dst_mem=0x00, src_mem=0x00
+                        // Pop: count→RDX, src→RSI, dst→RDI; RCX=R15 (mem_ptr)
+                        buf.emit_pop(Reg::Rdx);
+                        buf.emit_pop(Reg::Rsi);
+                        buf.emit_pop(Reg::Rdi);
+                        buf.emit_mov_rr(Reg::Rcx, Reg::R15);
+                        buf.emit_mov_rr(Reg::Rbx, Reg::Rsp);
+                        buf.emit_and_rsp_align16();
+                        buf.emit_mov_ri64(Reg::Rax, jit_memory_copy_fn_addr());
+                        buf.emit_call_r(Reg::Rax);
+                        buf.emit_mov_rr(Reg::Rsp, Reg::Rbx);
+                    }
+                    // memory.fill (11): stack [dst, val, count] (TOS=count) → call trampoline
+                    11 => {
+                        if ip + 1 > body.len() { return false; }
+                        ip += 1; // skip mem_idx=0x00
+                        buf.emit_pop(Reg::Rdx);
+                        buf.emit_pop(Reg::Rsi);
+                        buf.emit_pop(Reg::Rdi);
+                        buf.emit_mov_rr(Reg::Rcx, Reg::R15);
+                        buf.emit_mov_rr(Reg::Rbx, Reg::Rsp);
+                        buf.emit_and_rsp_align16();
+                        buf.emit_mov_ri64(Reg::Rax, jit_memory_fill_fn_addr());
+                        buf.emit_call_r(Reg::Rax);
+                        buf.emit_mov_rr(Reg::Rsp, Reg::Rbx);
+                    }
+                    _ => {
+                        unsafe { JIT_REJECT_OPS[opcode::OP_MISCELLANEOUS_0XFC as usize] += 1; }
+                        return false;
+                    }
+                }
+            }
+
             // Anything else — reject (interpreter fallback).
             _ => {
                 unsafe { JIT_REJECT_OPS[op as usize] += 1; }
@@ -1312,7 +1419,6 @@ fn emit_host_call(
     n_params: usize,
     _n_results: usize,
     host_fn_ptr: usize,
-    mem_len: usize,
 ) {
     let vstack_addr = jit_host_vstack_addr();
     let vsp_addr    = jit_host_vsp_addr();
@@ -1339,8 +1445,8 @@ fn emit_host_call(
     buf.emit_mov_ri64(Reg::Rdi, host_fn_ptr as u64);
     // mov rsi, r15 (mem ptr)
     buf.emit_mov_rr(Reg::Rsi, Reg::R15);
-    // mov rdx, mem_len (imm64)
-    buf.emit_mov_ri64(Reg::Rdx, mem_len as u64);
+    // mov rdx, [JIT_MEM_LEN]  — read current (post-grow) size at runtime
+    buf.emit_load_abs64_via_r11(Reg::Rdx, jit_mem_len_addr());
 
     // call jit_call_host
     buf.emit_mov_ri64(Reg::Rax, jit_call_host_addr());
@@ -1384,6 +1490,112 @@ fn emit_host_call_check(buf: &mut CodeBuf, n_results: usize) {
     buf.patch_byte(ok_skip, (ok_start - ok_skip - 1) as u8);
     if n_results > 0 {
         // Read result from JIT_HOST_VSTACK[JIT_HOST_VSP - 1] — already in RAX from trampoline.
+        buf.emit_push(Reg::Rax);
+    }
+}
+
+/// Emit a `call_indirect` dispatch: pop func_table_idx, look up in JIT_WASM_TABLE,
+/// call the JIT fn (or return 0 if not compiled).  n_params / n_results come from
+/// the WASM type section (known at JIT-compile time from type_idx).
+///
+/// Stack on entry: [..., param_0, ..., param_{n_params-1}, func_table_idx]
+/// Stack on exit:  [...] or [..., result]  (same as a direct JIT→JIT call)
+fn emit_call_indirect(buf: &mut CodeBuf, n_params: usize, n_results: usize) {
+    let locals_size = MAX_LOCALS * 8;
+
+    // 1. Pop func_table_idx into R9 (caller-saved scratch).
+    //    pop r9: REX.B(0x41) + POP_BASE(0x58) + R9.enc(1) = 0x41 0x59
+    buf.emit_u8(0x41); buf.emit_u8(0x59);
+
+    // 2. Allocate locals area on x86 stack.
+    buf.emit_rex_w();
+    buf.emit_u8(0x81); buf.emit_u8(0xEC);
+    buf.emit_u32(locals_size as u32);
+
+    // 3. Copy params into locals[0..n_params], zero the rest.
+    //    Same layout as emit_jit_call: params are above locals area, in reversed order.
+    buf.emit_xor_rr(Reg::Rax, Reg::Rax);
+    for i in 0..MAX_LOCALS {
+        let dst_off = (i * 8) as i32;
+        if i < n_params {
+            let src_off = (locals_size + (n_params - 1 - i) * 8) as i32;
+            buf.emit_load_mem(Reg::Rcx, Reg::Rsp, src_off);
+            buf.emit_store_mem(Reg::Rcx, Reg::Rsp, dst_off);
+        } else {
+            buf.emit_store_mem(Reg::Rax, Reg::Rsp, dst_off);
+        }
+    }
+
+    // 4. Bounds check: R9 < JIT_WASM_TABLE_SIZE (unsigned).
+    //    Load size into RAX (zero-extended 32-bit).
+    buf.emit_mov_ri64(Reg::R11, jit_wasm_table_size_addr());
+    buf.emit_u8(0x41); buf.emit_u8(0x8B); buf.emit_u8(0x03); // mov eax, [r11]
+    // cmp r9, rax  (REX.W.R = 0x4C; CMP r64 r/m64 = 0x3B; ModRM = 0xC8)
+    buf.emit_u8(0x4C); buf.emit_u8(0x3B); buf.emit_u8(0xC8);
+    // jb .inbounds (rel32): jump if R9 < table_size (in-bounds)
+    buf.emit_u8(0x0F); buf.emit_u8(0x82);
+    let inbounds_pp = buf.pos(); buf.emit_u32(0);
+    // OOB trap: restore WASM stack and do epilogue.
+    buf.emit_mov_rr(Reg::Rsp, Reg::R12);
+    buf.emit_mov_ri32(Reg::Rax, 0);
+    buf.emit_epilogue();
+    let inbounds_pos = buf.pos();
+    buf.patch_rel32(inbounds_pp, inbounds_pp + 4, inbounds_pos);
+
+    // 5. Load abs_fn_idx = JIT_WASM_TABLE[R9 * 4].
+    //    mov eax, [r11 + r9*4]
+    //    REX=0x43 (X=1 for R9 index, B=1 for R11 base), 8B /r, ModRM=0x04, SIB=0x8B
+    //    SIB: scale=2(×4), index=R9.enc()=1, base=R11.enc()=3 → (2<<6)|(1<<3)|3 = 0x8B
+    buf.emit_mov_ri64(Reg::R11, jit_wasm_table_addr());
+    buf.emit_u8(0x43); buf.emit_u8(0x8B); buf.emit_u8(0x04); buf.emit_u8(0x8B);
+
+    // 6. Null check: cmp eax, -1 (= u32::MAX); jne .not_null
+    buf.emit_u8(0x83); buf.emit_u8(0xF8); buf.emit_u8(0xFF); // cmp eax, -1
+    buf.emit_u8(0x75); // jne rel8
+    let not_null_skip = buf.pos(); buf.emit_u8(0);
+    let null_trap_start = buf.pos();
+    buf.emit_mov_rr(Reg::Rsp, Reg::R12);
+    buf.emit_mov_ri32(Reg::Rax, 0);
+    buf.emit_epilogue();
+    let null_trap_end = buf.pos();
+    buf.patch_byte(not_null_skip, (null_trap_end - null_trap_start) as u8);
+
+    // 7. Load JIT fn ptr: rax = JIT_FN_TABLE[rax * 8].
+    //    (rax = abs_fn_idx, zero-extended from 32-bit load above)
+    //    shl rax, 3:  REX.W(0x48) + C1 E0 03
+    buf.emit_u8(0x48); buf.emit_u8(0xC1); buf.emit_u8(0xE0); buf.emit_u8(0x03);
+    buf.emit_mov_ri64(Reg::R11, jit_fn_table_addr());
+    buf.emit_add_rr(Reg::Rax, Reg::R11);
+    // mov rax, [rax]: REX.W(0x48) + 8B 00
+    buf.emit_rex_w(); buf.emit_u8(0x8B); buf.emit_u8(0x00);
+
+    // 8. If RAX == 0 (callee not JIT-compiled), skip to no_jit path.
+    buf.emit_test_rr(Reg::Rax);
+    buf.emit_u8(0x0F); buf.emit_u8(0x84); // jz rel32
+    let no_jit_pp = buf.pos(); buf.emit_u32(0);
+
+    // 9. Call JIT fn: RDI=mem, RSI=globals, RDX=locals(RSP).
+    buf.emit_mov_rr(Reg::Rdi, Reg::R15);
+    buf.emit_mov_rr(Reg::Rsi, Reg::R14);
+    buf.emit_mov_rr(Reg::Rdx, Reg::Rsp);
+    buf.emit_call_r(Reg::Rax);
+    // Result in RAX.
+    buf.emit_u8(0xE9); // jmp .done (rel32)
+    let done_pp = buf.pos(); buf.emit_u32(0);
+
+    // no_jit: result = 0 (callee not compiled yet)
+    let no_jit_pos = buf.pos();
+    buf.patch_rel32(no_jit_pp, no_jit_pp + 4, no_jit_pos);
+    if n_results > 0 {
+        buf.emit_xor_rr(Reg::Rax, Reg::Rax);
+    }
+
+    // done: free locals area + consumed params, push result.
+    let done_pos = buf.pos();
+    buf.patch_rel32(done_pp, done_pp + 4, done_pos);
+    let total_free = (locals_size + n_params * 8) as u32;
+    buf.emit_rex_w(); buf.emit_u8(0x81); buf.emit_u8(0xC4); buf.emit_u32(total_free);
+    if n_results > 0 {
         buf.emit_push(Reg::Rax);
     }
 }

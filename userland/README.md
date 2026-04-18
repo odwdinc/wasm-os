@@ -3,9 +3,11 @@
 WASM modules are the only user-visible execution unit in WASM-First OS.
 There are no processes, no native binaries, no POSIX.
 
-Each module is written in WebAssembly Text Format (`.wat`), compiled to
-binary (`.wasm`) with `wat2wasm`, and embedded into the kernel binary at
-compile time via `include_bytes!`.
+Modules can be written in either:
+1. WebAssembly Text Format (`.wat`), compiled to binary (`.wasm`) with `wat2wasm`
+2. Rust (`.rs` + `Cargo.toml`), compiled to `.wasm` with `cargo build --release`
+
+Both types are embedded into FAT file system `disk.img` at compile time via `tools/pack-fs.sh`.
 
 ---
 
@@ -20,18 +22,23 @@ compile time via `include_bytes!`.
 | `counter/counter.wat` | → `counter.wasm` | Counting loop with cooperative yield |
 | `collatz/collatz.wat` | → `collatz.wasm` | Collatz sequence for a given starting value |
 | `httpd/httpd.wat` | → `httpd.wasm` | Minimal HTTP/1.0 server on `:8080`; responds with "Hello from WASM-First OS!" |
+| `gb-wasm/gb.wasm` | → `gb-wasm/gb.wasm` | Game Boy emulator (Rust) |
+| `nes-wasm/nes.wasm` | → `nes-wasm/nes.wasm` | NES emulator (Rust) |
+| `arith/arith.wat` | → `arith.wasm` | Arithmetic operations demo |
 
 ---
 
 ## Writing a New Module
 
-### 1. Create the source file
+### For WebAssembly Text Format (.wat)
+
+#### 1. Create the source file
 
 ```
 userland/<name>/<name>.wat
 ```
 
-### 2. Import host functions and export `main`
+#### 2. Import host functions and export `main`
 
 ```wat
 (module
@@ -48,16 +55,78 @@ userland/<name>/<name>.wat
 )
 ```
 
-### 3. Compile
+### For Rust (.rs + Cargo.toml)
+
+#### 1. Create the crate structure
+
+```
+userland/<name>/src/lib.rs
+userland/<name>/Cargo.toml
+```
+
+#### 2. Configure Cargo.toml for WASM
+
+```toml
+[package]
+name = "<name>"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# Add your dependencies here
+
+[profile.release]
+opt-level = 'z'  # Optimize for size
+lto = true
+```
+
+#### 3. Implement your module in src/lib.rs
+
+```rust
+#![no_std]
+
+use core::fmt::Write;
+
+// Import host functions via linker attributes
+extern "C" {
+    fn print(ptr: *const u8, len: i32);
+    fn print_int(n: i32);
+    // ... other host functions as needed
+}
+
+#[no_mangle]
+pub extern "C" fn main() {
+    // Your module entry point
+    let msg = b"Hello from Rust WASM!\n";
+    unsafe { print(msg.as_ptr(), msg.len() as i32) };
+}
+```
+
+---
+
+## Compilation
 
 ```bash
 ./tools/wasm-pack.sh
 ```
 
-This runs `wat2wasm` on every `.wat` file under `userland/` and writes
-the `.wasm` output beside the source.
+This script:
+1. Compiles all `.wat` files under `userland/` to `.wasm` using `wat2wasm`
+2. Builds any Rust `cdylib` crates under `userland/` for `wasm32-unknown-unknown` target
+3. Copies resulting `.wasm` artifacts next to their source
 
-### 4. Register in the kernel
+Required tools:
+- `wat2wasm` (part of WABT toolkit)
+- `cargo` (Rust toolchain with `wasm32-unknown-unknown` target)
+
+---
+
+## Registering in the Kernel
+
+After compilation, modules need to be registered in the kernel's file system:
 
 In `kernel/src/wasm/engine.rs`, add an `include_bytes!` constant:
 
@@ -71,17 +140,25 @@ In `kernel/src/main.rs`, register the file:
 fs::register_file("<name>.wasm", wasm::engine::NAME_WASM);
 ```
 
-### 5. Build and run
+Note: For automatic registration via FAT filesystem, place `.wasm` files in the appropriate userland subdirectory and they will be picked up by `tools/pack-fs.sh` during the build process.
+
+---
+
+## Build and Run
 
 ```bash
 ./tools/run-qemu.sh
 ```
+
+Then in the shell:
 
 ```
 > ls
 hello.wasm
 greet.wasm
 fib.wasm
+gb.wasm
+nes.wasm
 <name>.wasm
 
 > run <name>.wasm
@@ -151,6 +228,7 @@ to the exported `main` function:
 
 The module must export `main` with the matching parameter count:
 
+For .wat:
 ```wat
 (func (export "main") (param $n i32)
   local.get $n
@@ -159,11 +237,20 @@ The module must export `main` with the matching parameter count:
 )
 ```
 
+For Rust:
+```rust
+#[no_mangle]
+pub extern "C" fn main(argc: i32, argv: *const *const u8) {
+    // Parse arguments using args_get host function or direct memory access
+}
+```
+
 ---
 
 ## Constraints
 
-- Linear memory: up to `MAX_MEM_PAGES = 16` pages × 64 KiB = **1 MiB per instance**; initial size comes from the module's memory section
-- Maximum 32 locals per function (params + declared locals)
-- Maximum call depth: 128 frames
+- Linear memory: up to `MAX_MEM_PAGES = 64` pages × 64 KiB = **2710 KiB per instance**; initial size comes from the module's memory section
+- Maximum 64 locals per function (params + declared locals)
+- Maximum call depth: 1024 frames
 - No heap inside modules — use linear memory directly
+- Rust modules must be `#[no_std]` and use the `wee_alloc` allocator or similar for minimal footprint

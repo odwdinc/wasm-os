@@ -1,5 +1,5 @@
-pub fn run(argv: &[&str]) {
-    let name = match argv.first() {
+pub fn run(args: &[&str]) {
+    let name = match args.first() {
         Some(n) if !n.is_empty() => *n,
         _ => { crate::println!("usage: run <name> [args...]"); return; }
     };
@@ -9,28 +9,41 @@ pub fn run(argv: &[&str]) {
     };
     let mut wasm_args = [0i32; 8];
     let mut arg_count = 0usize;
-    for s in &argv[1..] {
+    for s in &args[1..] {
         if arg_count >= 8 { break; }
         match crate::shell::parse_i32(s) {
             Some(n) => { wasm_args[arg_count] = n; arg_count += 1; }
-            None    => { crate::println!("invalid arg: {}", s); return; }
+            None    => {} //crate::println!("invalid arg: {}", s); return; 
         }
     }
 
-    // Store the raw args string so `args_get` host function can expose it.
-    // Join with spaces into a fixed-size buffer without heap allocation.
+    // Build the raw args string (space-joined) into a stack buffer for set_args.
     let mut raw_buf = [0u8; 128];
     let mut raw_len = 0usize;
-    for (i, s) in argv[1..].iter().enumerate() {
-        if i > 0 && raw_len < raw_buf.len() {
+
+    for (i, s) in args.iter().enumerate() {        
+        // Add space before subsequent args
+        if i > 0 {
+            if raw_len + 1 > raw_buf.len() {
+                break; // No space for space
+            }
             raw_buf[raw_len] = b' ';
             raw_len += 1;
         }
+        
+        // Copy string bytes
         let bytes = s.as_bytes();
-        let copy = bytes.len().min(raw_buf.len() - raw_len);
-        raw_buf[raw_len..raw_len + copy].copy_from_slice(&bytes[..copy]);
-        raw_len += copy;
+        let remaining = raw_buf.len() - raw_len;
+        let copy = bytes.len().min(remaining);
+        
+        if copy > 0 {
+            raw_buf[raw_len..raw_len + copy].copy_from_slice(&bytes[..copy]);
+            raw_len += copy;
+        } else {
+            break; // No space left
+        }
     }
+
     if let Ok(s) = core::str::from_utf8(&raw_buf[..raw_len]) {
         crate::wasm::engine::set_args(s);
     }

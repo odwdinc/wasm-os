@@ -107,21 +107,21 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             println!("virtio-blk: FAT volume mounted");
             true
         } else {
-            println!("virtio-blk: FAT mount failed, falling back to embedded image");
+            println!("virtio-blk: FAT mount failed");
             false
         }
     } else {
         false
     };
 
-    if !mounted_virtio {
-        static FS_IMG: &[u8] = include_bytes!("../../fs.img");
-        if fs::fat::mount_ramdisk(FS_IMG) {
-            println!("ramdisk: FAT volume mounted ({} bytes)", FS_IMG.len());
-        } else {
-            println!("ramdisk: FAT mount failed (image may be empty)");
-        }
-    }
+    // if !mounted_virtio {
+    //     static FS_IMG: &[u8] = include_bytes!("../../fs.img");
+    //     if fs::fat::mount_ramdisk(FS_IMG) {
+    //         println!("ramdisk: FAT volume mounted ({} bytes)", FS_IMG.len());
+    //     } else {
+    //         println!("ramdisk: FAT mount failed (image may be empty)");
+    //     }
+    // }
 
     // Populate the in-memory file table from the mounted FAT volume so that
     // the wasm engine can call `fs::find_file` with a `'static` slice.

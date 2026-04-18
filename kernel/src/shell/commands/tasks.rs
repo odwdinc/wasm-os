@@ -12,16 +12,30 @@ pub fn task_run_with(name: &str, args: &[&str]) {
     // Build the raw args string (space-joined) into a stack buffer for set_args.
     let mut raw_buf = [0u8; 128];
     let mut raw_len = 0usize;
-    for (i, s) in args.iter().enumerate() {
-        if i > 0 && raw_len < raw_buf.len() {
+
+    for (i, s) in args.iter().enumerate() {        
+        // Add space before subsequent args
+        if i > 0 {
+            if raw_len + 1 > raw_buf.len() {
+                break; // No space for space
+            }
             raw_buf[raw_len] = b' ';
             raw_len += 1;
         }
+        
+        // Copy string bytes
         let bytes = s.as_bytes();
-        let copy = bytes.len().min(raw_buf.len() - raw_len);
-        raw_buf[raw_len..raw_len + copy].copy_from_slice(&bytes[..copy]);
-        raw_len += copy;
+        let remaining = raw_buf.len() - raw_len;
+        let copy = bytes.len().min(remaining);
+        
+        if copy > 0 {
+            raw_buf[raw_len..raw_len + copy].copy_from_slice(&bytes[..copy]);
+            raw_len += copy;
+        } else {
+            break; // No space left
+        }
     }
+
     if let Ok(s) = core::str::from_utf8(&raw_buf[..raw_len]) {
         crate::wasm::engine::set_args(s);
     }
@@ -33,7 +47,7 @@ pub fn task_run_with(name: &str, args: &[&str]) {
         if wasm_argc >= 8 { break; }
         match crate::shell::parse_i32(s) {
             Some(n) => { wasm_args[wasm_argc] = n; wasm_argc += 1; }
-            None    => { crate::println!("invalid arg: {}", s); return; }
+            None    => { } //crate::println!("invalid arg: {}", s); return; 
         }
     }
 
