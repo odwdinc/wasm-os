@@ -1,7 +1,9 @@
 # Epic: Window Manager — a System 1.0-style GUI in userland WASM
 
-> **Status (2026-12-10).** In progress — Sprints 0–5 complete (work log:
-> [`wm_work.md`](wm_work.md)); Sprint 6 remaining. This epic adds the three
+> **Status (2026-12-10).** **Complete** — all seven sprints done (work log:
+> [`wm_work.md`](wm_work.md)). Measured under the MCP QEMU (KVM), 1280×720:
+> full repaint ≈16 ms, damage-only frame ≈4.4 ms (2 windows); `wm selftest`
+> PASS; regression sweep green. This epic adds the three
 > pieces a GUI needs on top of the current text OS: a **PS/2 mouse driver**
 > (kernel), **graphics fast-path host functions** (kernel), and the **window
 > manager itself** — a WASM task in `userland/wm/` that owns the screen and
@@ -502,25 +504,46 @@ menus, alert).
 **Goal:** Prove the whole milestone on a real QEMU, measure it, document it.
 
 ### Deliverables:
-* [ ] Full `wm selftest` suite covering Sprints 1–5 scenarios end-to-end
+* [x] Full `wm selftest` suite covering Sprints 1–5 scenarios end-to-end
   (boot → pattern/menu-bar pixel asserts → open → drag → resize → zoom →
-  menu → alert → PASS), deterministic and serial-assertable.
-* [ ] MCP-driven E2E: `qemu_start` → serial `wm` → serial `mouse <dx> <dy>
+  menu → alert → PASS), deterministic and serial-assertable.  *Exists since
+  Sprint 2 and extended each sprint; serial-assertable via the
+  `SELFTEST PASS` / `SELFTEST FAIL: <msg>` line.  Deviation: the desktop is
+  solid gray — the 2×2 dither "pattern" stays a stretch item for a later
+  `fb_pattern`.*
+* [x] MCP-driven E2E: `qemu_start` → serial `wm` → serial `mouse <dx> <dy>
   <btn>` injections → `screenshot` at each stage; record screenshots in the
-  work log. (Real-mouse pass in `run-qemu.sh debug` mode, manual.)
-* [ ] GUI-mode lifecycle E2E: screenshots show zero kernel text during the
+  work log. (Real-mouse pass in `run-qemu.sh debug` mode, manual.)  *Five
+  stages recorded in [`wm-screenshots/`](wm-screenshots/): desktop+window,
+  File menu, Confirm alert, Info alert, post-Ctrl-C terminal.*
+* [x] GUI-mode lifecycle E2E: screenshots show zero kernel text during the
   WM run; Ctrl+C kill → auto-release → prompt redraws on the next
-  screenshot; serial log stays complete throughout.
-* [ ] Performance audit: full-repaint and damage-repaint cost at 1280×720
+  screenshot; serial log stays complete throughout.  *PS/2 Ctrl+C (evdev 29+46)
+  killed the foreground WM; `engine::destroy` auto-released GUI mode,
+  `clear_screen()` handed the terminal back, prompt redrew; serial kept the
+  full log including `[task 0] killed (Ctrl-C)`.*
+* [x] Performance audit: full-repaint and damage-repaint cost at 1280×720
   (stretch: `env.fb_draw_us`/`fb_draw_calls` counters mirroring the
   `fb_blit_us` pattern); confirm event-driven frames ≪ 1 ms and the ~4 Hz
   full repaint is a few ms. **Measure under the MCP QEMU (KVM)** —
   sandbox-launched QEMU runs TCG and reads ~10× slower (known from the NES
-  epic).
-* [ ] Regression sweep: NES frame-12 golden checksum, `fib`/`primes`/
+  epic).  *New `wm perf` mode loops 100 full repaints + 1000 damage frames
+  (yielding per iteration like the real main loop) and prints µs/op.
+  Measured: **full ≈16 ms, damage ≈4.4 ms** (2 windows).  Two-point solve
+  attributes it: framebuffer fill ≈14 ns/px plus ≈1.6 ms scheduler yield per
+  frame.  Deviation: the plan's hypothesis (damage ≪1 ms, full "a few ms")
+  is **not met** — `fb_rect` is a per-pixel fill and every damage frame
+  repaints the whole window layer.  Interaction still smooth (4.4 ms/event);
+  follow-ups: write-combining framebuffer, batched fills, or damage-scoped
+  window repaints.  Stretch counters not added — wm-side loop timing
+  sufficed.*
+* [x] Regression sweep: NES frame-12 golden checksum, `fib`/`primes`/
   `collatz`, `httpd` TCP E2E — the kernel changes (scheduler pump, keyboard
-  refactor, host registry) must not perturb them.
-* [ ] Docs: `AGENTS.md` host-function table (+ new count 47/64, GUI-mode
+  refactor, host registry) must not perturb them.  *NES golden exact
+  (`frame12 nz=32272 cks=17e70da5`, no mismatch); `qemu.rs` 9/9 (fib,
+  primes, collatz, httpd TCP); wm_core 37 + userland 10 + i32_ops 9 +
+  keyboard 7 + mouse 6 green.*
+* [x] Docs: `AGENTS.md` host-function table (+ new count 47/64, GUI-mode
   note) and mouse driver note; `docs/architecture.md` (input path diagram,
   demux, host-fn table, GUI mode); this plan's status header updated to
   "complete" with measured numbers.

@@ -79,6 +79,52 @@ Stack size: 3 MiB (configured via `BootloaderConfig::kernel_stack_size`; the int
 - `try_sc()` — non-blocking raw scancode byte; used by `env.read_char`
 - Tracks Shift/Ctrl state; Enter triggers command dispatch in the shell editor
 
+### Mouse + Input Path (`drivers/mouse.rs`)
+
+IRQ-driven mouse with a software demux against the keyboard:
+
+```
+ PS/2 mouse (IRQ12)                 shell: mouse <dx> <dy> <btn>
+        |                                   |
+        v                                   v
+  ISR: set MOUSE_MODE,               mouse::inject()  (synthetic
+  queue 3-byte packets               packets, FIFO cap 16)
+        |                                   |
+        +--------------> mouse::pump() <----+
+                          |   (scheduler loop AND
+                          |    env.mouse_state)
+                          v
+                 cursor state (x, y, buttons),
+                 clamped to the framebuffer
+                          |
+                          v
+                env.mouse_state  ------>  WM task (userland/wm)
+```
+
+- The IRQ12 ISR (slave PIC bit 4) sets `MOUSE_MODE`; the polled drain reads
+  3-byte packets from port 0x60 into a FIFO.  `pump()` drains the FIFO into
+  the absolute cursor state and runs from both the scheduler loop and the
+  `env.mouse_state` host function.
+- `mouse::inject()` feeds the same FIFO from the shell `mouse` command — the
+  input source for headless E2E (no physical mouse required).
+- Reentrancy (WM epic Sprint 3/4 fixes): under PIT preemption `pump` and
+  `inject` can interleave across scheduler and host-function contexts.  The
+  FIFO drain + `drain_mouse` + stale-partial-packet guard run under
+  `cli`/`sti`; `drain_keyboard` runs *after* `sti` so bytes buffered behind a
+  pending IRQ12 are decoded as mouse packets, never misattributed as
+  scancodes (the real-mouse garble regression).
+- `env.mouse_state` packs x (bits 0–15), y (16–31), button mask (32–34) into
+  one i64 for the WM.
+
+### GUI Mode (`wasm/engine.rs`)
+
+- `env.gui_acquire` — exclusive screen ownership for a GUI task; while held,
+  the kernel VGA `_print`/`clear_screen` are muted (serial is unaffected), so
+  kernel text never overdraws the WM.
+- Ownership is auto-released in `engine::destroy`: a killed or crashing GUI
+  task can never strand the shell.  Release clears the framebuffer and the
+  shell prompt redraws on a clean terminal (Ctrl+C lifecycle E2E, Sprint 6).
+
 ### PIT Timer (`drivers/pit.rs`)
 
 - Configured for 1 kHz (IRQ0, divisor 1193); `ticks()` returns the monotonic tick count (1 tick = 1 ms)
@@ -261,6 +307,13 @@ All imports are resolved by name at instantiation time via the host function reg
 | `"env"."fb_blit"` | `(param i32 i32 i32)` | Blit a packed 0x00RRGGBB pixel buffer from WASM linear memory to the framebuffer (ptr, width, height); blits extending past linear memory are silently ignored |
 | `"env"."fb_blit_us"` | `() → i64` | Cumulative microseconds spent inside framebuffer blits (TSC-measured; take deltas for µs/frame) |
 | `"env"."fb_blit_calls"` | `() → i64` | Number of `fb_blit` calls since boot |
+| `"env"."mouse_state"` | `() → i64` | Packed PS/2 cursor state: bits 0–15 x, 16–31 y, 32–34 button mask (WM epic) |
+| `"env"."fb_rect"` | `(param i32 i32 i32 i32 i32)` | Clipped solid rectangle fill (x, y, w, h, rgb) — WM framebuffer fast path |
+| `"env"."fb_text"` | `(param i32 i32 i32 i32 i32 i32 i32)` | Draw 8×8-font text from linear memory (x, y, ptr, len, fg, bg, scale) |
+| `"env"."fb_dims"` | `() → i64` | Framebuffer dimensions packed into one i64 (width high, height low) |
+| `"env"."fb_pixel"` | `(param i32 i32) → i32` | Read back one pixel as 0x00RRGGBB (golden-pixel selftests) |
+| `"env"."gui_acquire"` | `() → i32` | Acquire exclusive screen ownership (GUI mode); 0 on success |
+| `"env"."gui_release"` | `() → i32` | Release exclusive screen ownership; auto-called on task destroy |
 
 **Network host functions (registered under `"net"`):**
 
@@ -281,5 +334,6 @@ All imports are resolved by name at instantiation time via the host function reg
 | `"net"."udp_recv"` | `(param i32 i32 i32) → i32` | Receive UDP datagram (handle, ptr, cap); returns byte count, or 0 if none pending or on error (non-blocking) |
 | `"net"."udp_close"` | `(param i32) → i32` | Close UDP socket; always returns 0 |
 
-The registry capacity is `MAX_HOST_FUNCS = 48` (22 `env` + 14 `net` built-ins).  Additional functions can be registered
-via `engine::register_host` before any module is spawned.
+The registry capacity is `MAX_HOST_FUNCS = 64`; 47 are registered (33 `env` + 14 `net`
+built-ins).  Additional functions can be registered via `engine::register_host`
+before any module is spawned.

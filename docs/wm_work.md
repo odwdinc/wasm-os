@@ -575,3 +575,66 @@ Live (MCP QEMU, mouse injection): File dropdown shows all three rows;
 Test Alert opens the Confirm alert over the demo window; OK dismisses
 cleanly (shadow fix verified); Apple ▸ About opens the Info alert.  Full
 host sweep green (78 tests).
+
+## Sprint 6 — E2E Suite, Performance Audit, Docs (2026-12-10, complete)
+
+### Performance audit (`wm perf`)
+
+New launch mode: 100 full repaints (`paint_all`) + 1000 damage-only frames
+(one dirty window rect drained exactly like the main loop), each iteration
+yielding via `sleep_ms(0)` so the 50 ms PIT watchdog can't suspend the loop
+mid-measurement; timings are loop averages off `env.uptime_ms`, printed in µs/op.
+Measured under the MCP QEMU (KVM), 1280×720, 2 windows:
+
+- **full repaint ≈ 16 ms/op** (≈1.05 M px: desktop fill + window layer + cursor)
+- **damage frame ≈ 4.4 ms/op** (≈0.2 M px: window-rect restore + whole window layer)
+
+A two-point solve across the two loop sizes attributes the cost: framebuffer
+fill ≈ **14 ns/px** (the `fb_rect` per-pixel loop is the bottleneck) plus a
+**≈1.6 ms fixed cost per iteration** (the scheduler yield).  The plan's
+hypothesis — damage frames ≪ 1 ms, full repaint "a few ms" — is **not met**;
+the damage model repaints the entire window layer per event, and the fill is
+per-pixel.  Interaction remains smooth (4.4 ms per input event).  Follow-ups
+recorded in the plan: write-combining framebuffer, batched fills, or
+damage-scoped window repaints.  The stretch `fb_draw_us`/`fb_draw_calls`
+counters were skipped — wm-side loop timing answered the question.
+
+### GUI-mode lifecycle E2E
+
+- Zero kernel text during the WM run: mid-run screenshots show only WM pixels
+  (kernel VGA `_print`/`clear_screen` muted in GUI mode).
+- PS/2 Ctrl+C (evdev 29 held + 46 tapped) killed the foreground WM task;
+  `engine::destroy` auto-released GUI mode and `clear_screen()` handed the
+  terminal back — the next screenshot shows a clean terminal with the prompt
+  redrawn, no ghost WM pixels.  Serial kept the complete log including
+  `[task 0] killed (Ctrl-C)`.
+
+### MCP-driven E2E + recorded screenshots
+
+Five stages captured and recorded in [`wm-screenshots/`](wm-screenshots/):
+`sprint6-desktop-window.png`, `sprint6-file-menu.png` (three-row dropdown),
+`sprint6-confirm-alert.png` (OK inverted + Cancel over a window),
+`sprint6-info-alert.png` (About This WM, single OK),
+`sprint6-after-ctrlc-kill.png` (clean terminal post-release).
+
+### Regression sweep
+
+- NES frame-12 golden: `run nes.wasm` → `[nes] frame12 nz=32272 cks=17e70da5`,
+  no `CHECKSUM MISMATCH` — exact golden values.
+- `qemu.rs` 9/9 (hello, arith, collatz, counter, fib, primes, httpd TCP E2E).
+- Host sweep: wm_core 37, userland 10, i32_ops 9, keyboard 7, mouse 6 — all
+  green.  (`cargo test` at the workspace root does not work: kernel and
+  `shared` are no_std with their own panic handlers and no host test
+  harness — the QEMU-driven suite is the regression gate.)
+
+### Docs
+
+- `docs/architecture.md`: new § Mouse + Input Path (IRQ12/FIFO/pump diagram,
+  demux, reentrancy fixes) and § GUI Mode; host-function table gained the
+  seven WM fast paths (`mouse_state`, `fb_rect`, `fb_text`, `fb_dims`,
+  `fb_pixel`, `gui_acquire`, `gui_release`); registry capacity corrected to
+  64 (47 registered).
+- `AGENTS.md`: mouse-driver note; epic line through Sprint 5 (Sprint 6 status
+  in the plan header).
+- Plan status header → **Complete** with the measured numbers; Sprint 6
+  deliverables checked with deviation notes.

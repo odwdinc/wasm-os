@@ -45,6 +45,8 @@ All 47 built-in host functions are registered in `kernel/src/wasm/engine.rs` via
 - `net.listen`, `net.connect`, `net.accept`, `net.recv`, `net.send`, `net.close`, `net.status`
 - `net.get_ip`, `net.set_ip`, `net.udp_bind`, `net.udp_connect`, `net.udp_send`, `net.udp_recv`, `net.udp_close`
 
+Mouse driver note (WM epic): `kernel/src/drivers/mouse.rs` — IRQ12 ISR sets `MOUSE_MODE` and queues 3-byte packets; `pump()` (scheduler loop + `env.mouse_state`) drains a FIFO that the shell `mouse <dx> <dy> <btn>` command also feeds (headless E2E input source), updating clamped absolute cursor state. Reentrancy fixes (Sprint 3/4): FIFO drain + `drain_mouse` + stale-partial guard under `cli`/`sti`; `drain_keyboard` runs after `sti` so bytes buffered behind a pending IRQ12 are never misdecoded as scancodes. Full input-path diagram: `docs/architecture.md` § Mouse + Input Path.
+
 Integration tests:
 - `wasm-test/tests/userland.rs` — runs userland modules host-side via `run_app` and asserts output (hello, greet, fib).
 - `wasm-test/tests/qemu.rs` — drives a real QEMU session and asserts shell/task output for hello, arith, collatz, counter, fib, and primes; the `httpd` test exercises the TCP path end-to-end (module listens on :8080, `curl` fetches the response, then `task-kill`).
