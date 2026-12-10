@@ -41,6 +41,21 @@ use core::ptr::addr_of_mut;
 pub static mut JIT_HOST_VSTACK: [i64; 64] = [0i64; 64];
 /// Virtual stack pointer into JIT_HOST_VSTACK.  Set to n_args before each host call.
 pub static mut JIT_HOST_VSP: usize = 0;
+/// Per-task snapshots of the JIT host-call marshalling state, across fiber
+/// switches (IPC epic, Sprint 1).
+///
+/// A task's `JIT_HOST_VSP` / `JIT_HOST_STATUS` are part of its execution
+/// context: a blocking host fn (`env.yield`, `env.sleep_ms`, `ipc.call`) or a
+/// watchdog preemption switches to another task, whose host calls clobber
+/// these globals before the frozen task resumes and its emitted code reads
+/// them back (`emit_host_call_check`).  Saved at the switch-out points
+/// (`host_yield` / `host_sleep_ms` / `host_ipc_call` / `note_pit_tick` in
+/// engine.rs); restored at the switch-in points (`start_task` / `resume_task`).
+pub static mut JIT_TASK_VSP: [usize; crate::wasm::engine::MAX_INSTANCES] =
+    [0; crate::wasm::engine::MAX_INSTANCES];
+/// Per-task `JIT_HOST_STATUS` counterpart of [`JIT_TASK_VSP`].
+pub static mut JIT_TASK_STATUS: [i32; crate::wasm::engine::MAX_INSTANCES] =
+    [0; crate::wasm::engine::MAX_INSTANCES];
 /// Status set by jit_call_host: 0 = ok, 1 = yielded, 2 = error/trap.
 pub static mut JIT_HOST_STATUS: i32 = 0;
 /// Set to true when a host call returns Yielded; propagated up JIT call chain.
@@ -300,6 +315,11 @@ pub unsafe extern "C" fn jit_memory_grow(delta: u64, mem_ptr: *mut u8) -> i64 {
         core::slice::from_raw_parts_mut(mem_ptr.add(old_bytes), new_bytes - old_bytes).fill(0);
         JIT_CURRENT_PAGES = (old + delta) as u64;
         JIT_MEM_LEN       = new_bytes;
+        // Keep the running pool slot's JIT ctx snapshot in sync (IPC epic,
+        // Sprint 1): the ctx is re-published on every fiber switch, so a grow
+        // not written through would silently revert this module's bounds
+        // checks on resume.
+        crate::wasm::engine::note_jit_mem_grow(JIT_MEM_LEN, JIT_CURRENT_PAGES);
         old as i64
     } else {
         crate::println!("[jit_memory_grow] FAIL: {} + {} > max {}", old, delta, JIT_MAX_PAGES);

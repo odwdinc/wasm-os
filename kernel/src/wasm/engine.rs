@@ -26,7 +26,8 @@ use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use super::loader::{load, find_export, read_memory_min_pages, for_each_func_import,
                     LoadError, read_u32_leb128};
-use super::interp::{Interpreter, InterpError, HostFn, MAX_FUNCS, STACK_DEPTH, read_i32_leb128};
+use super::interp::{Interpreter, InterpError, HostFn, MAX_FUNCS, MAX_TYPES, MAX_TABLE,
+                    STACK_DEPTH, read_i32_leb128};
 use super::ipc;
 use alloc::vec::Vec;
 
@@ -120,12 +121,117 @@ pub fn note_pit_tick(ticks: u64) {
         if !TASK_RUNNING { return; }
         let slot = CURRENT_TASK_SLOT;
         if ticks.wrapping_sub(TASK_START_TICK[slot]) >= QUANTUM_TICKS {
+            save_task_jit_state(slot); // freeze JIT host-call state across the forced switch
             TASK_PREEMPTED[slot] = true;
             TASK_RUNNING = false;
             FIBER_DONE = false;   // engine sees a plain Yielded
             PREEMPT_FLAG = true;  // ISR stub performs the switch
         }
     }
+}
+
+// ── Per-slot JIT module context (IPC epic, Sprint 1) ─────────────────────────
+//
+// The JIT publishes its module state — fn tables, host-fn table, memory
+// length, signature tables — into global statics at instantiation, and
+// JIT-compiled code reads them back at runtime (fn table for JIT→JIT calls,
+// `JIT_MEM_LEN` for bounds checks, host table for call_indirect routing).
+// While only one JIT module was ever live, re-publishing per spawn was
+// harmless; inter-task IPC runs two modules concurrently, so a second spawn
+// re-published the tables over the first module's — a suspended task woke up
+// dispatching through the WRONG module's code (its `add` call executing the
+// other module's function, its `yield` executing the other module's
+// `print_int`).  The fix: snapshot the full published set per pool slot at
+// spawn, and re-publish it on every fiber switch-in (`start_task` /
+// `resume_task`), so the globals always belong to the task that is running.
+//
+// The transient host-call marshalling state (`JIT_HOST_VSP` /
+// `JIT_HOST_STATUS`) is per-task instead — see `JIT_TASK_VSP` in
+// `jit/compile.rs` and `save_task_jit_state` below.
+
+/// Everything `compile_jit` publishes to the JIT globals for one module.
+#[derive(Clone, Copy)]
+struct JitCtx {
+    fn_table:          [usize; crate::jit::JIT_TABLE_SIZE],
+    host_fn_table:     [usize; crate::jit::JIT_TABLE_SIZE],
+    mem_len:           usize,
+    current_pages:     u64,
+    max_pages:         u64,
+    wasm_table:        [u32; MAX_TABLE],
+    wasm_table_size:   u32,
+    all_func_types:    [u32; MAX_FUNCS],
+    type_param_counts: [u32; MAX_TYPES],
+    type_result_counts:[u32; MAX_TYPES],
+}
+
+/// Per-pool-slot snapshot of the JIT globals, taken at spawn.
+static mut JIT_CTX: [Option<JitCtx>; MAX_INSTANCES] = [None; MAX_INSTANCES];
+
+/// Read back the JIT globals published for the module just compiled.
+///
+/// SAFETY: caller must hold single-core exclusive access (spawn context).
+unsafe fn snapshot_jit_ctx() -> JitCtx {
+    JitCtx {
+        fn_table:          crate::jit::JIT_FN_TABLE,
+        host_fn_table:     crate::jit::JIT_HOST_FN_TABLE,
+        mem_len:           crate::jit::compile::JIT_MEM_LEN,
+        current_pages:     crate::jit::compile::JIT_CURRENT_PAGES,
+        max_pages:         crate::jit::compile::JIT_MAX_PAGES,
+        wasm_table:        crate::jit::compile::JIT_WASM_TABLE,
+        wasm_table_size:   crate::jit::compile::JIT_WASM_TABLE_SIZE,
+        all_func_types:    crate::jit::compile::JIT_ALL_FUNC_TYPES,
+        type_param_counts: crate::jit::compile::JIT_TYPE_PARAM_COUNTS,
+        type_result_counts:crate::jit::compile::JIT_TYPE_RESULT_COUNTS,
+    }
+}
+
+/// Re-publish `slot`'s JIT state into the globals.  Called before any fiber
+/// switch-in so the running task's JIT code sees its own module.  A slot
+/// without a snapshot (should not happen for a live instance) is left alone.
+unsafe fn restore_jit_ctx(slot: usize) {
+    if let Some(ctx) = &JIT_CTX[slot] {
+        crate::jit::JIT_FN_TABLE.copy_from_slice(&ctx.fn_table);
+        crate::jit::JIT_HOST_FN_TABLE.copy_from_slice(&ctx.host_fn_table);
+        crate::jit::compile::JIT_MEM_LEN          = ctx.mem_len;
+        crate::jit::compile::JIT_CURRENT_PAGES    = ctx.current_pages;
+        crate::jit::compile::JIT_MAX_PAGES        = ctx.max_pages;
+        crate::jit::compile::JIT_WASM_TABLE.copy_from_slice(&ctx.wasm_table);
+        crate::jit::compile::JIT_WASM_TABLE_SIZE  = ctx.wasm_table_size;
+        crate::jit::compile::JIT_ALL_FUNC_TYPES.copy_from_slice(&ctx.all_func_types);
+        crate::jit::compile::JIT_TYPE_PARAM_COUNTS.copy_from_slice(&ctx.type_param_counts);
+        crate::jit::compile::JIT_TYPE_RESULT_COUNTS.copy_from_slice(&ctx.type_result_counts);
+    }
+}
+
+/// Write a `memory.grow` through to the running slot's snapshot (see
+/// `jit_memory_grow`).  Public: called from `jit/compile.rs`.
+pub fn note_jit_mem_grow(mem_len: usize, current_pages: u64) {
+    unsafe {
+        if CURRENT_TASK_SLOT < MAX_INSTANCES {
+            if let Some(ctx) = &mut JIT_CTX[CURRENT_TASK_SLOT] {
+                ctx.mem_len       = mem_len;
+                ctx.current_pages = current_pages;
+            }
+        }
+    }
+}
+
+/// Freeze the current task's JIT host-call marshalling state before a fiber
+/// switch-out.  Switch-out points: `host_yield`, `host_sleep_ms`,
+/// `host_ipc_call`, and the watchdog preempt branch of [`note_pit_tick`].
+#[inline]
+unsafe fn save_task_jit_state(slot: usize) {
+    crate::jit::compile::JIT_TASK_VSP[slot]    = crate::jit::compile::JIT_HOST_VSP;
+    crate::jit::compile::JIT_TASK_STATUS[slot] = crate::jit::compile::JIT_HOST_STATUS;
+}
+
+/// Re-publish the task's frozen host-call state at a fiber switch-in
+/// (`start_task` / `resume_task`), so the emitted `emit_host_call_check`
+/// epilogue after a blocking host call reads this task's own values.
+#[inline]
+unsafe fn restore_task_jit_state(slot: usize) {
+    crate::jit::compile::JIT_HOST_VSP    = crate::jit::compile::JIT_TASK_VSP[slot];
+    crate::jit::compile::JIT_HOST_STATUS = crate::jit::compile::JIT_TASK_STATUS[slot];
 }
 
 /// Absolute WASM function index to call when a fiber first starts.
@@ -464,6 +570,7 @@ fn host_print_int(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Resul
 /// as a normal host-function return — no `Err(Yielded)` propagation needed.
 fn host_yield(_vstack: &mut [i64], _vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
     unsafe {
+        save_task_jit_state(CURRENT_TASK_SLOT); // freeze JIT host-call state (IPC epic, Sprint 1)
         FIBER_DONE = false;
         task_context_switch(&raw mut TASK_RSP[CURRENT_TASK_SLOT], ENGINE_RSP);
     }
@@ -477,6 +584,7 @@ fn host_sleep_ms(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result
     *vsp -= 1;
     PENDING_SLEEP_MS.store(ms.max(0) as u32, Ordering::Relaxed);
     unsafe {
+        save_task_jit_state(CURRENT_TASK_SLOT); // freeze JIT host-call state (IPC epic, Sprint 1)
         FIBER_DONE = false;
         task_context_switch(&raw mut TASK_RSP[CURRENT_TASK_SLOT], ENGINE_RSP);
     }
@@ -1422,6 +1530,7 @@ fn host_ipc_call(vstack: &mut [i64], vsp: &mut usize, mem: &mut [u8]) -> Result<
     // interpreter and JIT frames alike — freezes here and resumes inside
     // this host fn when the kernel unblocks it.
     unsafe {
+        save_task_jit_state(caller); // freeze JIT host-call state (IPC epic, Sprint 1)
         FIBER_DONE = false;
         task_context_switch(&raw mut TASK_RSP[caller], ENGINE_RSP);
     }
@@ -1841,6 +1950,10 @@ pub fn spawn(name: &str, bytes: &'static [u8]) -> Result<usize, RunError> {
     #[cfg(feature = "kernel_jit")]
     crate::jit::compile::print_jit_reject_stats();
 
+    // Snapshot this module's published JIT state for per-slot restore on
+    // fiber switches (IPC epic, Sprint 1) — see the JitCtx section.
+    unsafe { JIT_CTX[slot] = Some(snapshot_jit_ctx()); }
+
     // Write instance into the pool slot.
     unsafe {
         let s = &mut POOL[slot];
@@ -1880,6 +1993,9 @@ pub fn destroy(handle: usize) {
         // strand a blocked caller, and a killed caller's outgoing request
         // can never be answered into a reused slot.
         crate::wasm::ipc::cancel_waiters_for(handle);
+        // Drop the slot's JIT ctx snapshot (IPC epic, Sprint 1) — a reused
+        // slot snapshots afresh at spawn.
+        JIT_CTX[handle] = None;
         s.inst.assume_init_drop();
         s.active = false;
         SLOT_MEM[handle].fill(0);
@@ -1946,6 +2062,18 @@ pub fn start_task(handle: usize, entry: &str, args: &[i32]) -> Result<TaskResult
             inst.interp.vstack[inst.interp.vsp] = arg as i64;
             inst.interp.vsp += 1;
         }
+        // Zero-pad missing entry args up to the export's parameter count:
+        // `task-run mod` (no args) must work when `main` declares params —
+        // both execution paths hard-fail on an underflowed entry (IPC epic,
+        // Sprint 1: `ipc_srv` mode dispatch reads its mode param).
+        let n_params = inst.interp.param_count(func_idx);
+        while inst.interp.vsp < n_params {
+            if inst.interp.vsp >= STACK_DEPTH {
+                return Err(RunError::Interp(InterpError::StackOverflow));
+            }
+            inst.interp.vstack[inst.interp.vsp] = 0;
+            inst.interp.vsp += 1;
+        }
     }
 
     unsafe {
@@ -1953,6 +2081,11 @@ pub fn start_task(handle: usize, entry: &str, args: &[i32]) -> Result<TaskResult
         PENDING_FUNC_IDX  = func_idx;
         FIBER_DONE        = false;
         TASK_PREEMPTED[handle] = false;
+
+        // This task's JIT module context + host-call state must be live
+        // before its fiber runs (IPC epic, Sprint 1).
+        restore_jit_ctx(handle);
+        restore_task_jit_state(handle);
 
         // Set up a fresh fiber stack.  The layout (growing downward from
         // stack_top = 16n) after the context switch pops 6 saved-regs + ret:
@@ -1998,6 +2131,13 @@ pub fn resume_task(handle: usize) -> Result<TaskResult, RunError> {
         if !POOL[handle].active { return Err(RunError::EntryNotFound); }
         CURRENT_TASK_SLOT = handle;
         FIBER_DONE        = false;
+
+        // This task's JIT module context + host-call state must be live
+        // before its fiber runs — including across the preempt trampoline
+        // (IPC epic, Sprint 1: another task's spawn/fiber may have run in
+        // between, re-publishing the JIT globals over this one's).
+        restore_jit_ctx(handle);
+        restore_task_jit_state(handle);
 
         // Arm the preemption watchdog, then switch to the task fiber.
         TASK_START_TICK[handle] = crate::drivers::pit::ticks();

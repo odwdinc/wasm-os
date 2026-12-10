@@ -590,6 +590,20 @@ impl<'a> Interpreter<'a> {
         // self.yield_requested = false;
     }
 
+    /// Parameter count of the function at absolute index `func_idx`
+    /// (imports first, then defined bodies), via its signature index.
+    ///
+    /// Used by `engine::start_task` to zero-pad missing entry arguments:
+    /// both execution paths (interpreter `push_frame` pops via `v_pop`, the
+    /// JIT fast paths check `vsp < n_params`) fail on an underflowed entry,
+    /// so `task-run mod` with no args must still supply `main`'s params.
+    #[allow(dead_code)] // kernel-only caller; host-test builds don't use it
+    pub fn param_count(&self, func_idx: usize) -> usize {
+        if func_idx >= MAX_FUNCS { return 0; }
+        let type_idx = self.all_func_types[func_idx];
+        if type_idx < self.type_count { self.type_param_counts[type_idx] } else { 0 }
+    }
+
     /// JIT-compile every function body this interpreter knows about.
     ///
     /// For each defined function, tries to JIT-compile the body via
@@ -652,6 +666,15 @@ impl<'a> Interpreter<'a> {
 
             // Initialise runtime statics used by JIT-emitted code.
             unsafe {
+                // Fresh publish: zero both fn tables so this module's ctx
+                // snapshot (taken by `engine::spawn` right after compile_jit)
+                // contains exactly this module's entries — no stale pointers
+                // from previously spawned modules leak into a restored ctx.
+                // With per-slot ctx save/restore (IPC epic, Sprint 1) several
+                // JIT modules can be live at once; each must see only its own
+                // dispatch tables while its fiber runs.
+                crate::jit::JIT_FN_TABLE.fill(0);
+                crate::jit::JIT_HOST_FN_TABLE.fill(0);
                 crate::jit::compile::JIT_MEM_LEN       = mem_len;
                 crate::jit::compile::JIT_CURRENT_PAGES = self.current_pages as u64;
                 crate::jit::compile::JIT_MAX_PAGES     = self.max_pages as u64;
