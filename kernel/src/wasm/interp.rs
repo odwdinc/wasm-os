@@ -19,9 +19,8 @@
 //! - Cooperative yielding happens in the engine, not here: `env.yield` and
 //!   `env.sleep_ms` switch from the task's fiber stack to the engine stack
 //!   and return `Ok(())`, so the native call chain is preserved verbatim.
-//!   The dispatch loop returns [`InterpError::Yielded`] only when the
-//!   `yield_requested` flag is set or a JIT-compiled host call reported a
-//!   yield through the JIT yield flag.
+//!   The dispatch loop returns [`InterpError::Yielded`] only when a
+//!   JIT-compiled host call reported a yield through the JIT yield flag.
 
 use super::loader::{Module, read_u32_leb128};
 use super::opcode;
@@ -224,10 +223,9 @@ pub enum InterpError {
     InvalidConversion,
     /// An opcode with the given byte value is not implemented.
     UnknownOpcode(u8),
-    /// Not a real error — interpretation suspended.  Raised when the dispatch
-    /// loop observes the `yield_requested` flag, or when a JIT-compiled host
-    /// call sets the JIT yield flag (including indirect-call dispatch
-    /// failures).  `env.yield` / `env.sleep_ms` do not use this path: they
+    /// Not a real error — interpretation suspended.  Raised when a
+    /// JIT-compiled host call sets the JIT yield flag (including
+    /// indirect-call dispatch failures).  `env.yield` / `env.sleep_ms` do not use this path: they
     /// switch fiber stacks in the engine and return `Ok(())`.  Interpreter
     /// state is intact; call [`Interpreter::resume`] to continue.
     Yielded,
@@ -375,8 +373,9 @@ pub struct Interpreter<'a> {
     pub current_pages: u32,
     max_pages:         u32,
 
-    /// Set by host functions; checked at the top of each dispatch iteration.
-    pub yield_requested: bool,
+    // Disabled: no code path sets this flag.  Was "set by host functions;
+    // checked at the top of each dispatch iteration".
+    // pub yield_requested: bool,
 
     /// Shadow-mode stop depth: `run()` exits when `fdepth` drops to this value.
     /// Normally 0 (run until all frames complete). Set by `run_shadow` so the
@@ -468,7 +467,7 @@ impl<'a> Interpreter<'a> {
             jump_table,
             current_pages: initial_pages,
             max_pages,
-            yield_requested: false,
+            // yield_requested: false,
             shadow_stop_fdepth: 0,
         })
     }
@@ -514,7 +513,7 @@ impl<'a> Interpreter<'a> {
         self.vsp             = 0;
         self.fdepth          = 0;
         self.ctrl_depth      = 0;
-        self.yield_requested = false;
+        // self.yield_requested = false;
     }
 
     /// JIT-compile every function body this interpreter knows about.
@@ -729,12 +728,13 @@ impl<'a> Interpreter<'a> {
                 if JIT_REJECT_MULTIRET > 0 {
                     crate::println!("[jit] reject multiret={}",  JIT_REJECT_MULTIRET);
                 }
-                if JIT_REJECT_CALL_INDIRECT > 0 {
-                    crate::println!("[jit] reject call_indirect={}", JIT_REJECT_CALL_INDIRECT);
-                }
-                if JIT_REJECT_FWD_CALL > 0 {
-                    crate::println!("[jit] reject fwd_call={}", JIT_REJECT_FWD_CALL);
-                }
+                // Commented out with the counters in jit/compile.rs.
+                // if JIT_REJECT_CALL_INDIRECT > 0 {
+                //     crate::println!("[jit] reject call_indirect={}", JIT_REJECT_CALL_INDIRECT);
+                // }
+                // if JIT_REJECT_FWD_CALL > 0 {
+                //     crate::println!("[jit] reject fwd_call={}", JIT_REJECT_FWD_CALL);
+                // }
                 if JIT_REJECT_TOO_MANY_LOCALS > 0 {
                     crate::println!("[jit] reject too_many_locals={}", JIT_REJECT_TOO_MANY_LOCALS);
                 }
@@ -899,10 +899,11 @@ impl<'a> Interpreter<'a> {
         }
 
         'outer: while self.fdepth > self.shadow_stop_fdepth {
-            if self.yield_requested {
-                self.yield_requested = false;
-                return Err(InterpError::Yielded);
-            }
+            // Disabled with the `yield_requested` field: no code path sets it.
+            // if self.yield_requested {
+            //     self.yield_requested = false;
+            //     return Err(InterpError::Yielded);
+            // }
 
             // Hoist frame fields into locals — avoids repeated array indexing
             // through the hot loop.  Written back at the end of each iteration

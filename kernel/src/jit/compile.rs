@@ -53,14 +53,14 @@ pub static mut JIT_EXITED: bool = false;
 pub static mut JIT_REJECT_OPS: [u32; 256] = [0u32; 256];
 /// Functions rejected because result_count > 1.
 pub static mut JIT_REJECT_MULTIRET: u32 = 0;
-/// Rejection counter for OP_CALL_INDIRECT.  Not incremented: call_indirect
-/// is compiled and dispatched at runtime through `jit_call_indirect_dispatch`.
-pub static mut JIT_REJECT_CALL_INDIRECT: u32 = 0;
-/// Rejection counter for direct calls to not-yet-compiled callees.  Not
-/// incremented: forward calls compile — the call loads the callee from
-/// JIT_FN_TABLE at runtime, and an empty slot is diagnosed via
-/// `jit_null_slot_dbg`.
-pub static mut JIT_REJECT_FWD_CALL: u32 = 0;
+// Commented out: never incremented — call_indirect is compiled and
+// dispatched at runtime through `jit_call_indirect_dispatch`, and forward
+// calls compile (an empty JIT_FN_TABLE slot is diagnosed via
+// `jit_null_slot_dbg` instead).
+// /// Rejection counter for OP_CALL_INDIRECT.
+// pub static mut JIT_REJECT_CALL_INDIRECT: u32 = 0;
+// /// Rejection counter for direct calls to not-yet-compiled callees.
+// pub static mut JIT_REJECT_FWD_CALL: u32 = 0;
 /// Functions rejected because n_params + n_declared_locals > MAX_LOCALS.
 /// The caller-side locals area is fixed at MAX_LOCALS slots; exceeding it
 /// would let the prologue's zero-init loop scribble over the caller's
