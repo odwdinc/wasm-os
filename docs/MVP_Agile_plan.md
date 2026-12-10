@@ -1,3 +1,8 @@
+> **Historical plan.** Sprints 1–4 of this MVP plan are complete; the checked
+> items record the plan as written, not necessarily today's implementation
+> details.  For current behaviour see [architecture.md](architecture.md),
+> [wasm-runtime.md](wasm-runtime.md), and the README.
+
 # 🚀 MVP Goal (Definition of Done)
 
 By the end:

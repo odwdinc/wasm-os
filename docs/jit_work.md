@@ -422,7 +422,7 @@ single **signed** `i32.lt_s`:
 
 ```wasm
 local.get 5        ;; ppuctl,   i32.load8_s → 0x0000_0000_FFFF_FFA8
-local.get 4        ;; ppustatus, i32.load8_s → 0x0000_0000_FFFF_FFF80
+local.get 4        ;; ppustatus, i32.load8_s → 0x0000_0000_FFFF_FF80
 i32.and
 i32.const 0
 i32.lt_s           ;; wants -128 < 0 (true); the 64-bit cmp saw 0x…FF80 > 0
@@ -500,4 +500,3 @@ Still present:
   the trampoline (currently silent — no mismatches occur).
 - `JIT_TRACE_FN` / `JIT_DUMP_FN` (both `u32::MAX`, i.e. inert) and
   `JIT_OOB_TRACE` (also `false`) — general-purpose knobs for the next defect.
-  `ADDRS`). `nes.wasm` in `disk.img` is the 49,553-byte instrumented build.

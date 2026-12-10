@@ -1,5 +1,11 @@
 # Post-MVP Roadmap
 
+> **Historical plan.** Sprints A–E and G of this roadmap are complete; the
+> checked items record the plan as written, not necessarily today's
+> implementation details.  For current behaviour see
+> [architecture.md](architecture.md), [wasm-runtime.md](wasm-runtime.md),
+> and the README.
+
 This document scopes out work that begins after the MVP is complete (Sprints 1–4).
 Each sprint assumes the previous one is done. Dependencies are noted where they exist.
 

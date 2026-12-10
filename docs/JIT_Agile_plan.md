@@ -15,7 +15,7 @@
 
 ### Deliverables:
 * [x] Call `make_jit_executable()` in `kernel/src/main.rs` at boot, after the IDT and PIT are initialised but before the scheduler starts. Without this, any JIT'd function pointer invocation faults immediately.
-* [x] Verify `JIT_BUF_SIZE` is large enough for AOT of all nes.wasm functions. Measure: dump `jit_used()` after compiling all bodies at spawn time. **Measured:** nes.wasm is **155 functions** and a full AOT costs **642,729 bytes (~628 KiB)** — over the 400 KiB budget, so `JIT_BUF_SIZE` was raised to **8 MiB** (`kernel/src/jit/mod.rs:66`). Selective / hot-only JIT is not needed. The spawn-time line `[jit] compiled N/M functions (X bytes used)` already satisfies Sprint 6's "buffer usage report".
+* [x] Verify `JIT_BUF_SIZE` is large enough for AOT of all nes.wasm functions. Measure: dump `jit_used()` after compiling all bodies at spawn time. **Measured:** nes.wasm is **155 functions** and a full AOT costs **642,729 bytes (~628 KiB)** — over the 400 KiB budget, so `JIT_BUF_SIZE` was raised to **8 MiB** (`kernel/src/jit/mod.rs`). Selective / hot-only JIT is not needed. The spawn-time line `[jit] compiled N/M functions (X bytes used)` already satisfies Sprint 6's "buffer usage report".
 
 ### Success:
 `make_jit_executable()` called, no page-fault on a hand-written test stub invoked via `jit_alloc`.
@@ -57,7 +57,7 @@ ms/frame drops measurably (target: <600ms). Opcode counter validates throughput 
   R14 = globals base (*mut i64, passed in as arg)
   R15 = mem base     (*mut u8,  passed in as arg)
   ```
-  JIT function signature (System V AMD64) — `kernel/src/jit/emit.rs:687`:
+  JIT function signature (System V AMD64) — `JitFn` in `kernel/src/jit/emit.rs`:
   ```rust
   pub type JitFn = unsafe extern "C" fn(*mut u8, *mut i64, *mut i64) -> i64;
   //                                  RDI=mem   RSI=globals  RDX=locals base
@@ -84,7 +84,7 @@ ms/frame drops measurably (target: <600ms). Opcode counter validates throughput 
   - `return` → restore RSP (unwind locals), emit epilogue + `ret`
   - Returns `false` for any unrecognised opcode → caller falls back to interpreter for that function
 
-* [x] **JIT table** — `JIT_FN_TABLE: [usize; JIT_TABLE_SIZE]` (`jit/mod.rs:55`): a single global indexed by *absolute* function index, holding the generated code pointer, `0` = not compiled. Populated at spawn time for functions that compile successfully; a miss falls back to the interpreter. (The original sketch was a per-instance `[Option<fn>; MAX_FUNCS]`; the absolute-index global is what landed.)
+* [x] **JIT table** — `JIT_FN_TABLE: [usize; JIT_TABLE_SIZE]` (`jit/mod.rs`): a single global indexed by *absolute* function index, holding the generated code pointer, `0` = not compiled. Populated at spawn time for functions that compile successfully; a miss falls back to the interpreter. (The original sketch was a per-instance `[Option<fn>; MAX_FUNCS]`; the absolute-index global is what landed.)
 
 * [x] **Call from interpreter into JIT** — when `OP_CALL` targets a JIT-compiled function index, invoke the native pointer directly instead of pushing an interpreter frame, passing the mem base, globals base and locals base.
 
@@ -138,12 +138,12 @@ the game has not enabled rendering yet).
 * [x] **Globals** — `global.get N` / `global.set N` → `[R14 + N*8]` (landed in Sprint 4).
 * [x] **Remaining i32 ops** — all comparisons, clz/ctz/popcnt, div/rem (landed in Sprint 4).
 * [x] **i64 arithmetic** — full group (landed in Sprint 4).
-* [x] **`call_indirect`** — landed, but *not* as the inline `call [table + idx*8]` originally sketched. Emitted code marshals SysV AMD64 args and calls the `jit_call_indirect_dispatch` trampoline (`compile.rs:166`), which does the table bounds check, the null-entry and abs-index range checks, a **runtime signature check** against `JIT_ALL_FUNC_TYPES[abs]` (comparing type *indices*, matching the interpreter's `IndirectCallTypeMismatch` — strictly stronger than comparing arity), then dispatches to `JIT_FN_TABLE[abs]` or the host-fn table.
+* [x] **`call_indirect`** — landed, but *not* as the inline `call [table + idx*8]` originally sketched. Emitted code marshals SysV AMD64 args and calls the `jit_call_indirect_dispatch` trampoline (`compile.rs`), which does the table bounds check, the null-entry and abs-index range checks, a **runtime signature check** against `JIT_ALL_FUNC_TYPES[abs]` (comparing type *indices*, matching the interpreter's `IndirectCallTypeMismatch` — strictly stronger than comparing arity), then dispatches to `JIT_FN_TABLE[abs]` or the host-fn table.
 * [x] **Operand-size correctness** (added 2026-12-09 — this was the blocker). The JIT keeps WASM **i32** values zero-extended into 64-bit registers, but every comparison and every branch condition was emitted with a 64-bit `test`/`cmp`. Two fixes:
   - `emit_icmp32` (`0x3B` **without** REX.W) for all ten `OP_I32_*` comparisons; `emit_icmp` stays for i64. Without it, `PPU::try_nmi()`'s `&&` — which LLVM folds into a signed `i32.lt_s` over two `i32.load8_s` values — read `0x…FF80` as a large positive number, so the NMI never fired and the screen stayed black. `jit_work.md` §4g.
   - `emit_test32` (`0x85 /r`, no REX.W) for the four places that *test* an i32: `OP_IF`, `OP_BR_IF`, `OP_I32_EQZ`, `OP_SELECT`.
   Audited and already safe, do not re-check: i32 memory addresses are masked `and rax, 0xFFFFFFFF` on both load and store paths; `i32.{div,rem}` use 32-bit operands; rotl/rotr/clz/ctz/popcnt are 32-bit encodings; `i32.wrap_i64` / `i64.extend_i32_{s,u}` normalise via `mov eax, eax` / `movsxd`.
-* [x] **Fallback audit — counter.** `JIT_MISS_COUNT` (`compile.rs:94`) is incremented in `interp.rs:1922` whenever the interpreter is entered for a function expected to be JIT'd, and reset at `interp.rs:592`.
+* [x] **Fallback audit — counter.** `JIT_MISS_COUNT` (`compile.rs`) is incremented in `interp.rs` whenever the interpreter is entered for a function expected to be JIT'd, and reset at the start of each compilation run.
 * [ ] **Fallback audit — reporting.** The counter is not printed anywhere yet. Add it to the frame report (or the spawn line) so a regression to interpreter fallback is visible without a debugger. Target: zero misses during a NES run.
 
 ### Success:
@@ -154,10 +154,10 @@ the game has not enabled rendering yet).
 **Goal:** Accurate frame timing + final tuning. Ship it.
 
 ### Deliverables:
-* [ ] **RDTSC frame pacing in nes-wasm** — use `uptime_ms()` (now sub-ms via RDTSC from Sprint 1) for proper elapsed/sleep calculation. The `elapsed < 16` branch is still commented out in `nes-wasm/src/lib.rs`; at 77 ms/frame it is not yet what limits throughput, so this is pacing only, not speed.
-* [x] **`sleep_ms` accuracy** — done. The frame loop calls `sleep_ms(0)` (cooperative yield only) and the `sleep_ms(16 - elapsed)` call is commented out, so nothing sleeps a minimum of 10ms per frame.
+* [ ] **RDTSC frame pacing in nes-wasm** — use `uptime_ms()` (sub-ms via RDTSC since Sprint 1) for proper elapsed/sleep calculation. The `nes-wasm/src/lib.rs` frame loop currently has no pacing code at all — it just calls `sleep_ms(0)`; at 77 ms/frame pacing is not yet what limits throughput, so this is pacing only, not speed.
+* [x] **`sleep_ms` accuracy** — done. The frame loop calls `sleep_ms(0)` (cooperative yield only), so nothing sleeps a minimum of 10ms per frame.
 * [ ] **`fb_blit` performance audit** — blitting 256×240 = 61,440 pixels through VGA MMIO every frame. Measure time spent in `host_fb_blit` using RDTSC before/after. If >2ms, investigate batching or DMA-style copy. **Do this first** — at 77 ms/frame it is the cheapest way to find out how much of the gap is not JIT.
-* [x] **JIT buffer usage report** — done; the spawn line prints `jit_used()` (`interp.rs:713`). 512 KiB was *not* sufficient (628 KiB needed), so `JIT_BUF_SIZE` is now 8 MiB. No call-count threshold needed.
+* [x] **JIT buffer usage report** — done; the spawn-time compile line prints `jit_used()`. 512 KiB was *not* sufficient (628 KiB needed), so `JIT_BUF_SIZE` is now 8 MiB. No call-count threshold needed.
 * [x] **`wee_alloc` correctness under JIT** — verified. `memory.grow` works and nes.wasm runs for hundreds of frames without faulting under the JIT.
 * [ ] **Final profiling pass** — use per-function call counters (Sprint 1 stretch goal) to identify any remaining hot interpreter path. Compile and tune. This is the main remaining lever on the 77 → 16 ms gap.
 * [ ] **Regression test** — run `fib.wasm`, `primes.wasm`, `httpd.wasm` under JIT to confirm no breakage from the new dispatch path. Also worth adding a frame-checksum assertion to nes-wasm: `cks=5dc0f7d280` at frame 12 is a one-line golden value that would have caught both Sprint 4/5 correctness bugs immediately.
