@@ -12,9 +12,35 @@
 #![allow(dead_code)]
 use bootloader_api::info::{FrameBufferInfo, PixelFormat};
 use spin::Mutex;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use core::fmt::{Write};
 use alloc::string::String;
+
+// ---------------------------------------------------------------------------
+// GUI mode — exclusive framebuffer ownership (WM epic, Sprint 1)
+//
+// While a WASM task holds the screen registration (`env.gui_acquire`), the
+// text path is muted: `_print` becomes a no-op and `clear_screen` is gated, so
+// kernel strings (prompt echo, `[task N] done`, autocomplete listings, `edit`
+// output) never touch the framebuffer.  The `print!` macro's serial half is
+// untouched, so every string still reaches the serial console.  Set by the
+// engine when a task acquires/releases the screen and auto-cleared when the
+// owning task dies (see `wasm::engine::destroy`).
+// ---------------------------------------------------------------------------
+
+static GUI_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Turn GUI mode on/off.  While on, [`_print`] and [`clear_screen`] skip the
+/// framebuffer (serial output is unaffected).
+pub fn set_gui_active(on: bool) {
+    GUI_ACTIVE.store(on, Ordering::Relaxed);
+}
+
+/// `true` while a task exclusively owns the framebuffer.
+pub fn gui_active() -> bool {
+    GUI_ACTIVE.load(Ordering::Relaxed)
+}
 
 
 // ANSI SGR — reset
@@ -538,6 +564,88 @@ impl VgaBuffer {
         }
     }
 
+    /// Fill an axis-aligned rectangle with a solid color, clipped to the
+    /// framebuffer.  `x`/`y`/`w`/`h` are pixels (top-left origin); `rgb` is
+    /// `0x00RRGGBB`.  The caller holds the WRITER lock (the free [`fill_rect`]
+    /// acquires it once).  Byte-wise volatile writes for now — Sprint 6
+    /// measures and optimizes (row-blast / pattern cache) if it's too slow.
+    fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, rgb: u32) {
+        if w <= 0 || h <= 0 { return; }
+        let r = ((rgb >> 16) & 0xFF) as u8;
+        let g = ((rgb >> 8) & 0xFF) as u8;
+        let b = (rgb & 0xFF) as u8;
+        let sw = self.info.width as i32;
+        let sh = self.info.height as i32;
+        let x0 = x.max(0).min(sw);
+        let y0 = y.max(0).min(sh);
+        let x1 = x.saturating_add(w).max(x0).min(sw);
+        let y1 = y.saturating_add(h).max(y0).min(sh);
+        if x0 >= x1 || y0 >= y1 { return; }
+        let bpp = self.info.bytes_per_pixel;
+        let stride = self.info.stride;
+        let bgr = matches!(self.info.pixel_format, PixelFormat::Bgr);
+        let count = (x1 - x0) as usize;
+        for py in y0..y1 {
+            let row_start = ((py as usize).saturating_mul(stride) + (x0 as usize)).saturating_mul(bpp);
+            if row_start.saturating_add(count.saturating_mul(bpp)) > self.buf_len {
+                break;
+            }
+            // SAFETY: row_start + count*bpp <= buf_len checked above.
+            unsafe {
+                let base = self.buf.add(row_start);
+                for i in 0..count {
+                    let off = i * bpp;
+                    if bgr {
+                        base.add(off).write_volatile(b);
+                        base.add(off + 1).write_volatile(g);
+                        base.add(off + 2).write_volatile(r);
+                    } else {
+                        base.add(off).write_volatile(r);
+                        base.add(off + 1).write_volatile(g);
+                        base.add(off + 2).write_volatile(b);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Draw ASCII text from `s` (bytes 32–126; anything else renders as a
+    /// space) at (`x`, `y`) using the 8×8 FONT.  `fg`/`bg` are `0x00RRGGBB`;
+    /// `scale` is clamped to 1 or 2 (each glyph pixel becomes scale×scale).
+    /// Each cell is filled with `bg` first, then the glyph pixels drawn in
+    /// `fg`.  The caller holds the WRITER lock (the free [`draw_text`]
+    /// acquires it once).  Advances left-to-right; clips at the right edge.
+    fn draw_text(&mut self, x: i32, y: i32, s: &[u8], fg: u32, bg: u32, scale: u32) {
+        let scale = if scale >= 2 { 2usize } else { 1usize };
+        let fr = ((fg >> 16) & 0xFF) as u8;
+        let fgc = ((fg >> 8) & 0xFF) as u8;
+        let fb = (fg & 0xFF) as u8;
+        let cell_w = (CHAR_W * scale) as i32;
+        let cell_h = (CHAR_H * scale) as i32;
+        let sw = self.info.width as i32;
+        let mut cx = x;
+        for &byte in s {
+            let code = byte as usize;
+            let glyph = if (32..=126).contains(&code) { FONT[code - 32] } else { FONT[0] };
+            // Cell background.
+            self.fill_rect(cx, y, cell_w, cell_h, bg);
+            // Glyph pixels as scale×scale blocks (skip off-screen).
+            for (row_i, &row_bits) in glyph.iter().enumerate() {
+                for col_i in 0..CHAR_W {
+                    if (row_bits >> (7 - col_i)) & 1 == 1 {
+                        let px = cx + col_i as i32 * scale as i32;
+                        let py = y + row_i as i32 * scale as i32;
+                        if px >= 0 && py >= 0 && px < sw && (py as usize) < self.info.height {
+                            self.put_pixel(px as usize, py as usize, fr, fgc, fb);
+                        }
+                    }
+                }
+            }
+            cx += cell_w;
+            if cx >= sw { break; }
+        }
+    }
+
     /// Write a single character, advancing the cursor.
     ///
     /// - `'\n'` moves to the start of the next row.
@@ -650,7 +758,11 @@ pub fn init(buf: &mut [u8], info: FrameBufferInfo) {
 }
 
 /// Clear the screen and reset the cursor to (0, 0).
+/// Gated in GUI mode so a shell `clear` can't wipe the WM's framebuffer.
 pub fn clear_screen() {
+    if GUI_ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
     if let Some(w) = WRITER.lock().as_mut() {
         w.clear_screen();
     }
@@ -716,9 +828,57 @@ pub fn set_pixel(x: i32, y: i32, rgb: u32) {
     }
 }
 
+/// Fill a solid-color rectangle (`rgb` = `0x00RRGGBB`) at (`x`, `y`) with
+/// size (`w`, `h`) pixels, clipped to the framebuffer.  One lock acquisition.
+/// Backs the `fb_rect` host fn (WM epic, Sprint 1).
+pub fn fill_rect(x: i32, y: i32, w: i32, h: i32, rgb: u32) {
+    if let Some(vb) = WRITER.lock().as_mut() {
+        vb.fill_rect(x, y, w, h, rgb);
+    }
+}
+
+/// Draw ASCII text from `s` (bytes 32–126; anything else → space) at
+/// (`x`, `y`) using the kernel 8×8 FONT.  `fg`/`bg` are `0x00RRGGBB`; `scale`
+/// is clamped to 1 or 2.  One lock acquisition.  Backs the `fb_text` host fn.
+pub fn draw_text(x: i32, y: i32, s: &[u8], fg: u32, bg: u32, scale: u32) {
+    if let Some(vb) = WRITER.lock().as_mut() {
+        vb.draw_text(x, y, s, fg, bg, scale);
+    }
+}
+
+/// Read one pixel as `0x00RRGGBB`; returns 0 if out of bounds.  Test /
+/// assertion hook for the WM selftest (golden-pixel checks).  One lock.
+pub fn get_pixel(x: i32, y: i32) -> u32 {
+    if x < 0 || y < 0 { return 0; }
+    if let Some(vb) = WRITER.lock().as_ref() {
+        let bpp = vb.info.bytes_per_pixel;
+        let off = (y as usize).saturating_mul(vb.info.stride).saturating_add(x as usize).saturating_mul(bpp);
+        if off + bpp > vb.buf_len { return 0; }
+        // SAFETY: bounds checked above; read-only access to valid framebuffer.
+        unsafe {
+            let (r, g, b) = match vb.info.pixel_format {
+                PixelFormat::Bgr => (
+                    *vb.buf.add(off + 2), *vb.buf.add(off + 1), *vb.buf.add(off),
+                ),
+                _ => (
+                    *vb.buf.add(off), *vb.buf.add(off + 1), *vb.buf.add(off + 2),
+                ),
+            };
+            ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
+        }
+    } else {
+        0
+    }
+}
+
 /// Called by the print! macro — writes to the VGA framebuffer only.
 /// The print! macro also calls serial::_print separately.
 pub fn _print(args: core::fmt::Arguments) {
+    // GUI mode: a task exclusively owns the framebuffer, so kernel text is
+    // muted here (the serial half of print! still logs it).  See GUI_ACTIVE.
+    if GUI_ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
     // Format to a complete string first so the ANSI parser never sees a
     // sequence split across multiple write_str calls (which write_fmt does
     // for each literal piece and argument in a format string separately).

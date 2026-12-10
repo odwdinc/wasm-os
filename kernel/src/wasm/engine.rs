@@ -67,6 +67,14 @@ static mut ENGINE_RSP: usize = 0;
 #[no_mangle]
 static mut CURRENT_TASK_SLOT: usize = 0;
 
+/// Instance handle of the task that exclusively owns the framebuffer
+/// ("GUI mode"), or `usize::MAX` when no task holds it.  Set by
+/// [`host_gui_acquire`], cleared by [`host_gui_release`], and auto-cleared in
+/// [`destroy`] when the owning task dies by any path — so a killed or
+/// crashing WM can never strand the shell.  While set, `vga::_print` /
+/// `vga::clear_screen` are muted (serial still logs everything).
+static mut GUI_TASK_SLOT: usize = usize::MAX;
+
 // ── Preemption watchdog ───────────────────────────────────────────────────────
 //
 // The scheduler is cooperative: a task that never calls `env.yield` (or gets
@@ -349,7 +357,8 @@ static mut SLOT_MEM: [[u8; MAX_MEM_PAGES as usize * PAGE_SIZE]; MAX_INSTANCES] =
 // ── Host function registry ────────────────────────────────────────────────────
 
 /// Maximum number of host functions that can be registered.
-pub const MAX_HOST_FUNCS: usize = 48;
+/// Raised 48 → 64 in WM epic Sprint 1 (graphics fast paths + GUI mode).
+pub const MAX_HOST_FUNCS: usize = 64;
 
 #[derive(Clone, Copy)]
 struct HostEntry {
@@ -944,6 +953,106 @@ fn host_fb_blit(vstack: &mut [i64], vsp: &mut usize, mem: &mut [u8]) -> Result<(
     Ok(())
 }
 
+// ── WM epic, Sprint 1: graphics fast paths + GUI-mode ownership ───────────────
+
+/// `fb_rect(x, y, w, h, rgb)` — fill a solid rectangle (`rgb` = `0x00RRGGBB`),
+/// clipped to the screen.  One lock acquisition.
+fn host_fb_rect(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
+    if *vsp < 5 { return Err(InterpError::StackUnderflow); }
+    let rgb = vstack[*vsp - 1] as u32;
+    let h   = vstack[*vsp - 2] as i32;
+    let w   = vstack[*vsp - 3] as i32;
+    let y   = vstack[*vsp - 4] as i32;
+    let x   = vstack[*vsp - 5] as i32;
+    *vsp -= 5;
+    crate::vga::fill_rect(x, y, w, h, rgb);
+    Ok(())
+}
+
+/// `fb_text(x, y, ptr, len, fg, bg, scale)` — draw ASCII 32–126 from linear
+/// memory at (`x`, `y`) using the kernel 8×8 FONT; non-printable bytes render
+/// as space.  `fg`/`bg` are `0x00RRGGBB`; `scale` is clamped to 1 or 2.
+fn host_fb_text(vstack: &mut [i64], vsp: &mut usize, mem: &mut [u8]) -> Result<(), InterpError> {
+    if *vsp < 7 { return Err(InterpError::StackUnderflow); }
+    let scale = vstack[*vsp - 1] as u32;
+    let bg    = vstack[*vsp - 2] as u32;
+    let fg    = vstack[*vsp - 3] as u32;
+    let len   = vstack[*vsp - 4] as usize;
+    let ptr   = vstack[*vsp - 5] as usize;
+    let y     = vstack[*vsp - 6] as i32;
+    let x     = vstack[*vsp - 7] as i32;
+    *vsp -= 7;
+    let end = ptr.saturating_add(len).min(mem.len());
+    let s: &[u8] = if ptr <= end { &mem[ptr..end] } else { &[] };
+    crate::vga::draw_text(x, y, s, fg, bg, scale);
+    Ok(())
+}
+
+/// `fb_dims() → i64` — framebuffer `width | (height << 32)`.
+fn host_fb_dims(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
+    if *vsp >= STACK_DEPTH { return Err(InterpError::StackOverflow); }
+    let (w, h) = crate::vga::dims();
+    vstack[*vsp] = (w as u32 as i64) | ((h as u32 as i64) << 32);
+    *vsp += 1;
+    Ok(())
+}
+
+/// `fb_pixel(x, y) → i32` — read one pixel as `0x00RRGGBB`; 0 if out of
+/// bounds.  WM-selftest golden-pixel assertion hook.
+fn host_fb_pixel(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
+    if *vsp < 2 { return Err(InterpError::StackUnderflow); }
+    let y = vstack[*vsp - 1] as i32;
+    let x = vstack[*vsp - 2] as i32;
+    *vsp -= 2;
+    // vstack slots are i64; the i32 result (0x00RRGGBB, top bit clear) is
+    // zero-extended into the slot for the WASM caller to read as i32.
+    vstack[*vsp] = crate::vga::get_pixel(x, y) as i64;
+    *vsp += 1;
+    Ok(())
+}
+
+/// `gui_acquire() → i32` — register the calling task as the exclusive screen
+/// owner: while registered, kernel VGA text is suppressed (serial still logs
+/// everything) and `clear` is gated.  Returns 0 on success, -1 if the screen
+/// is already owned by another task.
+fn host_gui_acquire(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
+    if *vsp >= STACK_DEPTH { return Err(InterpError::StackOverflow); }
+    let r = unsafe {
+        if GUI_TASK_SLOT != usize::MAX {
+            -1i64
+        } else {
+            GUI_TASK_SLOT = CURRENT_TASK_SLOT;
+            crate::vga::set_gui_active(true);
+            0i64
+        }
+    };
+    vstack[*vsp] = r;
+    *vsp += 1;
+    Ok(())
+}
+
+/// `gui_release() → i32` — release the screen registration (owner only);
+/// returns 0 on success, -1 otherwise.  Auto-release on task death makes this
+/// optional cleanup.
+fn host_gui_release(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
+    if *vsp >= STACK_DEPTH { return Err(InterpError::StackOverflow); }
+    let r = unsafe {
+        if GUI_TASK_SLOT != usize::MAX && GUI_TASK_SLOT == CURRENT_TASK_SLOT {
+            GUI_TASK_SLOT = usize::MAX;
+            crate::vga::set_gui_active(false);
+            // Hand the screen back to the shell: wipe the WM frame so the
+            // prompt redraws on a clean terminal instead of ghost pixels.
+            crate::vga::clear_screen();
+            0i64
+        } else {
+            -1i64
+        }
+    };
+    vstack[*vsp] = r;
+    *vsp += 1;
+    Ok(())
+}
+
 fn host_net_listen(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
     if *vsp < 1 { return Err(InterpError::StackUnderflow); }
     let port = vstack[*vsp - 1] as u16;
@@ -1235,6 +1344,13 @@ pub fn init_host_fns() {
     register_host("env", "fb_blit_us",      host_fb_blit_us);
     register_host("env", "fb_blit_calls",   host_fb_blit_calls);
     register_host("env", "mouse_state",  host_mouse_state);
+    // WM epic, Sprint 1: graphics fast paths + GUI-mode exclusive ownership.
+    register_host("env", "fb_rect",     host_fb_rect);
+    register_host("env", "fb_text",     host_fb_text);
+    register_host("env", "fb_dims",     host_fb_dims);
+    register_host("env", "fb_pixel",    host_fb_pixel);
+    register_host("env", "gui_acquire", host_gui_acquire);
+    register_host("env", "gui_release", host_gui_release);
 
     register_host("net", "listen",      host_net_listen);
     register_host("net", "connect",     host_net_connect);
@@ -1539,6 +1655,17 @@ pub fn destroy(handle: usize) {
     unsafe {
         let s = &mut POOL[handle];
         if !s.active { return; }
+        // Auto-release GUI mode if the dying task exclusively owned the
+        // screen — every task-exit path (task_step completion/error, kill,
+        // env.exit) funnels through here, so a killed or crashing WM can
+        // never strand the shell (WM epic, Sprint 1).
+        if GUI_TASK_SLOT == handle {
+            GUI_TASK_SLOT = usize::MAX;
+            crate::vga::set_gui_active(false);
+            // Hand the screen back to the shell: wipe the WM frame so the
+            // prompt redraws on a clean terminal instead of ghost pixels.
+            crate::vga::clear_screen();
+        }
         s.inst.assume_init_drop();
         s.active = false;
         SLOT_MEM[handle].fill(0);

@@ -1,0 +1,18 @@
+[workspace]
+
+[package]
+name = "wm"
+version = "0.1.0"
+edition = "2021"
+description = "System 1.0-style window manager (WM epic) — a userland WASM task that owns the screen"
+
+[lib]
+crate-type = ["cdylib"]
+name = "wm"
+
+# No dependencies: fixed arrays, no allocator (WM plan, Sprint 1).
+[dependencies]
+
+[profile.release]
+opt-level = 'z'
+lto = true
