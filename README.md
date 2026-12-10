@@ -11,8 +11,8 @@
 - **WebAssembly as the system ABI** — not POSIX, not native binaries
 - **VM-based isolation** — sandboxing via the WASM memory model
 - **Host functions** instead of syscalls
-- **Persistent FAT filesystem** — virtio-blk disk or embedded ramdisk fallback
-- **Cooperative scheduling** — round-robin task queue with PIT-driven sleep wakeup
+- **Persistent FAT filesystem** — virtio-blk disk (`disk.img`)
+- **Cooperative scheduling** — round-robin task queue with PIT-driven sleep wakeup and a 50 ms preemption watchdog
 
 > What if the OS *was* a WebAssembly runtime?
 
@@ -53,14 +53,14 @@ Hello from WASM-First OS!
 
 ### Requirements
 
-- Rust with `x86_64-unknown-none` target
+- Rust with `x86_64-unknown-none` (kernel) and `wasm32-unknown-unknown` (userland crates) targets
 - `wabt` (for `wat2wasm`)
 - QEMU (`qemu-system-x86_64`)
 - `dosfstools` + `mtools` (for `mkfs.fat` / `mcopy`)
 
 ```bash
-# Install Rust target
-rustup target add x86_64-unknown-none
+# Install Rust targets
+rustup target add x86_64-unknown-none wasm32-unknown-unknown
 
 # Ubuntu/Debian dependencies
 sudo apt install wabt qemu-system-x86 dosfstools mtools
@@ -79,21 +79,18 @@ sudo apt install wabt qemu-system-x86 dosfstools mtools
 ./tools/run-qemu.sh           # boot in QEMU
 ```
 
-### Disk Images
+### Disk Image
 
-Two images are produced by `tools/pack-fs.sh`:
-
-| Image | Size | Purpose |
-|---|---|---|
-| `fs.img` | Fixed 2 MiB FAT12 | Embedded fallback — baked into the kernel binary |
-| `disk.img` | Configurable (default 32 MiB) | Mounted as virtio-blk at boot |
+`tools/pack-fs.sh` packs `userland/**/*.wasm` plus `data/*` into a single FAT
+volume, `disk.img` (default 32 MiB; any size ≥ 2 MiB, FAT12/16/32 chosen by
+`mkfs.fat`).  `run-qemu.sh` attaches it as a virtio-blk device when present;
+the kernel mounts it at boot and loads every file into the in-memory file
+table.  Without a mounted volume the file table stays empty.
 
 ```bash
 # Custom disk size
-./tools/pack-fs.sh --disk-size 128M userland/*.wasm
+./tools/pack-fs.sh --disk-size 128M
 ```
-
-The kernel always tries to mount `disk.img` via virtio-blk first. If that fails it falls back to the embedded `fs.img`.
 
 ---
 
@@ -113,15 +110,18 @@ The kernel always tries to mount `disk.img` via virtio-blk first. If that fails 
 | `rm <name>` | Remove a file |
 | `write <name> <hex>` | Write raw bytes (hex-encoded) as a file |
 | `edit <name>` | Line-append editor (`:w` = save, `:q` = quit) |
-| `asm <name>` | Assemble a tiny instruction sequence into a WASM module |
-| `save` | Flush in-memory file table to the FAT volume |
+| `save` | Rewrite the in-memory file table to the FAT volume |
 | `info [name]` | Show module section info, or tick count if no name |
 | `run <name> [args...]` | Execute a `.wasm` module synchronously |
 | `ps` | List active WASM instance pool slots |
 | `task-run <name> [args...]` | Spawn a module as a background task |
 | `<name> [args...]` | Auto-spawn: if `<name>.wasm` exists, equivalent to `task-run <name>.wasm [args...]` |
-| `task-kill <id>` | Kill a task by ID |
+| `task-kill <id>` | Kill a task by ID (alias: `kill`) |
 | `tasks` | List all tasks with state |
+
+The in-OS WAT assembler (`userland/asm/asm.wasm`, Sprint G) is a module, not a
+built-in command: `asm foo.wat` reads `foo.wat` from the filesystem, assembles
+it, and writes `foo.wasm` — invoked through the auto-spawn path above.
 
 ---
 
@@ -157,17 +157,21 @@ Compile with `wat2wasm`, place under `userland/`, run `tools/wasm-pack.sh`.
 | `"env"."print_hex"` | `(param i32)` | Print i32 as `0x` + 8 uppercase hex digits + newline |
 | `"env"."yield"` | `()` | Yield to the scheduler (cooperative multitasking) |
 | `"env"."sleep_ms"` | `(param i32)` | Yield for at least N milliseconds |
-| `"env"."uptime_ms"` | `() → i32` | Milliseconds since boot |
+| `"env"."uptime_ms"` | `() → i32` | Milliseconds since TSC calibration (sub-ms accurate) |
+| `"env"."wasm_opcount"` | `() → i64` | Total WASM opcodes dispatched since boot |
+| `"env"."jit_oob_count"` | `() → i64` | JIT out-of-bounds trap fires since the last module spawn |
+| `"env"."jit_ci_count"` | `() → i64` | Total `call_indirect` dispatches |
+| `"env"."jit_ci_no_jit_count"` | `() → i64` | `call_indirect` dispatches whose callee was not JIT-compiled |
 | `"env"."exit"` | `(param i32)` | Terminate the module cleanly |
-| `"env"."read_char"` | `() → i32` | Block until a key is pressed; returns ASCII code (Enter = 10) |
-| `"env"."read_line"` | `(param i32 i32) → i32` | Read a line into memory (ptr, cap); returns byte count or -1 |
-| `"env"."args_get"` | `(param i32 i32) → i32` | Copy run-time args string into memory (ptr, cap); returns byte count or -1 |
+| `"env"."read_char"` | `() → i32` | Non-blocking: raw PS/2 scancode of a pressed key, or 0 if no key is pending |
+| `"env"."read_line"` | `(param i32 i32) → i32` | Blocking line read into memory (ptr, cap); echoes input; returns byte count or -1 if out of bounds |
+| `"env"."args_get"` | `(param i32 i32) → i32` | Copy the module's NUL-terminated args string into memory (ptr, cap); returns its byte length (nothing is copied if the buffer is too small or out of bounds) |
 | `"env"."fs_read"` | `(param i32 i32 i32 i32) → i32` | Read file into memory (name_ptr, name_len, buf_ptr, buf_cap); returns byte count or -1 |
 | `"env"."fs_write"` | `(param i32 i32 i32 i32) → i32` | Write bytes from memory to a file (name_ptr, name_len, buf_ptr, buf_len); returns 0 or -1 |
 | `"env"."fs_size"` | `(param i32 i32) → i32` | Return file size in bytes (name_ptr, name_len), or -1 if not found |
 | `"env"."fb_set_pixel"` | `(param i32 i32 i32)` | Write one pixel to the framebuffer (x, y, rgb as 0x00RRGGBB) |
-| `"env"."fb_present"` | `()` | Present the framebuffer (no-op; reserved for future double-buffering) |
-| `"env"."fb_blit"` | `(param i32 i32 i32)` | Blit a packed 0x00RRGGBB pixel buffer from WASM memory to the framebuffer (ptr, width, height) |
+| `"env"."fb_present"` | `()` | No-op |
+| `"env"."fb_blit"` | `(param i32 i32 i32)` | Blit a packed 0x00RRGGBB pixel buffer from WASM memory to the framebuffer (ptr, width, height); blits extending past linear memory are silently ignored |
 
 **Network host functions (registered under `"net"`):**
 
@@ -176,16 +180,16 @@ Compile with `wat2wasm`, place under `userland/`, run `tools/wasm-pack.sh`.
 | `"net"."listen"` | `(param i32) → i32` | TCP listen on port; returns listen-socket handle or -1 |
 | `"net"."connect"` | `(param i32 i32) → i32` | TCP active connect (ip_u32_le, port); returns handle or -1 |
 | `"net"."accept"` | `(param i32) → i32` | Accept pending connection (non-blocking); returns conn handle or -1 if none ready |
-| `"net"."recv"` | `(param i32 i32 i32) → i32` | Receive into memory (handle, ptr, cap); returns byte count, 0 if no data yet, -1 on error |
+| `"net"."recv"` | `(param i32 i32 i32) → i32` | Receive into memory (handle, ptr, cap); returns byte count, or -1 if no data is pending or on error |
 | `"net"."send"` | `(param i32 i32 i32) → i32` | Send from memory (handle, ptr, len); returns bytes sent or -1 |
-| `"net"."close"` | `(param i32) → i32` | Close a TCP connection; always returns 0 |
+| `"net"."close"` | `(param i32) → i32` | Close a TCP connection; returns 0 on success, -1 on error |
 | `"net"."status"` | `(param i32) → i32` | Socket state: 0=closed, 1=listen, 2=handshaking, 3=established, 4=teardown |
 | `"net"."get_ip"` | `() → i32` | Kernel IP address as u32 little-endian (0 if DHCP not yet bound) |
 | `"net"."set_ip"` | `(param i32) → i32` | Manually set the kernel IP (ip_u32_le); always returns 0 |
 | `"net"."udp_bind"` | `(param i32) → i32` | Bind UDP socket to port; returns handle or -1 |
 | `"net"."udp_connect"` | `(param i32 i32 i32) → i32` | Set UDP remote (handle, ip_u32_le, port); returns 0 or -1 |
 | `"net"."udp_send"` | `(param i32 i32 i32) → i32` | Send UDP datagram (handle, ptr, len); returns bytes sent or -1 |
-| `"net"."udp_recv"` | `(param i32 i32 i32) → i32` | Receive UDP datagram (handle, ptr, cap); returns byte count or 0 if no data (non-blocking) |
+| `"net"."udp_recv"` | `(param i32 i32 i32) → i32` | Receive UDP datagram (handle, ptr, cap); returns byte count, or 0 if none pending or on error (non-blocking) |
 | `"net"."udp_close"` | `(param i32) → i32` | Close UDP socket; always returns 0 |
 
 ---
@@ -198,13 +202,13 @@ Compile with `wat2wasm`, place under `userland/`, run `tools/wasm-pack.sh`.
 +-----------------------------+
 |  WASM Runtime               |  ← kernel/src/wasm/, kernel/src/jit/
 |  - loader, engine, interp   |
-|  - JIT compiler (Sprint F)  |
+|  - JIT compiler (x86-64)    |
 |  - host function registry   |
 |  - cooperative task layer   |
 +-----------------------------+
 |  Shell + FAT Filesystem     |  ← kernel/src/shell/, kernel/src/fs/
 |  - commands, CWD tracking   |
-|  - virtio-blk + ramdisk     |
+|  - virtio-blk (FAT volume)  |
 +-----------------------------+
 |  TCP/IP Network Stack       |  ← kernel/src/drivers/netstack/
 |  - virtio-net PCI driver    |
@@ -235,6 +239,7 @@ For full details see [docs/architecture.md](docs/architecture.md) and [docs/wasm
 - **i64:** full arithmetic, bitwise, comparison, and sign-extension suite
 - **f32/f64:** full arithmetic, comparison, and conversion suite (via `libm`)
 - **Conversions:** wrap, extend, trunc, convert, demote, promote, reinterpret; saturating trunc (`0xFC` prefix)
+- **Bulk memory:** `memory.copy` `memory.fill` `data.drop`; `memory.init` (only with count 0)
 
 See [docs/wasm-runtime.md](docs/wasm-runtime.md) for the complete opcode table.
 

@@ -26,8 +26,10 @@ Expect things to evolve.
 
 * Rust nightly (see `rust-toolchain.toml` — toolchain is pinned)
 * `x86_64-unknown-none` target: `rustup target add x86_64-unknown-none`
+* `wasm32-unknown-unknown` target (for the userland Rust crates): `rustup target add wasm32-unknown-unknown`
 * `wabt` (for `wat2wasm`): `sudo apt install wabt`
 * QEMU: `sudo apt install qemu-system-x86`
+* `dosfstools` + `mtools` (for `mkfs.fat` / `mcopy`, used by `pack-fs.sh`)
 
 ---
 
@@ -43,18 +45,26 @@ Expect things to evolve.
 ./tools/run-qemu.sh       # boot in QEMU
 ```
 
-You should see:
+You should see a boot log ending in a shell prompt:
 
 ```text
-Hello from WASM!
-Type ‘help’ for commands.
+vga::init - framebuffer
+[mem] phys_mem_offset=0x…
+memory::init
+jit: code buffer base=0x… size=8192 KiB
+pit: TSC calibrated (… MHz)
+virtio-blk: FAT volume mounted
+network: initialized
+Type 'help' for commands.
 > _
 ```
 
 If it boots and you can type, you’re ready.
 
 > **Note:** Run `wasm-pack.sh` before building the kernel if you change any `.wat` files.
-> The `.wasm` binaries are embedded at compile time via `include_bytes!`.
+> `build-image.sh` packs the resulting `.wasm` binaries into `disk.img`, which
+> QEMU attaches as a virtio-blk device; the kernel loads them from the FAT
+> volume at boot.
 
 ---
 
@@ -71,16 +81,17 @@ Before contributing:
 
 ## Step 1: Pick a Task
 
-Good starting points (Sprint A):
+Good starting points:
 
-* `i64` type support
-* `i32.div_s`, `i32.rem_s`, `i32.shr_u`
-* `memory.size` / `memory.grow`
-* `br_table`
-* Global variables (section ID 6)
-* Bug fixes, error message improvements
+* Bug fixes and error-message improvements
+* JIT opcode coverage: the `[jit] reject opcodes:` line at spawn time lists
+  opcodes the JIT does not compile (interpreter fallback) — pick one and
+  teach `jit/compile.rs` to emit it
+* Sprint 6 items in [JIT_Agile_plan.md](docs/JIT_Agile_plan.md): frame pacing,
+  `fb_blit` audit, JIT regression tests
 
-See [Post_MVP_Agile_plan.md](Post_MVP_Agile_plan.md) for full task breakdown.
+The sprint plans in `docs/` are historical; the README and
+`docs/architecture.md` describe current behaviour.
 
 ---
 
@@ -232,10 +243,9 @@ When opening an issue, include:
 
 If you’re new, try:
 
-* Implement a missing i32 opcode (`i32.div_s`, `i32.rem_s`, `i32.shr_u`)
-* Add `memory.size` returning the current page count
-* Improve WASM error messages (show the bad opcode byte)
-* Add a new shell command (e.g. `cat <name>` to hex-dump a registered file)
+* Improve WASM error messages (e.g. show the bad opcode byte)
+* Teach the JIT one more opcode (see the `[jit] reject opcodes:` report)
+* Add a new shell command (see `kernel/src/shell/commands/` for examples)
 
 ---
 

@@ -28,9 +28,8 @@ Think: somewhere between a microkernel, a unikernel, and a WASM runtime — but 
 
 Near-term:
 
-* Stable WASM runtime (interpreter → JIT)
+* Stable WASM runtime (interpreter ✓ → JIT tuning: frame pacing, coverage)
 * Capability-based security model
-* Real filesystem (persistent, not in-memory)
 * Better terminal + developer UX
 
 Mid-term:
@@ -43,7 +42,6 @@ Mid-term:
 Long-term:
 
 * Self-hosted toolchain
-* Networking stack
 * GUI layer (still WASM-driven)
 * Explore eliminating traditional process boundaries entirely
 
@@ -64,7 +62,7 @@ We’ve broken work into clean areas so you can jump in where you’re strongest
 
 * Memory management
 * Interrupts + scheduling
-* Device drivers (keyboard, storage, eventually network)
+* Device drivers (keyboard, storage, virtio-blk/virtio-net)
 
 ### 🔹 Filesystem
 
@@ -101,9 +99,13 @@ We’ve broken work into clean areas so you can jump in where you’re strongest
 
 ## 🧪 Current state
 
-* Boots reliably in QEMU
-* Terminal + command loop working
-* WASM modules execute via a minimal runtime
+* Boots reliably in QEMU (BIOS boot via the `runner` crate)
+* Terminal + command loop working (VGA + serial, keyboard + serial input)
+* WASM modules execute via a stack-machine interpreter and an x86-64 JIT
+  (per-function interpreter fallback)
+* Persistent FAT filesystem over virtio-blk; in-OS WAT assembler
+* Hand-rolled TCP/IP stack (ARP, ICMP, DHCP, TCP, UDP) over virtio-net
+* Cooperative round-robin task scheduler with a preemption watchdog
 
 We’re past the “hello world OS” phase and into **real systems design tradeoffs**.
 
