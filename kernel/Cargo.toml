@@ -11,7 +11,7 @@ default = ["kernel_jit"]
 kernel_jit = []
 # Enable JIT shadow mode: runs every JIT-compiled call through both the JIT
 # and the interpreter and panics/prints on result mismatch.
-# Enabled during Sprint 3-4 development; disabled for production.
+# A debugging aid; not part of the default feature set.
 jit_shadow = ["kernel_jit"]
 # Feature to indicate std context (used by wasm-test)
 std = []

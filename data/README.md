@@ -1,1 +1,1 @@
-# Place files hear to include them in the disk image.
+# Place files here to include them in the disk image.

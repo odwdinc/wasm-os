@@ -7,7 +7,7 @@ Modules can be written in either:
 1. WebAssembly Text Format (`.wat`), compiled to binary (`.wasm`) with `wat2wasm`
 2. Rust (`.rs` + `Cargo.toml`), compiled to `.wasm` with `cargo build --release`
 
-Both types are embedded into FAT file system `disk.img` at compile time via `tools/pack-fs.sh`.
+Both types are embedded into the FAT volume `disk.img` at build time: `tools/build-image.sh` collects the `.wasm` artifacts and hands them to `tools/pack-fs.sh`.
 
 ---
 
@@ -22,8 +22,11 @@ Both types are embedded into FAT file system `disk.img` at compile time via `too
 | `counter/counter.wat` | → `counter.wasm` | Counting loop with cooperative yield |
 | `collatz/collatz.wat` | → `collatz.wasm` | Collatz sequence for a given starting value |
 | `httpd/httpd.wat` | → `httpd.wasm` | Minimal HTTP/1.0 server on `:8080`; responds with "Hello from WASM-First OS!" |
+| `asm/src/lib.rs` | → `asm.wasm` | In-OS WAT assembler: `asm foo.wat` assembles and writes `foo.wasm` |
 | `gb-wasm/gb.wasm` | → `gb-wasm/gb.wasm` | Game Boy emulator (Rust) |
 | `nes-wasm/nes.wasm` | → `nes-wasm/nes.wasm` | NES emulator (Rust) |
+| `doom/` | → `doom.wasm` | Doom (C sources under `doom-src/`, built via stub headers) |
+| `test/src/lib.rs` | → `test.wasm` | Integration-test module (interpreter/JIT assertions); `hang.wasm` is a deliberate-hang variant |
 | `arith/arith.wat` | → `arith.wasm` | Arithmetic operations demo |
 
 ---
@@ -126,21 +129,11 @@ Required tools:
 
 ## Registering in the Kernel
 
-After compilation, modules need to be registered in the kernel's file system:
-
-In `kernel/src/wasm/engine.rs`, add an `include_bytes!` constant:
-
-```rust
-pub const NAME_WASM: &[u8] = include_bytes!("../../../userland/<name>/<name>.wasm");
-```
-
-In `kernel/src/main.rs`, register the file:
-
-```rust
-fs::register_file("<name>.wasm", wasm::engine::NAME_WASM);
-```
-
-Note: For automatic registration via FAT filesystem, place `.wasm` files in the appropriate userland subdirectory and they will be picked up by `tools/pack-fs.sh` during the build process.
+Nothing to do by hand.  `tools/build-image.sh` collects every `.wasm` under
+`userland/*/` (depth 2, excluding `target/`) plus `data/*` into `disk.img`;
+at boot the kernel mounts the FAT volume and registers every file in its
+in-memory file table (`fs::load_fat_files_to_table`).  Modules are then
+addressable by bare name (`run <name>.wasm`, or auto-spawn `<name>`).
 
 ---
 
@@ -181,54 +174,58 @@ All imports are resolved by `(module, name)` at instantiation time.
 | `"env"."print_hex"` | `(param i32)` | Print i32 as `0x` + 8 uppercase hex digits + newline |
 | `"env"."yield"` | `()` | Yield to the cooperative scheduler |
 | `"env"."sleep_ms"` | `(param i32)` | Yield for at least N milliseconds |
-| `"env"."uptime_ms"` | `() → i32` | Milliseconds since boot |
+| `"env"."uptime_ms"` | `() → i32` | Milliseconds since TSC calibration (sub-ms accurate) |
+| `"env"."wasm_opcount"` | `() → i64` | Total WASM opcodes dispatched since boot |
+| `"env"."jit_oob_count"` | `() → i64` | JIT out-of-bounds trap fires since the last module spawn |
+| `"env"."jit_ci_count"` | `() → i64` | Total `call_indirect` dispatches |
+| `"env"."jit_ci_no_jit_count"` | `() → i64` | `call_indirect` dispatches whose callee was not JIT-compiled |
 | `"env"."exit"` | `(param i32)` | Terminate the module cleanly |
-| `"env"."read_char"` | `() → i32` | Block until a key is pressed; returns ASCII code (Enter = 10) |
-| `"env"."read_line"` | `(param i32 i32) → i32` | Read a line into memory (ptr, cap); returns byte count or -1 |
-| `"env"."args_get"` | `(param i32 i32) → i32` | Copy run-time args into memory (ptr, cap); returns byte count or -1 |
+| `"env"."read_char"` | `() → i32` | Non-blocking: raw PS/2 scancode of a pressed key, or 0 if no key is pending |
+| `"env"."read_line"` | `(param i32 i32) → i32` | Blocking line read into memory (ptr, cap); returns byte count or -1 if out of bounds |
+| `"env"."args_get"` | `(param i32 i32) → i32` | Copy the module's NUL-terminated args string into memory (ptr, cap); returns its byte length (nothing is copied if the buffer is too small or out of bounds) |
 | `"env"."fs_read"` | `(param i32 i32 i32 i32) → i32` | Read file into memory (name_ptr, name_len, buf_ptr, buf_cap); returns byte count or -1 |
 | `"env"."fs_write"` | `(param i32 i32 i32 i32) → i32` | Write bytes to a file (name_ptr, name_len, buf_ptr, buf_len); returns 0 or -1 |
 | `"env"."fs_size"` | `(param i32 i32) → i32` | Return file size in bytes (name_ptr, name_len), or -1 if not found |
 | `"env"."fb_set_pixel"` | `(param i32 i32 i32)` | Write one pixel to the framebuffer (x, y, rgb as 0x00RRGGBB) |
-| `"env"."fb_present"` | `()` | Present the framebuffer (no-op; reserved for double-buffering) |
-| `"env"."fb_blit"` | `(param i32 i32 i32)` | Blit a packed 0x00RRGGBB pixel buffer from WASM memory to the framebuffer (ptr, width, height) |
+| `"env"."fb_present"` | `()` | No-op |
+| `"env"."fb_blit"` | `(param i32 i32 i32)` | Blit a packed 0x00RRGGBB pixel buffer from WASM memory to the framebuffer (ptr, width, height); blits extending past linear memory are silently ignored |
 
 ### `"net"` — TCP/IP networking
 
-Non-blocking by design: `accept` and `recv`/`udp_recv` return -1 or 0 immediately when no data is available. Callers should `yield` and retry.
+Non-blocking by design: `accept` returns -1 and `recv` returns -1 (or `udp_recv` returns 0) immediately when no data is available. Callers should `yield` and retry.
 
 | Import | Signature | Description |
 |---|---|---|
 | `"net"."listen"` | `(param i32) → i32` | TCP listen on port; returns listen-socket handle or -1 |
 | `"net"."connect"` | `(param i32 i32) → i32` | TCP active connect (ip_u32_le, port); returns handle or -1 |
 | `"net"."accept"` | `(param i32) → i32` | Accept pending connection; returns conn handle or -1 if none ready |
-| `"net"."recv"` | `(param i32 i32 i32) → i32` | Receive into memory (handle, ptr, cap); returns byte count, 0=no data, -1=error |
+| `"net"."recv"` | `(param i32 i32 i32) → i32` | Receive into memory (handle, ptr, cap); returns byte count, or -1 if no data is pending or on error |
 | `"net"."send"` | `(param i32 i32 i32) → i32` | Send from memory (handle, ptr, len); returns bytes sent or -1 |
-| `"net"."close"` | `(param i32) → i32` | Close TCP connection; always returns 0 |
+| `"net"."close"` | `(param i32) → i32` | Close TCP connection; returns 0 on success, -1 on error |
 | `"net"."status"` | `(param i32) → i32` | Socket state: 0=closed, 1=listen, 2=handshaking, 3=established, 4=teardown |
 | `"net"."get_ip"` | `() → i32` | Kernel IP as u32 little-endian (0 if DHCP not yet bound) |
 | `"net"."set_ip"` | `(param i32) → i32` | Manually set the kernel IP (ip_u32_le); always returns 0 |
 | `"net"."udp_bind"` | `(param i32) → i32` | Bind UDP socket to port; returns handle or -1 |
 | `"net"."udp_connect"` | `(param i32 i32 i32) → i32` | Set UDP remote (handle, ip_u32_le, port); returns 0 or -1 |
 | `"net"."udp_send"` | `(param i32 i32 i32) → i32` | Send UDP datagram (handle, ptr, len); returns bytes sent or -1 |
-| `"net"."udp_recv"` | `(param i32 i32 i32) → i32` | Receive UDP datagram (handle, ptr, cap); returns byte count or 0 (non-blocking) |
+| `"net"."udp_recv"` | `(param i32 i32 i32) → i32` | Receive UDP datagram (handle, ptr, cap); returns byte count, or 0 if none pending or on error (non-blocking) |
 | `"net"."udp_close"` | `(param i32) → i32` | Close UDP socket; always returns 0 |
 
 ---
 
 ## Passing Arguments
 
-The shell `run` command parses trailing integers and passes them as parameters
-to the exported `main` function:
+The shell `run` (and `task-run`) command handles its arguments two ways:
 
-```
-> run fib.wasm 20
-6765
-```
+1. Up to 8 trailing integers are parsed and pushed on the value stack before
+   `main` is called — non-numeric arguments are silently skipped.
+2. The arguments are joined into one space-separated string (truncated at
+   128 bytes) and exposed to `env.args_get`.  For `task-run` and auto-spawn
+   this string holds only the arguments after the module name; for `run` it
+   also includes the module name.
 
-The module must export `main` with the matching parameter count:
+A WAT module receives the integers as declared parameters:
 
-For .wat:
 ```wat
 (func (export "main") (param $n i32)
   local.get $n
@@ -237,20 +234,20 @@ For .wat:
 )
 ```
 
-For Rust:
-```rust
-#[no_mangle]
-pub extern "C" fn main(argc: i32, argv: *const *const u8) {
-    // Parse arguments using args_get host function or direct memory access
-}
 ```
+> run fib.wasm 20
+6765
+```
+
+Rust modules export `main` with no parameters (as all current ones do); they
+read the raw args string via `env.args_get` into linear memory.
 
 ---
 
 ## Constraints
 
-- Linear memory: up to `MAX_MEM_PAGES = 64` pages × 64 KiB = **2710 KiB per instance**; initial size comes from the module's memory section
-- Maximum 64 locals per function (params + declared locals)
-- Maximum call depth: 1024 frames
-- No heap inside modules — use linear memory directly
-- Rust modules must be `#[no_std]` and use the `wee_alloc` allocator or similar for minimal footprint
+- Linear memory: up to `MAX_MEM_PAGES = 512` pages × 64 KiB = **32 MiB per instance slot**; initial size comes from the module's memory section, and `memory.grow` can extend it up to that cap
+- Maximum 128 locals per function (params + declared locals)
+- Maximum call depth: 128 frames (`CALL_DEPTH`)
+- No OS-provided heap — all allocations (e.g. `wee_alloc` in Rust crates) come from the module's own linear memory
+- Rust modules must be `#[no_std]`
