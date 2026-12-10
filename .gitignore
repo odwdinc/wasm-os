@@ -24,7 +24,12 @@ Cargo.lock
 *.gb
 opencode.json
 .opencode
-
+.*
+tools/mcp-qemu/node_modules
+userland/doom/doom-src
+data/doom1.wad
+userland/doom/doom.wasm
+package-lock.json
 # RustRover
 #  JetBrains specific template is maintained in a separate JetBrains.gitignore that can
 #  be found at https://github.com/github/gitignore/blob/main/Global/JetBrains.gitignore

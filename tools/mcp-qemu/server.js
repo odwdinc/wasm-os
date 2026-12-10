@@ -321,8 +321,12 @@ async function startQemu(waitForHalt, haltOnly) {
   try { fs.unlinkSync(MON_SOCK); } catch {}
   try { fs.writeFileSync(SERIAL_LOG, ''); } catch {}
 
+  // Accelerator: KVM when available, TCG otherwise (same fallback as
+  // tools/run-qemu.sh).  Without /dev/kvm QEMU aborts with "Could not
+  // access KVM kernel module"; TCG boots the same image, just slower.
+  const accel = fs.existsSync('/dev/kvm') ? 'kvm' : 'tcg';
   const qemuArgs = [
-    '-machine', 'accel=kvm,type=q35',
+    '-machine', `accel=${accel},type=q35`,
     '-drive', `format=raw,file=${BOOT_IMG}`,
     '-m', '512M',
     '-netdev', 'user,id=net0,hostfwd=tcp::8080-:8080',

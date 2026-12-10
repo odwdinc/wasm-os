@@ -500,3 +500,111 @@ Still present:
   the trampoline (currently silent — no mismatches occur).
 - `JIT_TRACE_FN` / `JIT_DUMP_FN` (both `u32::MAX`, i.e. inert) and
   `JIT_OOB_TRACE` (also `false`) — general-purpose knobs for the next defect.
+
+## 2026-12-09/10 — Sprint 6: the entry function was never JIT-compiled (FIXED)
+
+Sprint 6's profiling pass ("identify any remaining hot interpreter path — the
+main remaining lever on the 77 → 16 ms gap"). The lever was real, and bigger
+than a tuning exercise.
+
+### 7.1 The finding — 1.27M interpreted ops/frame with 155/155 functions compiled
+
+`Interpreter::call()` — the entry point every module spawn goes through — did
+`push_frame` + `run()` with no JIT dispatch, while `OP_CALL` (every call
+*inside* a running function) already had the JIT fast path. nes.wasm's `main`
+*is* the entire emulation loop, so the one function that accounted for
+essentially all the work ran interpreted: ~90K PPU/CPU ticks per frame × ~14
+interpreter ops each ≈ **1.26M ops/frame**, matching the measured
+`OPCODE_COUNT` delta exactly. The per-function JIT was perfect (155/155
+compiled, 675 KB used); none of it ever saw the entry.
+
+### 7.2 The fix
+
+`call()` now mirrors the `OP_CALL` fast path: if `jit_fns[func_idx]` is set,
+`call_jit()` runs it (locals array on the stack, params popped reversed, result
+pushed per the function type, `JIT_YIELDED`/`JIT_EXITED` trap signals handled,
+pages re-synced). The shadow-mode interpreter cross-check is deliberately
+skipped for the entry — it is the hot path now.
+
+### 7.3 Results — and the KVM/TCG environment trap
+
+| build | env | ms/frame | ops/frame |
+|---|---|---|---|
+| Sprint-5-era kernel (HEAD) | KVM | ~71 | 1.26M |
+| entry-JIT fix | KVM | **17–18** | **0** |
+| entry-JIT fix | TCG | 185–198 | 0 |
+
+**Environment trap:** `/dev/kvm` is not visible to sandboxed shell commands on
+this machine, but the MCP QEMU server (`tools/mcp-qemu`) runs *outside* the
+sandbox and its QEMU gets KVM. The same binaries are ~10× faster there than
+under the TCG fallback in `tools/run-qemu.sh`. The historical 77–78 ms/frame
+(Sprint 5) was KVM-scale; the ~71 → 17–18 ms comparison above is KVM-to-KVM.
+`tools/run-qemu.sh` and `server.js` both now auto-fall back to TCG when
+`/dev/kvm` is absent.
+
+Stability: `ops/frame=0`, `icalls=0`, `miss=0` across a 7,470-frame run, and
+re-verified on the shipping image (480 frames + golden checksum, after the
+virtio fixes in §7.7).
+
+### 7.4 `fb_blit` audit — below the threshold, no action
+
+`host_fb_blit` is RDTSC-timed; `env.fb_blit_us`/`env.fb_blit_calls` expose the
+cumulative µs and call count. Measured **0.94–0.98 ms/frame under KVM** — the
+plan's 2 ms batching threshold is not crossed, so no batching or DMA-style
+copy. Under TCG it reads 13.4 ms/frame (~7% of frame): TCG penalises
+store-heavy code far more than KVM. The QEMU framebuffer here is 1280×720 BGR
+**3 bytes/pixel**, so the planned u32-store blit optimisation would not apply
+even if it were needed.
+
+### 7.5 Frame pacing
+
+`nes-wasm/src/lib.rs` now paces to NTSC: budget = 16 ms integer + a
+639/1000 fractional accumulator (60.0988 fps = 16.639 ms/frame), `sleep_ms()`
+only when ahead of the deadline. Verified with a temporary 5000 ms budget:
+`ms/frame=5001`/`5000` (first interval 4672 — reports fire before the 30th
+sleep). Real budget 16 ms → 17–18 ms/frame as measured.
+
+### 7.6 Golden frame checksum
+
+Frame 12 now prints `[nes] frame12 nz=32272 cks=17e70da5`, and a
+`CHECKSUM MISMATCH` line prints on divergence. Formula: FNV-1a (basis
+`0x811c9dc5`, prime `0x01000193`) over the 256×240 u32 pixel buffer, byte by
+byte, plus the non-black pixel count. `nz=32272` matches the 2026-12-09
+interpreter-verified reference exactly, so the pixel *content* is proven;
+`cks=0x17e70da5` is this formula's value, recorded from the entry-JIT build
+(Sprint 5's `cks=5dc0f7d280` used a different hash — not comparable).
+
+### 7.7 Regression on real QEMU — and the QEMU 10 virtio trap
+
+`fib 30` = 832040 (2/2 JIT-compiled), `primes` = correct list (2/2), `httpd`
+end-to-end: guest listens on :8080, host `curl` returns `Hello from WASM-First
+OS!`, guest prints `accept fd: 1` / `recv n: 78` / `response sent` (1/1). All
+on the MCP QEMU (KVM).
+
+Getting httpd to run exposed a **pre-existing environment breakage** (the HEAD
+baseline failed identically): every boot logged `network: not available (no
+virtio-net device)`. Diagnosis via temporary in-driver prints:
+
+* QEMU 10.0.13's `virtio-net-pci` reports **queue size 1024** through the
+  legacy `QUEUE_NUM` register (both queues), even though `-device
+  virtio-net-pci,help` still claims `rx_queue_size` default 256. The device is
+  found fine (legacy `1af4:1000`, I/O BAR, MAC reads `52:54:00:12:34:56`).
+* q=1024 needs **8 pages** of virtqueue storage; the net driver's static
+  buffers were **6 pages** (sized for q=256 → 3 pages) → init refused.
+* `virtio_blk` was already sized for 1024 (`VIRTQ_BUF_PAGES=10`) but its
+  8-contiguous-page scan **failed after an ordinary link-layout shift** — the
+  BSS frame mapping is only sparsely contiguous, so a window barely larger
+  than the requirement is layout luck. One boot in three lost the disk.
+
+Fix: both drivers' virtqueue buffers widened to **64 pages**
+(`VIRTQ_BUF_PAGES`), which makes the contiguous-run scan robust to layout
+shifts. After the fix: DHCP binds (10.0.2.15), `network: initialized`, and the
+full regression above passes. The 64-page sizing survived a subsequent
+kernel rebuild (the shipping image is a different layout from every diagnostic
+boot).
+
+### 7.8 New host functions (4)
+
+`env.fb_blit_us`, `env.fb_blit_calls`, `env.jit_miss_count`,
+`env.func_call_count` — registered in `init_host_fns()` (now 26 `env` + 14
+`net` = 40 of 48 slots). `AGENTS.md` and the README tables updated.

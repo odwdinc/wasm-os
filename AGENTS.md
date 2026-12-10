@@ -1,7 +1,7 @@
 # AGENTS.md — WASM-First OS
 
 > Bare-metal Rust kernel. WebAssembly as the system ABI. Sprints 1–4 + A–E, G (runtime completeness, isolation, scheduling, persistent FS, networking, in-OS WAT assembler) are complete.
-Sprint F (JIT compilation) is in progress — detailed plan in [`JIT_Agile_plan.md`](JIT_Agile_plan.md). Target: NES emulator from 1200ms/frame → 16ms/frame (~75x speedup).
+Sprint F (JIT compilation) is complete — plan in [`JIT_Agile_plan.md`](JIT_Agile_plan.md), work log in [`docs/jit_work.md`](docs/jit_work.md). NES emulator: 1200ms/frame interpreted → **17–18ms/frame under KVM** (~65×), zero interpreter ops/frame, golden frame-12 checksum asserted in-module.
 
 ---
 
@@ -24,16 +24,20 @@ Sprint F (JIT compilation) is in progress — detailed plan in [`JIT_Agile_plan.
 | `"udp_recv"` | `(param i32 i32 i32) → i32` | Receive UDP datagram (handle, ptr, cap); returns byte count, or 0 if none pending or on error (non-blocking) |
 | `"udp_close"` | `(param i32) → i32` | Close UDP socket; always returns 0 |
 
-Registry capacity: `MAX_HOST_FUNCS = 48` (currently 22 `env` + 14 `net` built-ins are registered).
+Registry capacity: `MAX_HOST_FUNCS = 48` (currently 26 `env` + 14 `net` built-ins are registered).
 
 ## Implementation note
 
-All 36 built-in host functions are registered in `kernel/src/wasm/engine.rs` via `init_host_fns()`:
+All 40 built-in host functions are registered in `kernel/src/wasm/engine.rs` via `init_host_fns()`:
 - `env.print`, `env.print_int`, `env.print_i64`, `env.print_char`, `env.print_hex`
 - `env.yield`, `env.sleep_ms`, `env.uptime_ms`, `env.wasm_opcount`, `env.exit`
 - `env.jit_oob_count`, `env.jit_ci_count`, `env.jit_ci_no_jit_count`
+- `env.jit_miss_count` — interpreter entries for JIT-compiled functions (target: 0)
+- `env.func_call_count` — total interpreter `call` dispatches (hot-interpreter-path signal)
 - `env.read_char`, `env.read_line`, `env.args_get`, `env.fs_read`, `env.fs_write`, `env.fs_size`
 - `env.fb_set_pixel`, `env.fb_present`, `env.fb_blit`
+- `env.fb_blit_us` — cumulative µs spent in framebuffer blits (Sprint 6 audit)
+- `env.fb_blit_calls` — number of `fb_blit` calls since boot
 - `net.listen`, `net.connect`, `net.accept`, `net.recv`, `net.send`, `net.close`, `net.status`
 - `net.get_ip`, `net.set_ip`, `net.udp_bind`, `net.udp_connect`, `net.udp_send`, `net.udp_recv`, `net.udp_close`
 
@@ -43,4 +47,4 @@ Integration tests:
 
 ## Debugging (MCP)
 
-`tools/mcp-qemu/` is an MCP server exposing QEMU + GDB as agent tools: persistent breakpoints, stepping, registers/memory, the serial console, `jit_table`/`jit_stats`, and VGA screenshots.  `qemu_start` launches its own headless QEMU with `-machine accel=kvm` (as does `tools/run-qemu.sh`), so both require a KVM host; on hosts without `/dev/kvm` neither starts as-is.  Details: `tools/mcp-qemu/README.md`.
+`tools/mcp-qemu/` is an MCP server exposing QEMU + GDB as agent tools: persistent breakpoints, stepping, registers/memory, the serial console, `jit_table`/`jit_stats`, and VGA screenshots.  `qemu_start` launches its own headless QEMU and picks `accel=kvm` when `/dev/kvm` exists, else falls back to TCG (same as `tools/run-qemu.sh`).  Note: sandboxed shell commands may not see `/dev/kvm` even when the MCP server's QEMU runs with KVM — the same binaries can be ~10× faster under the MCP QEMU than under a sandbox-launched TCG QEMU; quote the accelerator when comparing timings.  Details: `tools/mcp-qemu/README.md`.

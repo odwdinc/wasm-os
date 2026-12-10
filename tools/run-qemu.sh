@@ -81,10 +81,19 @@ if [ -f "$ROOT/disk.img" ]; then
     FS_DEVICE="-drive format=raw,file=$ROOT/disk.img,id=fs0,if=none -device virtio-blk-pci,drive=fs0,disable-modern=on"
 fi
 
-echo "booting $IMG  [profile=$PROFILE${DISPLAY_ARGS:+, headless}]..."
+# Accelerator: KVM when available, TCG otherwise.  Without /dev/kvm QEMU
+# aborts with "Could not access KVM kernel module"; TCG boots the same image,
+# just much slower (expect minutes for WASM spawn/JIT-heavy workloads).
+ACCEL="kvm"
+if [ ! -r /dev/kvm ] && [ ! -w /dev/kvm ]; then
+    ACCEL="tcg"
+    echo "note: /dev/kvm not available — booting with TCG (slow)" >&2
+fi
+
+echo "booting $IMG  [profile=$PROFILE, accel=$ACCEL${DISPLAY_ARGS:+, headless}]..."
 # shellcheck disable=SC2086
 qemu-system-x86_64 \
-    -machine accel=kvm,type=q35 \
+    -machine accel=$ACCEL,type=q35 \
     -drive format=raw,file="$IMG" \
     $FS_DEVICE \
     -m 512M \

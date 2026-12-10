@@ -156,7 +156,8 @@ The network stack is hand-rolled (no third-party crate) and lives entirely in `n
 **virtio-net driver (`drivers/virtio_net.rs`)**
 
 - Detects the virtio-net PCI device via I/O port enumeration (legacy virtio transport, vendor 0x1AF4 / device 0x1000)
-- Initialises virtqueue rings (RXQ=0, TXQ=1) at the queue depth the device reports via `QUEUE_NUM`
+- Initialises virtqueue rings (RXQ=0, TXQ=1) at the queue depth the device reports via `QUEUE_NUM` — QEMU 10 reports 1024 (8 pages of ring storage) despite its help text claiming a 256 default
+- Static virtqueue storage is 64 pages per buffer (`VIRTQ_BUF_PAGES`, same in `virtio_blk.rs`) so the physically-contiguous-page scan survives ordinary link-layout shifts; the BSS frame mapping is only sparsely contiguous
 - `net_send(frame)` — enqueue one descriptor (with a 10-byte virtio net header), kick the TX virtqueue
 - `net_recv(buf) -> Result<usize, ()>` — poll the RX used ring, copy data out, refill the descriptor
 
@@ -246,6 +247,8 @@ All imports are resolved by name at instantiation time via the host function reg
 | `"env"."jit_oob_count"` | `() → i64` | JIT out-of-bounds trap fires since the last module spawn |
 | `"env"."jit_ci_count"` | `() → i64` | Total `call_indirect` dispatches |
 | `"env"."jit_ci_no_jit_count"` | `() → i64` | `call_indirect` dispatches whose callee was not JIT-compiled |
+| `"env"."jit_miss_count"` | `() → i64` | Interpreter entries for functions expected to be JIT-compiled since the last spawn (target: 0) |
+| `"env"."func_call_count"` | `() → i64` | Total WASM `call` dispatches handled by the interpreter (JIT→JIT calls are not counted) |
 | `"env"."exit"` | `(param i32)` | Terminate the module cleanly (exit code consumed, not reported) |
 | `"env"."read_char"` | `() → i32` | Non-blocking: raw PS/2 scancode of a pressed key, or 0 if no key is pending |
 | `"env"."read_line"` | `(param i32 i32) → i32` | Blocking line read into memory (ptr, cap); echoes input; returns byte count or -1 if out of bounds |
@@ -256,6 +259,8 @@ All imports are resolved by name at instantiation time via the host function reg
 | `"env"."fb_set_pixel"` | `(param i32 i32 i32)` | Write one pixel to the framebuffer (x, y, rgb as 0x00RRGGBB); negative coordinates ignored |
 | `"env"."fb_present"` | `()` | No-op |
 | `"env"."fb_blit"` | `(param i32 i32 i32)` | Blit a packed 0x00RRGGBB pixel buffer from WASM linear memory to the framebuffer (ptr, width, height); blits extending past linear memory are silently ignored |
+| `"env"."fb_blit_us"` | `() → i64` | Cumulative microseconds spent inside framebuffer blits (TSC-measured; take deltas for µs/frame) |
+| `"env"."fb_blit_calls"` | `() → i64` | Number of `fb_blit` calls since boot |
 
 **Network host functions (registered under `"net"`):**
 

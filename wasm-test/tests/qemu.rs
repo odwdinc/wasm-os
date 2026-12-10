@@ -87,7 +87,10 @@ fn setup_qemu_session() -> Result<Session, Error> {
     let cmd = format!("{} headless", script_path.display());
     let mut session = spawn(&cmd)?;
 
-    session.set_expect_timeout(Some(Duration::from_secs(10)));
+    // Generous on purpose: under TCG (no KVM) boot to shell prompt can take
+    // a minute or more.  On KVM the expect returns as soon as the pattern
+    // matches, so the ceiling costs nothing there.
+    session.set_expect_timeout(Some(Duration::from_secs(180)));
     // Wait for initial prompt
     session.expect(Regex("Type 'help' for commands."))?;
     match session.expect(Regex("> ")) {

@@ -21,7 +21,7 @@
 ## Current Status
 
 Sprints 1–4 (MVP) and A–E, G (runtime completeness, isolation, scheduling, persistent FS, networking, in-OS WAT assembler) are complete.
-Sprint F (JIT compilation) is in progress — detailed plan in [`JIT_Agile_plan.md`](JIT_Agile_plan.md). Target: NES emulator from 1200ms/frame → 16ms/frame (~75x speedup).
+Sprint F (JIT compilation) is complete — plan in [`JIT_Agile_plan.md`](JIT_Agile_plan.md), work log in [`docs/jit_work.md`](docs/jit_work.md). NES emulator: 1200ms/frame interpreted → **17–18ms/frame under KVM** (~65×), with a golden frame-12 checksum asserted in-module.
 
 The system boots, acquires an IP address via DHCP, accepts keyboard/serial input, mounts a FAT filesystem, executes real WASM modules, runs multiple modules concurrently as cooperative tasks, and serves HTTP over TCP from a WASM module.
 
@@ -162,6 +162,8 @@ Compile with `wat2wasm`, place under `userland/`, run `tools/wasm-pack.sh`.
 | `"env"."jit_oob_count"` | `() → i64` | JIT out-of-bounds trap fires since the last module spawn |
 | `"env"."jit_ci_count"` | `() → i64` | Total `call_indirect` dispatches |
 | `"env"."jit_ci_no_jit_count"` | `() → i64` | `call_indirect` dispatches whose callee was not JIT-compiled |
+| `"env"."jit_miss_count"` | `() → i64` | Interpreter entries for functions expected to be JIT-compiled since the last spawn (target: 0) |
+| `"env"."func_call_count"` | `() → i64` | Total WASM `call` dispatches handled by the interpreter (JIT→JIT calls are not counted) |
 | `"env"."exit"` | `(param i32)` | Terminate the module cleanly |
 | `"env"."read_char"` | `() → i32` | Non-blocking: raw PS/2 scancode of a pressed key, or 0 if no key is pending |
 | `"env"."read_line"` | `(param i32 i32) → i32` | Blocking line read into memory (ptr, cap); echoes input; returns byte count or -1 if out of bounds |
@@ -172,6 +174,8 @@ Compile with `wat2wasm`, place under `userland/`, run `tools/wasm-pack.sh`.
 | `"env"."fb_set_pixel"` | `(param i32 i32 i32)` | Write one pixel to the framebuffer (x, y, rgb as 0x00RRGGBB) |
 | `"env"."fb_present"` | `()` | No-op |
 | `"env"."fb_blit"` | `(param i32 i32 i32)` | Blit a packed 0x00RRGGBB pixel buffer from WASM memory to the framebuffer (ptr, width, height); blits extending past linear memory are silently ignored |
+| `"env"."fb_blit_us"` | `() → i64` | Cumulative microseconds spent inside framebuffer blits (TSC-measured) |
+| `"env"."fb_blit_calls"` | `() → i64` | Number of `fb_blit` calls since boot |
 
 **Network host functions (registered under `"net"`):**
 
@@ -255,7 +259,7 @@ See [docs/wasm-runtime.md](docs/wasm-runtime.md) for the complete opcode table.
 | C | Cooperative scheduling: PIT timer, task queue, `task-run`/`task-kill`/`tasks` | Done |
 | D | Persistent filesystem: virtio-blk, FAT12/16/32, shell FS commands | Done |
 | E | Networking: virtio-net, TCP/IP stack, socket host functions, `httpd.wasm` | Done |
-| F | JIT compilation: x86_64 codegen, interpreter fallback — see [JIT_Agile_plan.md](JIT_Agile_plan.md) | In Progress |
+| F | JIT compilation: x86_64 codegen, interpreter fallback — see [JIT_Agile_plan.md](JIT_Agile_plan.md) | Done (NES: 17–18 ms/frame under KVM) |
 | G | In-OS WAT assembler: edit, assemble, and run without host tools | Done |
 
 ---

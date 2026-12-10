@@ -76,6 +76,8 @@ code executes.
 | `"jit_oob_count"` | `() → i64` | JIT out-of-bounds trap fires since the last module spawn |
 | `"jit_ci_count"` | `() → i64` | Total `call_indirect` dispatches |
 | `"jit_ci_no_jit_count"` | `() → i64` | `call_indirect` dispatches whose callee was not JIT-compiled |
+| `"jit_miss_count"` | `() → i64` | Interpreter entries for functions expected to be JIT-compiled since the last spawn (target: 0) |
+| `"func_call_count"` | `() → i64` | Total WASM `call` dispatches handled by the interpreter (JIT→JIT calls are not counted) |
 | `"exit"` | `(param i32)` | Terminate the module cleanly (the exit code is discarded) |
 | `"read_char"` | `() → i32` | Non-blocking: returns the raw PS/2 scancode of a pressed key, or 0 if no key is pending |
 | `"read_line"` | `(param i32 i32) → i32` | Blocking line read (Enter-terminated) into memory (ptr, cap); echoes input, supports backspace; returns bytes written, or -1 if the buffer is out of bounds |
@@ -86,6 +88,8 @@ code executes.
 | `"fb_set_pixel"` | `(param i32 i32 i32)` | Set framebuffer pixel (x, y, rgb) |
 | `"fb_present"` | `()` | No-op |
 | `"fb_blit"` | `(param i32 i32 i32)` | Blit packed RGB32 pixel buffer to framebuffer (ptr, width, height); blits extending past linear memory are silently ignored |
+| `"fb_blit_us"` | `() → i64` | Cumulative microseconds spent inside framebuffer blits (TSC-measured) |
+| `"fb_blit_calls"` | `() → i64` | Number of `fb_blit` calls since boot |
 
 **Network host functions (registered under `"net"`):**
 
@@ -242,6 +246,28 @@ There is no runtime name lookup — all imports are resolved at `spawn`
 time.  After a host call returns, the interpreter re-syncs its active
 page count from the JIT page counters (host functions can grow
 visible memory).
+
+### JIT Dispatch
+
+`jit_fns[i]` holds the compiled x86-64 entry for function `i` (`None` =
+interpret it).  Both call sites check it first:
+
+* **`OP_CALL`** in `run()` — if the callee has a `JitFn`, control jumps
+  straight to native code (params on the machine stack per the SysV
+  AMD64 convention, locals in R13, globals in R14, memory in R15); the
+  interpreter loop resumes only when the callee is uncompiled or yields.
+* **`Interpreter::call()`** — the *entry* dispatch used by `spawn`/`run`
+  and the task layer — mirrors the same fast path via `call_jit()`.
+  Without it, a module whose `main` contains the whole workload (e.g.
+  `nes.wasm`) would run interpreted no matter how well its inner
+  functions were compiled.
+
+`call_jit`/the `OP_CALL` path check `JIT_YIELDED`/`JIT_EXITED` after the
+native call (fiber switches and `exit` are signalled through those, not
+returned), re-sync `current_pages`, and push the result per the function
+type.  `FUNC_CALL_COUNT` counts interpreter `call` dispatches only;
+`JIT_MISS_COUNT` counts entries into the interpreter for functions that
+were expected to be compiled (target: 0).
 
 ### Memory Growth
 

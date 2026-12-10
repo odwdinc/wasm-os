@@ -1,9 +1,12 @@
 # Epic: NES WASM Runtime — 1200ms → 16ms/frame
 
-> **Status (2026-12-09).** Sprints 0–5 are complete *and correct*: the NES
-> renders under the JIT and matches the interpreter bit-for-bit. Measured
-> **77–78 ms/frame** against the interpreter's 1141 ms (~15×), versus the 16 ms
-> target. Sprint 6 (pacing + tuning) is the remaining work.
+> **Status (2026-12-10).** Sprints 0–6 are complete. The NES renders under the
+> JIT, matches the interpreter bit-for-bit (golden frame-12 checksum asserted
+> in-module), and runs at **17–18 ms/frame under KVM** — the 16 ms target is
+> essentially met. Sprint 6's profiling pass found the last big lever: the
+> *entry function* was never JIT-compiled, so the whole emulation loop ran
+> interpreted (~71 → 17–18 ms/frame, ~1.26M → 0 interpreter ops/frame). See
+> [`jit_work.md`](jit_work.md) §7.
 >
 > Two JIT correctness bugs were blocking the first visible frame — a `br_table`
 > that always dispatched to entry 0, and i32 comparisons emitted as 64-bit
@@ -144,7 +147,7 @@ the game has not enabled rendering yet).
   - `emit_test32` (`0x85 /r`, no REX.W) for the four places that *test* an i32: `OP_IF`, `OP_BR_IF`, `OP_I32_EQZ`, `OP_SELECT`.
   Audited and already safe, do not re-check: i32 memory addresses are masked `and rax, 0xFFFFFFFF` on both load and store paths; `i32.{div,rem}` use 32-bit operands; rotl/rotr/clz/ctz/popcnt are 32-bit encodings; `i32.wrap_i64` / `i64.extend_i32_{s,u}` normalise via `mov eax, eax` / `movsxd`.
 * [x] **Fallback audit — counter.** `JIT_MISS_COUNT` (`compile.rs`) is incremented in `interp.rs` whenever the interpreter is entered for a function expected to be JIT'd, and reset at the start of each compilation run.
-* [ ] **Fallback audit — reporting.** The counter is not printed anywhere yet. Add it to the frame report (or the spawn line) so a regression to interpreter fallback is visible without a debugger. Target: zero misses during a NES run.
+* [x] **Fallback audit — reporting.** Done in Sprint 6: `JIT_MISS_COUNT` is exposed as `env.jit_miss_count` (plus `env.func_call_count` for interpreter `call` dispatches) and printed in nes-wasm's periodic frame report (`icalls=… miss=…`). Measured: **zero misses and zero interpreter calls** across a 7,470-frame NES run — and after the entry-JIT fix (`jit_work.md` §7) the interpreter is never entered at all.
 
 ### Success:
 **Met.** `nes.wasm` reports `compiled 155/155 functions` — zero compile misses — and the first non-black frame appears at frame 12 with a checksum matching the interpreter and the native reference (`nz=32272 cks=5dc0f7d280`). Measured 131 ms/frame with the then-instrumented `nes.wasm`, **77–78 ms/frame** clean; the <30 ms target is Sprint 6 work.
@@ -154,16 +157,16 @@ the game has not enabled rendering yet).
 **Goal:** Accurate frame timing + final tuning. Ship it.
 
 ### Deliverables:
-* [ ] **RDTSC frame pacing in nes-wasm** — use `uptime_ms()` (sub-ms via RDTSC since Sprint 1) for proper elapsed/sleep calculation. The `nes-wasm/src/lib.rs` frame loop currently has no pacing code at all — it just calls `sleep_ms(0)`; at 77 ms/frame pacing is not yet what limits throughput, so this is pacing only, not speed.
+* [x] **RDTSC frame pacing in nes-wasm** — done. 16 ms budget as an integer part (16) plus a 639/1000 fractional accumulator (NTSC 60.0988 fps = 16.639 ms/frame); `sleep_ms()` only when ahead of the deadline. Verified end-to-end: with a temporary 5000 ms budget the module printed `ms/frame=5001`/`5000` (the first interval reads 4672 because reports fire before the 30th sleep).
 * [x] **`sleep_ms` accuracy** — done. The frame loop calls `sleep_ms(0)` (cooperative yield only), so nothing sleeps a minimum of 10ms per frame.
-* [ ] **`fb_blit` performance audit** — blitting 256×240 = 61,440 pixels through VGA MMIO every frame. Measure time spent in `host_fb_blit` using RDTSC before/after. If >2ms, investigate batching or DMA-style copy. **Do this first** — at 77 ms/frame it is the cheapest way to find out how much of the gap is not JIT.
+* [x] **`fb_blit` performance audit** — done, and the answer is *no action needed*. `host_fb_blit` is now RDTSC-timed and exposed via `env.fb_blit_us`/`env.fb_blit_calls`. Measured **0.94–0.98 ms/frame under KVM** — below the 2 ms threshold, so no batching or DMA-style copy. (Under TCG it reads 13.4 ms/frame ≈ 7% of the frame: TCG penalises store-heavy code far more than KVM does. The framebuffer is 3 bpp BGR on this QEMU, so a u32-store blit optimisation would not apply anyway.)
 * [x] **JIT buffer usage report** — done; the spawn-time compile line prints `jit_used()`. 512 KiB was *not* sufficient (628 KiB needed), so `JIT_BUF_SIZE` is now 8 MiB. No call-count threshold needed.
 * [x] **`wee_alloc` correctness under JIT** — verified. `memory.grow` works and nes.wasm runs for hundreds of frames without faulting under the JIT.
-* [ ] **Final profiling pass** — use per-function call counters (Sprint 1 stretch goal) to identify any remaining hot interpreter path. Compile and tune. This is the main remaining lever on the 77 → 16 ms gap.
-* [ ] **Regression test** — run `fib.wasm`, `primes.wasm`, `httpd.wasm` under JIT to confirm no breakage from the new dispatch path. Also worth adding a frame-checksum assertion to nes-wasm: `cks=5dc0f7d280` at frame 12 is a one-line golden value that would have caught both Sprint 4/5 correctness bugs immediately.
+* [x] **Final profiling pass** — done, and it found the main lever: **the entry function was never JIT-compiled**. `Interpreter::call()` only `push_frame`+`run()`'d the entry, so nes.wasm's `main` — the entire emulation loop — ran interpreted (~1.26M interpreter dispatches/frame despite 155/155 functions compiled). Fixed by mirroring the `OP_CALL` JIT fast path in `call()`. Result under KVM: **~71 → 17–18 ms/frame (~4×)**, `ops/frame` 1.26M → **0**. Details: [`jit_work.md`](jit_work.md) §7.
+* [x] **Regression test** — done on a real QEMU (KVM, via the MCP server), all under JIT: `fib 30` = 832040 (2/2 compiled), `primes` = correct list (2/2), `httpd` end-to-end — guest listens on :8080, host `curl` returns `Hello from WASM-First OS!`, guest prints `accept fd: 1` / `recv n: 78` / `response sent` (1/1). Golden frame-checksum assertion added to nes-wasm: frame 12 prints `nz=32272 cks=17e70da5` (FNV-1a over the 256×240 pixel buffer + non-black count; `nz` matches the 2026-12-09 interpreter-verified reference, so pixel content is proven; `cks` is the new formula's value, recorded from the entry-JIT build — Sprint 5's `cks=5dc0f7d280` used a different hash). A `CHECKSUM MISMATCH` line prints on divergence.
 
 ### Success:
-nes.wasm prints `ms/frame=14-18 (target 16)` stably across 600+ frames. **Currently 77–78 ms/frame** and stable; the remaining ~5× is Sprint 6's job.
+**Met.** nes.wasm prints `ms/frame=17–18 (target 16)` stably under KVM — 0 interpreter ops, 0 JIT misses across thousands of frames (7,470-frame run on the entry-JIT build; 480 frames + golden checksum re-verified on the shipping image after the virtio fixes in §7 of the work log).
 
 
 ## Speedup Projection
@@ -176,14 +179,17 @@ nes.wasm prints `ms/frame=14-18 (target 16)` stably across 600+ frames. **Curren
 | 3 (JIT foundation, NES still interp) | ~400ms | — |
 | 4 (JIT control flow) | ~80ms | ran, but produced no visible frame |
 | 5 (JIT full coverage) | ~20ms | **77–78ms**, renders correctly |
-| 6 (pacing + tuning) | **~16ms** | pending |
+| 6 (pacing + tuning) | **~16ms** | **17–18ms (KVM)**, 0 interpreter ops/frame |
 
-Measured endpoints: interpreter **1141 ms/frame**, JIT **77–78 ms/frame**
+Measured endpoints: interpreter **1141 ms/frame**, JIT (Sprint 5) **77–78 ms/frame**
 (~16.2M ops/sec, ~1.27M ops/frame) — about **15×**, not the ~60× the Sprint 5
 projection assumed. The projection was built on a ~400 ms interpreter baseline;
 the real baseline is ~1141 ms, so the same absolute JIT time buys a smaller
-ratio. Closing 77 → 16 ms is Sprint 6's profiling work, not more opcode
-coverage.
+ratio. Sprint 6 closed the rest of the gap a different way than expected: not
+more opcode coverage or tuning, but compiling the *entry function* — the
+remaining 1.27M ops/frame were all the interpreted `main` loop. On the same KVM
+harness the Sprint-5-era kernel measures ~71 ms/frame; with the entry-JIT fix
+it is **17–18 ms/frame (~4×)** and `ops/frame=0`.
 
 
 ## Risk Register
@@ -195,7 +201,7 @@ coverage.
 | Two-pass compiler misses `br_table` edge case | **Materialised** | `br_table` always dispatched to entry 0 (Sprint 4 bug, fixed). Note the planned mitigation did *not* work: the function compiled cleanly and fell back to nothing — it simply branched wrong, so there was no miss to log. |
 | `memory.grow` under JIT breaks `wee_alloc` | Held | Verified over hundreds of frames. |
 | RDTSC frequency varies (no `CPUID` in bare metal) | Held | Calibrated against the PIT at boot. |
-| `fb_blit` consumes >2ms of frame budget | Open | Untested. Audit first in Sprint 6 — at 77 ms/frame it is the cheapest way to learn how much of the gap is not JIT. |
+| `fb_blit` consumes >2ms of frame budget | **Closed — did not materialise** | Audited in Sprint 6 with RDTSC timing in `host_fb_blit` (exposed as `env.fb_blit_us`): **0.94–0.98 ms/frame under KVM**, below the 2 ms threshold — no batching needed. (TCG reads 13.4 ms/frame ≈ 7%, but TCG penalises store-heavy code; the 1280×720 BGR framebuffer is 3 bpp, so a u32-store blit would not apply.) |
 | **Operand size is a semantic property, invisible in an x86 dump** | **Materialised** | New, and the expensive one. An instruction-by-instruction dump of `CPUBus::tick` and `PPU::tick` "found the code correct" — and it was. Whether a `cmp`/`test` is 32- or 64-bit only shows up when you diff two builds that run the same bytes and disagree. When that happens, diff a *long-running* observable before reading more machine code. |
 
 
@@ -210,16 +216,16 @@ Open defects found while building the above. None blocks the NES run.
   indistinguishable from a callee that legitimately returns 0. `test.wasm`
   still trips this (`idx=106`). Either compile the callee or trap; do not
   return a value.
-* **`JIT_MISS_COUNT` is not reported** (Sprint 5). The counter exists but
-  nothing prints it, so a silent regression to interpreter fallback is
-  invisible.
-* **Workflow traps** that cost real time during the Sprint 4/5 debugging, and
-  will cost it again:
-  * `tools/pack-fs.sh` is fed by `find ./userland -mindepth 2 -maxdepth 2 -name
-    '*.wasm'`, which matches the **tracked** `userland/nes-wasm/nes.wasm`, not
-    `target/wasm32-unknown-unknown/release/nes.wasm`. Nothing copies between
-    them, so a rebuild silently packs a stale binary. `cp` the build output over
-    the crate-root copy before repacking.
+* ~~**`JIT_MISS_COUNT` is not reported** (Sprint 5).~~ **Fixed in Sprint 6** —
+  exposed as `env.jit_miss_count` (plus `env.func_call_count` for interpreter
+  `call` dispatches) and printed in nes-wasm's periodic report
+  (`icalls=… miss=…`, currently `0`), so a silent regression to interpreter
+  fallback is now visible.
+* **Workflow traps** that cost real time during the Sprint 4/5 debugging:
+  * ~~`tools/pack-fs.sh` packs a stale `userland/nes-wasm/nes.wasm`~~ **outdated**
+    — `tools/wasm-pack.sh` now builds cdylib crates and copies
+    `target/wasm32-unknown-unknown/{release,debug}/<lib>.wasm` over the
+    crate-root copy before packing.
   * The same hazard exists on the kernel side. Confirm which build is on the
     disk before trusting a run:
     `nm target/x86_64-unknown-none/debug/kernel | grep -c jit_call_indirect_dispatch`
