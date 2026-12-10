@@ -61,6 +61,10 @@ Type 'help' for commands.
 
 If it boots and you can type, you’re ready.
 
+> **AI-assisted debugging:** `tools/mcp-qemu/` is an MCP server that exposes
+> QEMU + GDB (breakpoints, stepping, memory, JIT tables, serial console,
+> screenshots) as tools for Claude Code — see [`tools/mcp-qemu/README.md`](tools/mcp-qemu/README.md).
+
 > **Note:** Run `wasm-pack.sh` before building the kernel if you change any `.wat` files.
 > `build-image.sh` packs the resulting `.wasm` binaries into `disk.img`, which
 > QEMU attaches as a virtio-blk device; the kernel loads them from the FAT
