@@ -3,6 +3,7 @@
 > Bare-metal Rust kernel. WebAssembly as the system ABI. Sprints 1–4 + A–E, G (runtime completeness, isolation, scheduling, persistent FS, networking, in-OS WAT assembler) are complete.
 Sprint F (JIT compilation) is complete — plan in [`JIT_Agile_plan.md`](JIT_Agile_plan.md), work log in [`docs/jit_work.md`](docs/jit_work.md). NES emulator: 1200ms/frame interpreted → **17–18ms/frame under KVM** (~65×), zero interpreter ops/frame, golden frame-12 checksum asserted in-module.
 WM epic: Sprint 0 (PS/2 mouse + keyboard, signed off on real hardware), Sprint 1 (first pixels: `userland/wm` desktop + menu bar + mouse-tracking cursor under exclusive-screen "GUI mode"), Sprint 2 (windows: System-1 chrome, drag, raise, close), Sprint 3 (edge/corner resize with min-size clamp, zoom maximize/restore), Sprint 4 (menu bar with dropdowns, hover highlight, New/Close Window actions, input capture) and Sprint 5 (modal alerts: centered info/confirm dialogs with drop shadow + inverted default button, modal input blocking, menu triggers; golden-pixel `wm selftest`) are complete — work log in [`docs/wm_work.md`](docs/wm_work.md).
+IPC epic (WASM apps calling functions in other WASM apps): Sprint 0 (kernel mailbox RPC core — `ipc.call` blocking caller, poll/`respond` callee API, blocked-task scheduler state) is complete — plan in [`docs/IPC_Agile_plan.md`](docs/IPC_Agile_plan.md), work log in [`docs/ipc_work.md`](docs/ipc_work.md).
 
 ---
 
@@ -25,11 +26,25 @@ WM epic: Sprint 0 (PS/2 mouse + keyboard, signed off on real hardware), Sprint 1
 | `"udp_recv"` | `(param i32 i32 i32) → i32` | Receive UDP datagram (handle, ptr, cap); returns byte count, or 0 if none pending or on error (non-blocking) |
 | `"udp_close"` | `(param i32) → i32` | Close UDP socket; always returns 0 |
 
-Registry capacity: `MAX_HOST_FUNCS = 64` (currently 33 `env` + 14 `net` built-ins are registered).
+## Host Functions (registered under "ipc")
+
+Inter-task RPC (IPC epic): a task calls an exported function of another task by name. The caller blocks in a kernel mailbox and resumes with the callee's result; the callee polls and responds from its own loop. The kernel only moves messages — it never re-enters another task's interpreter. Plan: [`docs/IPC_Agile_plan.md`](docs/IPC_Agile_plan.md).
+
+| Name | Signature | Behaviour |
+|---|---|---|
+| `"call"` | `(param i32 i32 i32 i32 i32 i32 i32) → i64` | Blocking RPC: `(callee_name_ptr, callee_name_len, func_name_ptr, func_name_len, args_ptr, argc, timeout_ms)`. Copies the request into the callee's kernel mailbox and blocks the caller (`timeout_ms ≤ 0` = forever); returns the callee's result, or a negative error code (-1 no task, -2 self, -3 timeout, -4 callee died, -5 mailbox busy, -6 bad ptr, -7 argc, -8 not exported, -10 foreground context). |
+| `"status"` | `() → i32` | Last `ipc.call` status for this task: 0 = ok, negative = error code (disambiguates a legitimately-negative result) |
+| `"recv"` | `() → i32` | 1 if a request is pending for this task, 0 if none (peek, non-blocking — the `net.recv` pattern) |
+| `"argc"` | `() → i32` | Arg count of the pending request (0 if none) |
+| `"arg"` | `(param i32) → i32` | Arg `i` of the pending request (0 if out of range) |
+| `"func_name"` | `(param i32 i32) → i32` | Copy the pending request's function name into callee memory (dst, cap); returns bytes copied, -1 if none |
+| `"respond"` | `(param i64) → i32` | Complete the pending request with `result` and unblock the caller; 0 on success, -1 if no request is pending |
+
+Registry capacity: `MAX_HOST_FUNCS = 64` (currently 33 `env` + 14 `net` + 7 `ipc` built-ins are registered).
 
 ## Implementation note
 
-All 47 built-in host functions are registered in `kernel/src/wasm/engine.rs` via `init_host_fns()`:
+All 54 built-in host functions are registered in `kernel/src/wasm/engine.rs` via `init_host_fns()`:
 - `env.print`, `env.print_int`, `env.print_i64`, `env.print_char`, `env.print_hex`
 - `env.yield`, `env.sleep_ms`, `env.uptime_ms`, `env.wasm_opcount`, `env.exit`
 - `env.jit_oob_count`, `env.jit_ci_count`, `env.jit_ci_no_jit_count`
@@ -44,6 +59,7 @@ All 47 built-in host functions are registered in `kernel/src/wasm/engine.rs` via
 - `env.gui_acquire`, `env.gui_release` — exclusive screen ownership (WM epic, Sprint 1): while held, kernel VGA `_print`/`clear_screen` are muted (serial unaffected); auto-released in `engine::destroy`, so a killed GUI task can never strand the shell
 - `net.listen`, `net.connect`, `net.accept`, `net.recv`, `net.send`, `net.close`, `net.status`
 - `net.get_ip`, `net.set_ip`, `net.udp_bind`, `net.udp_connect`, `net.udp_send`, `net.udp_recv`, `net.udp_close`
+- `ipc.call`, `ipc.status`, `ipc.recv`, `ipc.argc`, `ipc.arg`, `ipc.func_name`, `ipc.respond` — inter-task RPC (IPC epic, Sprint 0): mailbox state machine in `kernel/src/wasm/ipc.rs` (pure, host-side unit-tested); the caller blocks via the same fiber switch `env.yield` uses; `engine::destroy` unblocks waiters of a dead callee (`cancel_waiters_for`), and `scheduler.rs` expires deadlines (`ipc::pump`)
 
 Mouse driver note (WM epic): `kernel/src/drivers/mouse.rs` — IRQ12 ISR sets `MOUSE_MODE` and queues 3-byte packets; `pump()` (scheduler loop + `env.mouse_state`) drains a FIFO that the shell `mouse <dx> <dy> <btn>` command also feeds (headless E2E input source), updating clamped absolute cursor state. Reentrancy fixes (Sprint 3/4): FIFO drain + `drain_mouse` + stale-partial guard under `cli`/`sti`; `drain_keyboard` runs after `sti` so bytes buffered behind a pending IRQ12 are never misdecoded as scancodes. Full input-path diagram: `docs/architecture.md` § Mouse + Input Path.
 
