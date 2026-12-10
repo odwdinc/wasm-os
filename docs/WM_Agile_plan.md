@@ -1,7 +1,7 @@
 # Epic: Window Manager — a System 1.0-style GUI in userland WASM
 
-> **Status (2026-12-10).** In progress — Sprints 0–1 complete (work log:
-> [`wm_work.md`](wm_work.md)); Sprints 2–6 remaining. This epic adds the three
+> **Status (2026-12-10).** In progress — Sprints 0–3 complete (work log:
+> [`wm_work.md`](wm_work.md)); Sprints 4–6 remaining. This epic adds the three
 > pieces a GUI needs on top of the current text OS: a **PS/2 mouse driver**
 > (kernel), **graphics fast-path host functions** (kernel), and the **window
 > manager itself** — a WASM task in `userland/wm/` that owns the screen and
@@ -376,17 +376,30 @@ drag-into-menu-bar and drag-off-screen are clamped; unit tests green.
 maximized.
 
 ### Deliverables:
-* [ ] 8 px resize hot zones inside all four edges and four corners; press →
+* [x] 8 px resize hot zones inside all four edges and four corners; press →
   resize mode with the grabbed edge/corner fixed; live resize with minimum
   size **96×64** and screen/menu-bar clamping; dirty redraw of old + new
   rect each step.
-* [ ] Zoom box (right of title bar): click toggles **maximize** (full screen
+  — *shipped; `Window::resize_mask` bit masks (EDGE_LEFT/RIGHT/TOP/BOTTOM),
+  grabbed edges follow the cursor while the opposite edge stays fixed,
+  `WmState::resize_to` clamps to min size + screen/menu bar.  Hit priority:
+  title-bar boxes > resize zones > title bar > content.*
+* [x] Zoom box (right of title bar): click toggles **maximize** (full screen
   minus menu bar) / **restore** (remembers the previous rect). Instant, no
   animation (System-1 fidelity).
-* [ ] `core.rs` unit tests: per-edge resize math, min-size clamp, zoom
+  — *shipped; `Window.zoomed` + `Window.saved`, `WmState::toggle_zoom`; the
+  press also raises the window so a zoomed window stays reachable (deviation
+  from the literal plan text, noted in the work log).*
+* [x] `core.rs` unit tests: per-edge resize math, min-size clamp, zoom
   toggle/restore round-trip, resize near screen edges.
-* [ ] Selftest scenarios: resize each edge, zoom maximize → restore, assert
+  — *10 new tests (25 wm_core total): zone masks + hit priority, grab/raise,
+  right+bottom follow, left+top move origin, corner combo, min-size clamp,
+  screen-edge clamps, zoom round-trip, zoom raise/damage/close-clears-grab,
+  per-step damage rects.*
+* [x] Selftest scenarios: resize each edge, zoom maximize → restore, assert
   geometry + golden pixels.
+  — *shipped; the selftest now zooms (maximize → exact restore), resizes all
+  four edges, min-clamps, and golden-pixel-asserts the final geometry.*
 
 ### Success:
 `wm selftest` covers resize/zoom and prints PASS; manual injected-mouse

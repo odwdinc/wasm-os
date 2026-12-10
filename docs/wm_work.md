@@ -382,3 +382,86 @@ ended at (0,50) instead of (60,100), packet count +5 over expected); single-
 packet moves and shell `mouse` injection are exact (verified repeatedly).
 Not chased — the injection path is the E2E source of record; if the repeat
 path matters later, re-test against the QMP `input-send-event` semantics.
+
+---
+
+## Sprint 3 — Resize + Zoom (2026-12-10, complete)
+
+### Model (core.rs)
+
+- **8 px resize hot zones** on all four edges and four corners:
+  `Window::resize_mask(x, y)` returns an `EDGE_LEFT|RIGHT|TOP|BOTTOM` bit
+  mask.  Hit priority inside a window: title-bar boxes → resize zones → title
+  bar → content (the boxes win where they overlap the top strip).  A press on
+  a zone raises and arms `resize_id`/`resize_edges`; `move_to` then dispatches
+  to `resize_to` (grabbed edges follow the cursor, the opposite edge stays
+  fixed), clamped to the 96×64 minimum, the screen, and the menu bar; every
+  step damages old + new rect.  `release` ends drags *and* resizes; `close`
+  clears both grabs.
+- **Zoom**: `Window.zoomed` + `Window.saved`; `toggle_zoom` maximizes to
+  (0, MENUBAR_H, screen_w, screen_h − MENUBAR_H) and restores the exact saved
+  rect on the second press.  Deviation from the literal plan text: the zoom
+  press also raises the window — without it a maximized window behind others
+  is unreachable (its zoom box hidden), which broke manual E2E.
+- `lib.rs` main loop: `else if drag_id != NO_DRAG || resize_id != NO_DRAG`
+  feeds `move_to`; the damage-only repaint from Sprint 2 needed no changes —
+  resize steps damage exactly like drag steps.
+
+### Tests
+
+10 new `wm_core` tests (25 total): zone masks + hit priority, grab + raise,
+right/bottom follow, left/top move origin, corner combo, min-size clamp,
+screen-edge clamps, zoom round-trip (exact geometry), zoom raise/damage/
+close-clears-grab, per-step damage rects + clamped no-op steps.  Full host
+sweep green, including the 9-test QEMU suite (re-run because the kernel
+changed — see the driver fix below).
+
+### E2E (headless, MCP QEMU + screenshots)
+
+- Right-edge resize three times in a row (each press grabs `m2`, each drag
+  widens the window), bottom-right corner resize (`m10`, both edges move),
+  zoom maximize → restore round-trip back to the exact original rect.
+- `wm selftest` extended: zoom round-trip, all four edge resizes, min-size
+  clamp, then golden pixels on the final geometry — `SELFTEST PASS` on the
+  shipping image.
+- One live resize on the final (trace-free) image confirmed the shipped
+  artifact: window widened to the dragged edge, cursor resting on it.
+
+### Kernel bug found + fixed: mouse pump/inject reentrancy
+
+Mid-sprint the live E2E started failing intermittently: an injected
+press-drag-resize grabbed twice, then silently stopped grabbing (the press
+edge was consumed at a stale cursor position, outside the window).  Traced to
+`drivers/mouse.rs`: `pump()` — called from both the scheduler loop and the
+`mouse_state` host fn — and `inject()` mutate the injection FIFO head/len and
+the packet assembler with no serialization.  A PIT preemption between the two
+contexts interleaved two drains over the same state, losing or reordering
+packets (a button edge landing at the wrong position; a stale `buttons=0`
+packet fabricating a release edge).  Fixed by wrapping pump's drain and
+inject's check-and-enqueue in `cli`/`sti` (µs-long windows; the 8042 output
+buffer holds bytes while IRQs are off; no-ops in host-test builds).  After
+the fix: 3/3 consecutive edge grabs + corner grab, all traced via temporary
+serial prints (removed before shipping).  The earlier "repeat=5 batch
+mislanded" observation may share this root cause — unverified.
+
+### Observation (tooling)
+
+The temporary M-trace printed every loop iteration while a resize grab was
+armed (~thousands of lines/s) and killed the MCP QEMU server's serial reader
+("Connection closed"); the server needed a session restart.  Damped traces
+(gated on cursor movement) before re-running; shipping build has no traces.
+
+**Regression caught on real hardware (same sprint, before commit):** the
+first version of that fix held IRQs off across the *whole* pump, including
+`drain_keyboard`.  A mouse IRQ arriving during the window was deferred, so at
+drain time `MOUSE_MODE` was still false while the packet bytes already sat in
+the 8042 buffer — `drain_mouse` skipped (flag false, no partial) and
+`drain_keyboard` decoded the mouse bytes as scancodes: garble on the console
+with the real mouse.  Refined fix: the IRQ-off window now covers only the
+racing sections (FIFO drain + mouse assembler + stale-partial guard);
+`drain_keyboard` runs after `irq_on()`, so its per-byte `MOUSE_MODE` check
+regains the ability to see a mouse ISR land mid-loop and stop keyboard
+attribution — the pre-Sprint-3 property.  Verified headless: 7 injected
+packets / 14 IRQ12s interleaved with keyboard input → exact cursor tracking
+(`bad=0`), clean console screenshots, `echo ok` intact.  Real-mouse retest
+pending on the user's machine.
