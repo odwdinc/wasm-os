@@ -38,6 +38,7 @@ impl CommandLineEditor {
             Key::ArrowDown => self.navigate_history_down(),
             Key::Tab => self.auto_complete(),
             Key::Enter => {},
+            Key::CtrlC => {},
             Key::Unknown => {}
         }
     }
@@ -139,6 +140,12 @@ impl CommandLineEditor {
                     self.needs_render = true; // redraw prompt after command finishes
                     return Some(input);
                 }
+            }
+            Key::CtrlC => {
+                // PS/2 Ctrl+C: request task termination.  (Serial 0x03 is
+                // intercepted by the UART ISR and never reaches the editor.)
+                crate::wasm::task::request_kill();
+                return None;
             }
             _ => self.handle_key(key),
         }

@@ -20,6 +20,8 @@ unsafe fn inb(port: u16) -> u8 {
 
 /// Tracks whether either Shift key is currently held.
 static SHIFT: AtomicBool = AtomicBool::new(false);
+/// Tracks whether either Ctrl key is currently held (scancode `0x1D`).
+static CTRL: AtomicBool = AtomicBool::new(false);
 
 /// A decoded key event from the PS/2 keyboard (or serial terminal).
 pub enum Key {
@@ -29,6 +31,9 @@ pub enum Key {
     Backspace,
     /// The Enter / Return key (scancode `0x1C`).
     Enter,
+    /// Ctrl+C — sent as raw `0x03` over serial, or Ctrl+`C` (scancode `0x2E`)
+    /// over PS/2.  The shell/scheduler turns this into a task kill request.
+    CtrlC,
     ArrowLeft,
     ArrowRight,
     ArrowUp,
@@ -54,14 +59,18 @@ pub fn try_next_key() -> Option<Key> {
     match sc {
         0x2A | 0x36 => { SHIFT.store(true,  Ordering::Relaxed); return None; }
         0xAA | 0xB6 => { SHIFT.store(false, Ordering::Relaxed); return None; }
+        0x1D      => { CTRL.store(true,  Ordering::Relaxed); return None; }
+        0x9D      => { CTRL.store(false, Ordering::Relaxed); return None; }
         _ => {}
     }
     if sc & 0x80 != 0 { return None; } // key-release
 
     let shift = SHIFT.load(Ordering::Relaxed);
+    let ctrl  = CTRL.load(Ordering::Relaxed);
     Some(match sc {
         0x0E => Key::Backspace,
         0x1C => Key::Enter,
+        0x2E if ctrl => Key::CtrlC,
         0x4B => Key::ArrowLeft,
         0x4D => Key::ArrowRight,
         0x48 => Key::ArrowUp,

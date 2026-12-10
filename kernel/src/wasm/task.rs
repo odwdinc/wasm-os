@@ -9,11 +9,36 @@
 //! interpreter is never reset between yield/resume cycles.
 
 use super::engine::{self, RunError, TaskResult, MAX_INSTANCES};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 // ── Capacity ──────────────────────────────────────────────────────────────────
 
 pub const MAX_TASKS: usize = MAX_INSTANCES; // one task per pool slot at most
 const MAX_NAME: usize = 32;
+
+// ── Kill request (Ctrl+C) ─────────────────────────────────────────────────────
+
+/// Set by the serial ISR (raw `0x03`), the PS/2 Ctrl+C key path, or the
+/// shell; consumed by the scheduler loop and the synchronous `run` drain
+/// loop, which kill the most recently run task.
+static KILL_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Request termination of the current/foreground task (Ctrl+C).
+pub fn request_kill() {
+    KILL_REQUESTED.store(true, Ordering::Relaxed);
+}
+
+/// `true` if a kill has been requested (does not clear the request).
+#[allow(dead_code)]
+pub fn kill_requested() -> bool {
+    KILL_REQUESTED.load(Ordering::Relaxed)
+}
+
+/// Atomically take the kill request: returns `true` once if a kill was
+/// pending, and clears it.
+pub fn take_kill_request() -> bool {
+    KILL_REQUESTED.swap(false, Ordering::Relaxed)
+}
 
 // ── Task state ────────────────────────────────────────────────────────────────
 

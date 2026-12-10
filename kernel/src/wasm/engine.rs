@@ -49,13 +49,75 @@ const BLANK_TASK_STACK: TaskStack = TaskStack([0u8; TASK_STACK_SIZE]);
 static mut TASK_STACKS: [TaskStack; MAX_INSTANCES] = [BLANK_TASK_STACK; MAX_INSTANCES];
 
 /// Saved x86-64 RSP for each task when it is suspended inside a yield call.
+///
+/// `#[no_mangle]`: the timer ISR stub (`interrupts::handlers`) and the
+/// preempt-resume trampoline below reference this symbol directly from asm.
+#[no_mangle]
 static mut TASK_RSP: [usize; MAX_INSTANCES] = [0; MAX_INSTANCES];
 
 /// Engine RSP saved by start_task / resume_task before switching to a task.
+///
+/// `#[no_mangle]`: referenced from asm (see [`TASK_RSP`]).
+#[no_mangle]
 static mut ENGINE_RSP: usize = 0;
 
 /// Pool slot index of the currently executing task.
+///
+/// `#[no_mangle]`: referenced from the timer ISR preempt path (asm).
+#[no_mangle]
 static mut CURRENT_TASK_SLOT: usize = 0;
+
+// ── Preemption watchdog ───────────────────────────────────────────────────────
+//
+// The scheduler is cooperative: a task that never calls `env.yield` (or gets
+// stuck in a host-function spin) would otherwise wedge the whole kernel.  The
+// PIT fires at 1 kHz; [`note_pit_tick`] tracks how long the current task has
+// been running and, past [`QUANTUM_TICKS`], raises [`PREEMPT_FLAG`].  The
+// timer ISR stub then performs a forced fiber switch: it freezes the task's
+// registers/stack exactly where the interrupt landed (marked
+// [`TASK_PREEMPTED`]) and returns to the engine as if the task had yielded.
+// A later `resume_task` re-enters the task through `resume_preempted`, which
+// pops the frozen frame and `iretq`s back into the middle of the task code.
+
+/// Per-task time quantum before the watchdog force-suspends it (PIT ticks,
+/// 1 tick = 1 ms).  50 ms comfortably exceeds a 16 ms NES frame, so
+/// cooperative programs are never preempted; only non-yielding code is sliced.
+pub const QUANTUM_TICKS: u64 = 50;
+
+/// Set by [`note_pit_tick`] from the timer ISR; the ISR stub consumes it to
+/// perform the preemptive context switch.
+#[no_mangle]
+static mut PREEMPT_FLAG: bool = false;
+
+/// `true` while a task is executing on its fiber stack (set by start/resume
+/// _task before the switch, cleared when control returns to the engine).
+static mut TASK_RUNNING: bool = false;
+
+/// Tick at which the current task execution began (watchdog baseline).
+static mut TASK_START_TICK: [u64; MAX_INSTANCES] = [0; MAX_INSTANCES];
+
+/// Set for a task that was force-suspended by the watchdog; its next
+/// [`resume_task`] must go through the `resume_preempted` trampoline instead
+/// of the normal yield-resume path.
+static mut TASK_PREEMPTED: [bool; MAX_INSTANCES] = [false; MAX_INSTANCES];
+
+/// Watchdog check, called from `pit_on_tick` (timer ISR context).
+///
+/// If the current task has run for [`QUANTUM_TICKS`] or more without
+/// yielding, marks it preempted and raises [`PREEMPT_FLAG`]; the ISR stub
+/// then switches back to the engine.
+pub fn note_pit_tick(ticks: u64) {
+    unsafe {
+        if !TASK_RUNNING { return; }
+        let slot = CURRENT_TASK_SLOT;
+        if ticks.wrapping_sub(TASK_START_TICK[slot]) >= QUANTUM_TICKS {
+            TASK_PREEMPTED[slot] = true;
+            TASK_RUNNING = false;
+            FIBER_DONE = false;   // engine sees a plain Yielded
+            PREEMPT_FLAG = true;  // ISR stub performs the switch
+        }
+    }
+}
 
 /// Absolute WASM function index to call when a fiber first starts.
 static mut PENDING_FUNC_IDX: usize = 0;
@@ -97,6 +159,72 @@ core::arch::global_asm!(
 unsafe extern "C" {
     /// Switch stacks: save callee-saved regs + RSP to `*save_rsp`, load `load_rsp`.
     fn task_context_switch(save_rsp: *mut usize, load_rsp: usize);
+}
+
+// ---------------------------------------------------------------------------
+// Preempt-resume trampoline
+// ---------------------------------------------------------------------------
+//
+// Counterpart to the timer ISR stub's preempt path (interrupts/handlers.rs).
+// When the watchdog force-suspends a task, the stub pushes the six
+// callee-saved registers (the task's live rbp/rbx/r12–r15), records that
+// frame in TASK_RSP[slot], and switches to the engine.  The frozen frame,
+// from TASK_RSP[slot] upward, is:
+//
+//   [r15][r14][r13][r12][rbx][rbp]      ← pushed by the ISR stub
+//   [rax][rcx][rdx][rsi][rdi][r8]..[r11] ← pushed by the timer ISR stub
+//   [rip][cs][rflags]                    ← CPU IRET frame at interrupt time
+//
+// `resume_preempted(slot)` rebuilds the engine-side frame (so a later
+// host_yield can switch back exactly like a normal yield), restores the
+// task's registers, and `iretq`s into the middle of the task code.
+//
+// Calling convention: rdi = slot.  Does not return to the caller directly;
+// control comes back here (via the yield path) only when the task next
+// yields or completes — at which point the `ret`-equivalent lands the engine
+// back in `resume_task`.
+
+core::arch::global_asm!(
+    ".globl resume_preempted",
+    "resume_preempted:",
+    // Engine side: build the same 6-push frame task_context_switch would,
+    // so host_yield's switch-back restores the engine's callee-saved regs
+    // and returns into resume_task.
+    "push rbp",
+    "push rbx",
+    "push r12",
+    "push r13",
+    "push r14",
+    "push r15",
+    "mov qword ptr [rip + ENGINE_RSP], rsp",
+    // Task side: load the frozen preempt frame.
+    "lea rax, [rip + TASK_RSP]",
+    "mov rsp, [rax + rdi*8]",
+    "pop r15",
+    "pop r14",
+    "pop r13",
+    "pop r12",
+    "pop rbx",
+    "pop rbp",
+    // Caller-saved: the timer stub pushed rax first (lowest slot of the nine
+    // is r11), so restore in exact reverse — identical to the stub's own
+    // normal-path pop sequence.
+    "pop r11",
+    "pop r10",
+    "pop r9",
+    "pop r8",
+    "pop rdi",
+    "pop rsi",
+    "pop rdx",
+    "pop rcx",
+    "pop rax",
+    "iretq",
+);
+
+unsafe extern "C" {
+    /// Re-enter a watchdog-preempted task: restores its frozen register
+    /// frame and `iretq`s back into the task code.
+    fn resume_preempted(slot: usize);
 }
 
 // ── Fiber entry point ─────────────────────────────────────────────────────────
@@ -275,6 +403,8 @@ pub enum RunError {
     PoolFull,
     /// The module imports a function that is not in the host registry.
     ImportNotFound,
+    /// Execution was terminated by a Ctrl+C kill request.
+    Killed,
 }
 
 impl RunError {
@@ -286,6 +416,7 @@ impl RunError {
             RunError::MemoryTooLarge => "module requests more memory than the kernel allows",
             RunError::PoolFull       => "instance pool is full",
             RunError::ImportNotFound => "module imports an unregistered host function",
+            RunError::Killed         => "killed (Ctrl-C)",
         }
     }
 }
@@ -1309,6 +1440,10 @@ pub fn destroy(handle: usize) {
         s.inst.assume_init_drop();
         s.active = false;
         SLOT_MEM[handle].fill(0);
+        // A killed task may have been frozen mid-flight by the watchdog;
+        // drop any stale preempt state for the slot.
+        TASK_RUNNING = false;
+        TASK_PREEMPTED[handle] = false;
     }
 }
 
@@ -1374,6 +1509,7 @@ pub fn start_task(handle: usize, entry: &str, args: &[i32]) -> Result<TaskResult
         CURRENT_TASK_SLOT = handle;
         PENDING_FUNC_IDX  = func_idx;
         FIBER_DONE        = false;
+        TASK_PREEMPTED[handle] = false;
 
         // Set up a fresh fiber stack.  The layout (growing downward from
         // stack_top = 16n) after the context switch pops 6 saved-regs + ret:
@@ -1392,8 +1528,12 @@ pub fn start_task(handle: usize, entry: &str, args: &[i32]) -> Result<TaskResult
         *stack_top.sub(2) = task_first_entry as *const () as usize;
         TASK_RSP[handle] = rsp_init as usize;
 
-        // Switch to the task fiber.  Returns when the task yields or completes.
+        // Arm the preemption watchdog, then switch to the task fiber.
+        // Returns when the task yields, completes, or is preempted.
+        TASK_START_TICK[handle] = crate::drivers::pit::ticks();
+        TASK_RUNNING = true;
         task_context_switch(&raw mut ENGINE_RSP, TASK_RSP[handle]);
+        TASK_RUNNING = false;
 
         fiber_outcome()
     }
@@ -1403,13 +1543,32 @@ pub fn start_task(handle: usize, entry: &str, args: &[i32]) -> Result<TaskResult
 ///
 /// The task's fiber stack is restored, resuming execution transparently inside
 /// the yield call that originally suspended it.
+///
+/// If the task was force-suspended by the preemption watchdog (it ran past
+/// [`QUANTUM_TICKS`] without yielding), its frame is a frozen interrupt
+/// context rather than a yield call site, so execution resumes through the
+/// `resume_preempted` trampoline instead: registers are popped from the
+/// frozen frame and `iretq` drops back into the middle of the task code.
 pub fn resume_task(handle: usize) -> Result<TaskResult, RunError> {
     if handle >= MAX_INSTANCES { return Err(RunError::EntryNotFound); }
     unsafe {
         if !POOL[handle].active { return Err(RunError::EntryNotFound); }
         CURRENT_TASK_SLOT = handle;
         FIBER_DONE        = false;
-        task_context_switch(&raw mut ENGINE_RSP, TASK_RSP[handle]);
+
+        // Arm the preemption watchdog, then switch to the task fiber.
+        TASK_START_TICK[handle] = crate::drivers::pit::ticks();
+        TASK_RUNNING = true;
+        if TASK_PREEMPTED[handle] {
+            TASK_PREEMPTED[handle] = false;
+            // Trampoline: does not return normally — control comes back here
+            // (via the yield path) when the task next yields or completes.
+            resume_preempted(handle);
+        } else {
+            task_context_switch(&raw mut ENGINE_RSP, TASK_RSP[handle]);
+        }
+        TASK_RUNNING = false;
+
         fiber_outcome()
     }
 }
@@ -1427,8 +1586,14 @@ pub fn resume_task(handle: usize) -> Result<TaskResult, RunError> {
 pub fn run(bytes: &'static [u8], entry: &str, args: &[i32]) -> Result<Option<i64>, RunError> {
     let handle = spawn("", bytes)?;
     let mut result = start_task(handle, entry, args);
-    // Drain cooperative yields: keep resuming until completion or a real error.
+    // Drain cooperative yields: keep resuming until completion or a real
+    // error.  A Ctrl+C kill request aborts the drain (the preemptive
+    // watchdog guarantees `Yielded` comes back even from non-yielding code).
     while let Ok(TaskResult::Yielded) = result {
+        if crate::wasm::task::take_kill_request() {
+            destroy(handle);
+            return Err(RunError::Killed);
+        }
         result = resume_task(handle);
     }
     let final_result = match result {

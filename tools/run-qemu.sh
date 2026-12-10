@@ -11,7 +11,10 @@
 #
 # The serial port (COM1) is always connected to stdio via the QEMU monitor
 # multiplexer (-serial mon:stdio).  In headless mode that is the only UI.
-# Press Ctrl-A X to quit QEMU from the serial console.
+#   Ctrl-C     kill the running guest task (works even if it hangs — the
+#              kernel's PIT watchdog force-suspends non-yielding tasks, so
+#              the shell always regains control and services the request)
+#   Ctrl-A X   quit QEMU itself from the serial console
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

@@ -18,6 +18,9 @@ use crate::wasm::task::{self, MAX_TASKS};
 use crate::wasm::engine::TaskResult;
 
 static mut CURSOR: usize = 0;
+/// Slot of the task most recently stepped by [`run_next_task`] — the target
+/// of a Ctrl+C kill request.  `usize::MAX` when no task has run yet.
+static mut LAST_RAN: usize = usize::MAX;
 
 /// Start the cooperative scheduler loop.  Never returns (`-> !`).
 ///
@@ -32,6 +35,30 @@ pub fn run() -> ! {
 
         // ── Shell turn ────────────────────────────────────────────────────────
         let had_input = crate::shell::input::poll_once(&mut shell);
+
+        // ── Ctrl+C: kill the foreground task ─────────────────────────────────
+        // The request is raised by the serial ISR (raw 0x03) or by the shell
+        // editor (PS/2 Ctrl+C).  Thanks to the preemption watchdog the shell
+        // always gets a turn here, even if the task never yields.
+        if task::take_kill_request() {
+            let target = unsafe {
+                let last = LAST_RAN;
+                if last != usize::MAX && task::task_state(last).is_some() {
+                    Some(last)
+                } else {
+                    (0..MAX_TASKS).find(|i| task::task_state(*i).is_some())
+                }
+            };
+            match target {
+                Some(id) => {
+                    crate::println!("[task {}] killed (Ctrl-C)", id);
+                    task::task_kill(id);
+                    unsafe { LAST_RAN = usize::MAX; }
+                    shell.request_render();
+                }
+                None => { /* no live task — swallow the request */ }
+            }
+        }
 
         // ── WASM task turn (round-robin) ──────────────────────────────────────
         let ran_task = run_next_task(&mut shell);
@@ -52,7 +79,7 @@ fn run_next_task(shell: &mut crate::shell::input::ShellState) -> bool {
     for i in 0..MAX_TASKS {
         let id = (start + i) % MAX_TASKS;
         if task::is_task_runnable(id) {
-            unsafe { CURSOR = id; }
+            unsafe { CURSOR = id; LAST_RAN = id; }
             match task::task_step(id) {
                 Some(Ok(TaskResult::Completed(_))) => {
                     crate::println!("[task {}] done", id);

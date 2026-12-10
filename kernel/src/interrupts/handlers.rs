@@ -16,6 +16,25 @@ use core::arch::global_asm;
 //   [rsp+0]  rip   ← rsp points here
 //
 // After 9 pushes (72 bytes) the stack is 16-byte-aligned before `call`.
+//
+// Preemption watchdog: `pit_on_tick` may set PREEMPT_FLAG (engine.rs) when
+// the running task has exceeded its time quantum without yielding.  In that
+// case the stub performs a forced fiber switch instead of iretq:
+//
+//   1. Push the task's six callee-saved regs (still live in registers — the
+//      stub only saved caller-saved ones), recording the frame in
+//      TASK_RSP[slot].  Above it sit the stub's nine caller-saved pushes and
+//      the CPU's IRET frame — the complete frozen context of the task.
+//   2. Load ENGINE_RSP (saved by start_task/resume_task), pop the engine's
+//      callee-saved regs, `sti`, and `ret` — landing back in start_task/
+//      resume_task, which observe FIBER_DONE == false and report Yielded.
+//
+// The task's next resume_task goes through the `resume_preempted` trampoline
+// (engine.rs), which pops the frozen frame and iretq's back into the task
+// code exactly where the interrupt landed.
+//
+// NOTE: asm in this kernel is Intel-syntax (mov dst, src; [mem] operands),
+// matching the existing task_context_switch / exc_stub code.
 
 global_asm!(
     ".global timer_isr_stub",
@@ -30,6 +49,29 @@ global_asm!(
     "push r10",
     "push r11",
     "call pit_on_tick",
+    // Watchdog asked for a preemptive switch?
+    "cmp byte ptr [rip + PREEMPT_FLAG], 0",
+    "je 2f",
+    "mov byte ptr [rip + PREEMPT_FLAG], 0",
+    "mov rdi, [rip + CURRENT_TASK_SLOT]",
+    "push rbp",
+    "push rbx",
+    "push r12",
+    "push r13",
+    "push r14",
+    "push r15",
+    "lea rax, [rip + TASK_RSP]",
+    "mov [rax + rdi*8], rsp",
+    "mov rsp, [rip + ENGINE_RSP]",
+    "pop r15",
+    "pop r14",
+    "pop r13",
+    "pop r12",
+    "pop rbx",
+    "pop rbp",
+    "sti",
+    "ret",
+    "2:",
     "pop r11",
     "pop r10",
     "pop r9",
@@ -44,6 +86,44 @@ global_asm!(
 
 extern "C" {
     pub fn timer_isr_stub();
+}
+
+// ---------------------------------------------------------------------------
+// Serial RX ISR (IRQ4 → vector 0x24, COM1)
+// ---------------------------------------------------------------------------
+//
+// Drains the 16550 FIFO into the serial driver's RX ring (and turns Ctrl+C
+// into a kernel kill request) so keyboard/serial input is captured even
+// while a WASM task monopolises the CPU.  Same register-save contract as
+// the timer stub.
+
+global_asm!(
+    ".global serial_isr_stub",
+    "serial_isr_stub:",
+    "push rax",
+    "push rcx",
+    "push rdx",
+    "push rsi",
+    "push rdi",
+    "push r8",
+    "push r9",
+    "push r10",
+    "push r11",
+    "call serial_rx_irq",
+    "pop r11",
+    "pop r10",
+    "pop r9",
+    "pop r8",
+    "pop rdi",
+    "pop rsi",
+    "pop rdx",
+    "pop rcx",
+    "pop rax",
+    "iretq",
+);
+
+extern "C" {
+    pub fn serial_isr_stub();
 }
 
 // ---------------------------------------------------------------------------

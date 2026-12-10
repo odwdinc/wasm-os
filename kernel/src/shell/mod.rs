@@ -177,6 +177,7 @@ define_commands! {
     "ps"        => commands::ps::run(),
     "task-run"  => commands::tasks::task_run(&argv[1..argc]),
     "task-kill" => commands::tasks::task_kill(&argv[1..argc]),
+    "kill"      => commands::tasks::task_kill(&argv[1..argc]),
     "tasks"     => commands::tasks::list(),
 }
 

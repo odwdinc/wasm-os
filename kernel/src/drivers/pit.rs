@@ -129,8 +129,8 @@ unsafe fn pic_remap() {
     // ICW4: 8086 mode
     outb(PIC1_DATA, 0x01); io_wait();
     outb(PIC2_DATA, 0x01); io_wait();
-    // IMR: unmask only IRQ0 (timer); mask everything else
-    outb(PIC1_DATA, 0xFE); // 1111_1110
+    // IMR: unmask IRQ0 (timer) and IRQ4 (COM1 serial RX); mask everything else
+    outb(PIC1_DATA, 0xEE); // 1110_1110 — bit0 (IRQ0) and bit4 (IRQ4) clear
     outb(PIC2_DATA, 0xFF);
 }
 
@@ -154,13 +154,20 @@ unsafe fn pit_init() {
 // ISR callback — called from the asm stub in interrupts::handlers
 // ---------------------------------------------------------------------------
 
-/// Increment tick counter and acknowledge the interrupt.
+/// Increment tick counter, acknowledge the interrupt, and run the
+/// preemption watchdog.
+///
 /// `#[no_mangle]` so the `global_asm!` stub can reference it by name.
 #[no_mangle]
 pub extern "C" fn pit_on_tick() {
-    TICK_COUNT.fetch_add(1, Ordering::Relaxed);
-    // Send End-Of-Interrupt to master PIC
+    let t = TICK_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    // End-Of-Interrupt to master PIC — must happen before the watchdog can
+    // context-switch away from this ISR frame.
     unsafe { outb(PIC1_CMD, 0x20); }
+    // Preemption watchdog: flag the running task if it has exceeded its
+    // time quantum without yielding.  The ISR stub performs the actual
+    // context switch when it sees the flag.
+    crate::wasm::engine::note_pit_tick(t);
 }
 
 // ---------------------------------------------------------------------------

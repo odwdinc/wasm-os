@@ -65,6 +65,14 @@ pub fn read_line(buf: &mut [u8]) -> Option<&str> {
                 return core::str::from_utf8(&buf[..len]).ok();
             }
 
+            Key::CtrlC => {
+                // Ctrl+C while a WASM program waits for input: request task
+                // termination and report EOF.  (Serial 0x03 is intercepted by
+                // the UART ISR; this arm catches the PS/2 path.)
+                crate::wasm::task::request_kill();
+                return None;
+            }
+
             Key::Backspace => {
                 // Backspace
                 if len > 0 {

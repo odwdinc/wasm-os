@@ -55,6 +55,14 @@ pub fn run(args: &[&str]) {
     // Run to completion, treating yields as no-ops (synchronous path).
     let mut result = crate::wasm::engine::start_task(handle, "main", &wasm_args[..arg_count]);
     while let Ok(crate::wasm::engine::TaskResult::Yielded) = result {
+        // Ctrl+C aborts a synchronous run.  The preemptive watchdog
+        // guarantees a Yielded comes back every quantum even from
+        // non-yielding code, so this check is always reached.
+        if crate::wasm::task::take_kill_request() {
+            crate::wasm::engine::destroy(handle);
+            crate::println!("killed: {}", name);
+            return;
+        }
         result = crate::wasm::engine::resume_task(handle);
     }
     crate::wasm::engine::destroy(handle);
