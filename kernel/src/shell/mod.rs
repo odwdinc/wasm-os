@@ -1,8 +1,8 @@
 //! Shell command dispatcher, tokenizer, history ring buffer, and parse helpers.
 //!
 //! The entry point for each user command is [`run_command`].  The shell is
-//! driven non-blockingly by [`input::poll_once`] from the scheduler; blocking
-//! keyboard reads are used only by WASM host functions (`read_char`, `read_line`).
+//! driven non-blockingly by [`input::poll_once`] from the scheduler; the
+//! blocking [`input::read_line`] is used by the `edit` command.
 
 pub mod input;
 mod commands;

@@ -5,7 +5,9 @@
 //!
 //! A single global [`FileSystem`] handle is protected by a [`spin::Mutex`]
 //! under the [`MountedFs`] enum.  Mount with [`mount_virtio`] or
-//! [`mount_ramdisk`]; then use the `fat_*` functions for all I/O.
+//! [`mount_ramdisk`]; then use the `fat_*` functions for all I/O.  The boot
+//! path mounts virtio-blk only (`kernel_main`); [`mount_ramdisk`] has no
+//! callers in the kernel.
 //!
 //! All `fatfs` re-exports (`Read`, `Write`, `Seek`, `SeekFrom`, `IoBase`)
 //! are taken from the crate root as per the `fatfs 0.4+` API.
@@ -128,7 +130,7 @@ impl<D: BlockDevice> FatSeek for BlockIo<D> {
     }
 }
 
-// ── In-memory ramdisk for the embedded FAT image fallback ────────────────────
+// ── In-memory ramdisk backend (used by `mount_ramdisk`; no boot-path callers) ─
 
 pub const RAM_FAT_SIZE: usize = 2 * 1024 * 1024; // 2 MiB
 const RAM_BLOCKS: usize = RAM_FAT_SIZE / BLOCK_SIZE;

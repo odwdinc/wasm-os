@@ -6,8 +6,8 @@
 // Example:
 //   write test.bin 48656c6c6f
 //
-// Files are written immediately to the FAT disk (virtio-blk) or ramdisk FAT,
-// so a subsequent `run` or `ls` sees them without needing `save`.
+// Files are written immediately to the mounted FAT volume, so a subsequent
+// `run` or `ls` sees them without needing `save`.
 
 pub fn run(argv: &[&str]) {
     if argv.len() < 2 {

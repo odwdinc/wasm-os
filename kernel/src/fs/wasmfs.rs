@@ -1,5 +1,8 @@
-// fs/wasmfs.rs — WasmFS flat filesystem (Sprint D.2)
-#![allow(dead_code)] // WasmFS API built for future sprints; not all methods called yet
+// fs/wasmfs.rs — WasmFS flat filesystem
+//
+// Not wired into boot: the kernel mounts the FAT volume over virtio-blk
+// (see `fs::fat::mount_virtio`).
+#![allow(dead_code)] // reference implementation; not all methods are called
 //
 // On-disk layout (all blocks are 512 bytes):
 //
@@ -14,7 +17,7 @@
 //   offset 41..64  reserved
 //
 // Write strategy: always append after the last used block.
-// Overwriting a file orphans its old blocks (no compaction in this sprint).
+// Overwriting a file orphans its old blocks (no compaction).
 
 use super::block::{BlockDevice, BLOCK_SIZE};
 
@@ -200,7 +203,7 @@ impl<D: BlockDevice> WasmFs<D> {
 
     /// Write (create or overwrite) a file with the given name and data.
     ///
-    /// Old blocks are orphaned on overwrite — no compaction in this sprint.
+    /// Old blocks are orphaned on overwrite — no compaction.
     /// Returns `Err(())` if the directory is full or a block write fails.
     pub fn fs_write(&mut self, name: &str, data: &[u8]) -> Result<(), ()> {
         let mut dir = self.read_dir_block();
@@ -338,15 +341,14 @@ pub fn mount_from_blk<D: BlockDevice>(dev: D) -> usize {
 }
 
 // ---------------------------------------------------------------------------
-// Boot mount — from embedded image
+// Mount — from image
 // ---------------------------------------------------------------------------
 
-/// Parse a WasmFS image embedded as a `&'static [u8]` and register every
-/// valid file into the kernel's in-memory file table (`crate::fs::register_file`).
+/// Parse a WasmFS image given as a `&'static [u8]` and register every valid
+/// file into the kernel's in-memory file table (`crate::fs::register_file`).
 ///
-/// Called once at boot from `kernel_main` after the image has been embedded
-/// via `include_bytes!`.  The data slices handed to `register_file` are
-/// sub-slices of `img` and therefore also `'static`.
+/// Has no callers in the boot path.  The data slices handed to
+/// `register_file` are sub-slices of `img` and therefore also `'static`.
 pub fn mount_from_image(img: &'static [u8]) {
     use super::block::BLOCK_SIZE;
 

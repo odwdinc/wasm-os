@@ -23,7 +23,7 @@ pub trait BlockDevice {
     fn write_block(&mut self, lba: u32, buf: &[u8; BLOCK_SIZE]) -> Result<(), ()>;
 
     /// Total number of blocks on this device.
-    /// Not yet called within the kernel; reserved for virtio-blk and tooling.
+    /// No kernel code path calls this yet.
     #[allow(dead_code)]
     fn block_count(&self) -> u32;
 }
@@ -35,7 +35,8 @@ pub trait BlockDevice {
 static mut RAMDISK_DATA: [u8; BLOCK_SIZE * RAMDISK_BLOCKS] = [0u8; BLOCK_SIZE * RAMDISK_BLOCKS];
 
 /// A zero-sized handle to the static ramdisk buffer.
-/// Only one instance should be created; use `Ramdisk::get()`.
+/// No boot-path code uses this type; `fs::fat::RamDisk` is the FAT-side
+/// ramdisk backend.
 pub struct Ramdisk;
 
 impl Ramdisk {}

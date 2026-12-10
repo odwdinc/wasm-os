@@ -1,8 +1,7 @@
-// save — flush in-memory file table to the FAT disk volume
+// save — rewrite every file in the in-memory table to the FAT volume.
 //
-// Files added via `write` during a session are in-memory only.
-// `save` writes them to the mounted FAT filesystem so they persist across
-// reboots (virtio-blk) or remain available in-session (ramdisk fallback).
+// `write`, `edit` (:w), and the `fs_write` host function already persist
+// their changes immediately; `save` flushes the whole table in one pass.
 
 pub fn run() {
     let n = crate::fs::save_to_fat();

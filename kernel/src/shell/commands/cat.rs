@@ -1,7 +1,7 @@
 // cat <file> — print file contents to the terminal
 //
 // Resolves the path relative to the current working directory.
-// Non-UTF-8 files are shown as a hex dump summary instead of raw bytes.
+// Non-UTF-8 files print a one-line `[binary file: N bytes]` summary instead.
 
 use alloc::string::String;
 

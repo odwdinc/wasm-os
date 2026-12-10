@@ -11,19 +11,19 @@
 //! |--------|------|
 //! | [`block`] | [`block::BlockDevice`] trait + [`block::Ramdisk`] impl |
 //! | [`fat`]   | FAT12/16/32 driver via `rust-fatfs`; [`fat::BlockIo`] adapter |
-//! | [`wasmfs`]| Legacy reference implementation (not used at boot) |
+//! | [`wasmfs`]| Reference flat-block filesystem; not wired into boot |
 //!
 //! # Static memory pools
 //!
 //! | Pool | Slots | Slot size | Purpose |
 //! |------|-------|-----------|---------|
 //! | `FILE_TABLE` | 64 | — | Name → `&'static [u8]` registry |
-//! | `FILE_BUF`  | —  | 4 MiB arena    | Files loaded from FAT at boot |
+//! | `FILE_BUF`  | —  | 16 MiB arena   | Files loaded from FAT at boot |
 //! | `WRITE_POOL` | 16 | 4 KiB | Files written during the session |
 
 pub mod block;
 pub mod fat;
-pub mod wasmfs; // kept for reference; no longer used at boot
+pub mod wasmfs; // reference implementation; not wired into boot
 
 const MAX_FILES: usize = 64;
 
@@ -132,7 +132,7 @@ pub fn remove_file(name: &str) -> bool {
 //
 // Provides static storage for files created with the `write` shell command.
 // No heap: each slot is a fixed 4 KiB array.  Once all slots are claimed they
-// cannot be reclaimed (this sprint).
+// cannot be reclaimed.
 
 const WRITE_SLOTS:    usize = 16;
 const WRITE_SLOT_CAP: usize = 4096;
@@ -221,7 +221,7 @@ pub fn load_fat_files_to_table() {
         if name.is_empty() { continue; }
         if let Some(data) = fat::fat_read_file(name) {
             if let Some(ptr) = alloc_disk_slot(data.len()) {
-                // Safety: ptr is valid, unique, static-lifetime (backed by DISK_POOL).
+                // Safety: ptr is valid, unique, static-lifetime (backed by FILE_BUF).
                 unsafe {
                     core::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
                     let slice = core::slice::from_raw_parts(ptr, data.len());
@@ -239,8 +239,8 @@ pub fn load_fat_files_to_table() {
 /// Iterates the file table and calls [`fat::fat_write_file`] for each entry.
 /// Returns the number of files successfully written.
 ///
-/// Useful after the `write` or `edit` shell commands, which update the
-/// in-memory table but may not have synced to disk yet.
+/// `write`, `edit` (`:w`), and the `fs_write` host function already persist
+/// their changes as they go; this rewrites the whole table in one pass.
 pub fn save_to_fat() -> usize {
     let mut saved = 0usize;
     unsafe {
