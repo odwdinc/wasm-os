@@ -448,3 +448,130 @@ fn resize_damages_old_and_new_rects_each_step() {
     s.move_to(0, 200); // right → max(0, 196) = 196, unchanged
     assert!(s.dirty.is_empty());
 }
+
+// ── Sprint 4: menus ───────────────────────────────────────────────────────────
+
+#[test]
+fn menu_bar_hit_rects() {
+    let s = WmState::new(1280, 720);
+    assert_eq!(s.bar_hit(10, 12), Some(BAR_APPLE));
+    assert_eq!(s.bar_hit(60, 12), Some(BAR_FILE));
+    assert_eq!(s.bar_hit(150, 12), Some(BAR_EDIT));
+    assert_eq!(s.bar_hit(60, MENUBAR_H), None); // below the bar
+    assert_eq!(s.bar_hit(200, 12), None); // past Edit
+}
+
+#[test]
+fn menu_dropdown_geometry() {
+    let f = dropdown_rect(BAR_FILE);
+    assert_eq!(f, Rect::new(32, MENUBAR_H, 12 * 8 + 16, 2 * 16 + 16)); // "Close Window"
+    let e = dropdown_rect(BAR_EDIT);
+    assert_eq!(e, Rect::new(112, MENUBAR_H, 5 * 8 + 16, 3 * 16 + 16));
+    let a = dropdown_rect(BAR_APPLE);
+    assert_eq!(a, Rect::new(0, MENUBAR_H, 13 * 8 + 16, 1 * 16 + 16));
+    assert_eq!(drop_row_rect(BAR_FILE, 0), Some(Rect::new(32, MENUBAR_H + 8, 112, 16)));
+    assert_eq!(drop_row_rect(BAR_FILE, 2), None);
+}
+
+#[test]
+fn menu_open_toggle_and_switch() {
+    let mut s = WmState::new(1280, 720);
+    s.press(60, 12);
+    assert_eq!(s.open_menu, BAR_FILE);
+    s.press(60, 12); // same item toggles closed
+    assert_eq!(s.open_menu, MENU_NONE);
+    s.press(60, 12);
+    s.press(150, 12); // other bar item switches
+    assert_eq!(s.open_menu, BAR_EDIT);
+    s.press(600, 600); // outside closes
+    assert_eq!(s.open_menu, MENU_NONE);
+}
+
+#[test]
+fn menu_hover_rows_and_padding() {
+    let mut s = WmState::new(1280, 720);
+    s.press(60, 12);
+    let d = dropdown_rect(BAR_FILE);
+    s.move_to(d.x + 20, d.y + 4); // top padding: not a row
+    assert_eq!(s.hover_item, MENU_NONE);
+    s.move_to(d.x + 20, d.y + 8 + 4); // row 0
+    assert_eq!(s.hover_item, 0);
+    s.move_to(d.x + 20, d.y + 8 + 16 + 4); // row 1
+    assert_eq!(s.hover_item, 1);
+    s.move_to(d.x + 20, d.y + 8 + 32 + 4); // bottom padding
+    assert_eq!(s.hover_item, MENU_NONE);
+    s.move_to(900, 600); // desktop
+    assert_eq!(s.hover_item, MENU_NONE);
+}
+
+#[test]
+fn menu_actions_new_and_close_window() {
+    let mut s = WmState::new(1280, 720);
+    s.layout(Layout::Selftest); // 2 windows
+    s.press(60, 12);
+    let d = dropdown_rect(BAR_FILE);
+    s.press(d.x + 20, d.y + 8 + 4); // New Window
+    assert_eq!(s.window_count(), 3);
+    assert_eq!(s.open_menu, MENU_NONE);
+    s.press(60, 12);
+    s.press(d.x + 20, d.y + 8 + 16 + 4); // Close Window → frontmost
+    assert_eq!(s.window_count(), 2);
+    // The spawn cascades: position follows the cascade step.
+    s.press(60, 12);
+    s.press(d.x + 20, d.y + 8 + 4);
+    let w = s.windows[2].unwrap();
+    let step = MENUBAR_H + 32 + 2 * 24;
+    assert_eq!((w.x, w.y), (step, step));
+}
+
+#[test]
+fn menu_captures_input() {
+    let mut s = WmState::new(1280, 720);
+    s.layout(Layout::Selftest); // win1 (100,100,320,200) behind, win2 front
+    let before = s.windows[0].unwrap().rect();
+    let z = s.windows[0].unwrap().z;
+    s.press(60, 12); // menu open
+    s.move_to(150, 110); // over win1's title bar
+    assert_eq!(s.windows[0].unwrap().rect(), before); // no drag armed
+    s.press(150, 110); // press "on" win1: captured → closes, no raise
+    assert_eq!(s.open_menu, MENU_NONE);
+    assert_eq!(s.windows[0].unwrap().rect(), before);
+    assert_eq!(s.windows[0].unwrap().z, z);
+    s.move_to(300, 300); // inert now
+    assert_eq!(s.windows[0].unwrap().rect(), before);
+}
+
+#[test]
+fn menu_release_outside_cancels() {
+    let mut s = WmState::new(1280, 720);
+    s.press(60, 12); // open on press
+    s.cursor.x = 900;
+    s.cursor.y = 600;
+    s.release();
+    assert_eq!(s.open_menu, MENU_NONE);
+    // Release inside the dropdown keeps it open.
+    s.press(60, 12);
+    let d = dropdown_rect(BAR_FILE);
+    s.cursor.x = d.x + 20;
+    s.cursor.y = d.y + 12;
+    s.release();
+    assert_eq!(s.open_menu, BAR_FILE);
+    // Release back on the bar (click-to-open gesture) keeps it open too.
+    s.cursor.x = 60;
+    s.cursor.y = 12;
+    s.release();
+    assert_eq!(s.open_menu, BAR_FILE);
+}
+
+#[test]
+fn menu_disabled_items_are_no_ops() {
+    let mut s = WmState::new(1280, 720);
+    s.layout(Layout::Selftest);
+    s.press(150, 12); // Edit
+    let e = dropdown_rect(BAR_EDIT);
+    for row in 0..3 {
+        s.press(e.x + 10, e.y + 8 + row * 16 + 4);
+        assert_eq!(s.open_menu, BAR_EDIT, "row {row} must stay open");
+        assert_eq!(s.window_count(), 2); // Cut/Copy/Paste actions never fired
+    }
+}

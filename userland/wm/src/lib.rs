@@ -18,9 +18,10 @@ mod wm_core;
 mod draw;
 
 use wm_core::{
-    Cursor, Layout, MAX_WINDOWS, MENUBAR_H, NO_DRAG, Rect, WmState, BTN_LEFT, CURSOR_SCALE,
-    EDGE_RIGHT,
+    Cursor, Layout, MAX_WINDOWS, MENUBAR_H, MENU_NONE, NO_DRAG, Rect, WmState, BTN_LEFT,
+    CURSOR_SCALE, EDGE_RIGHT,
 };
+use wm_core::{dropdown_rect, menu_items};
 
 // ── Host function imports ──────────────────────────────────────────────────────
 extern "C" {
@@ -106,6 +107,55 @@ fn draw_cursor(c: &Cursor) {
     draw_bitmap(c.x, c.y, &CURSOR_ARROW, CURSOR_SCALE, CURSOR_COLOR);
 }
 
+/// Disabled dropdown item text — grey on white (period fidelity).
+const DISABLED_FG: u32 = 0x80_80_80;
+/// Hovered row: inverted video (System-1 highlight).
+const HI_FG: u32 = 0xFF_FF_FF;
+const HI_BG: u32 = 0x00_00_00;
+
+/// Open dropdown: white panel, 1 px black border, one row per item.  The
+/// hovered row inverts (black bg / white text); disabled items render grey
+/// and are not hover-highlighted by the caller's input path (they still
+/// hover — System-1 shows the highlight — but clicking them is a no-op).
+fn draw_menu(s: &WmState) {
+    let menu = s.open_menu;
+    if menu == MENU_NONE {
+        return;
+    }
+    let r = dropdown_rect(menu);
+    unsafe {
+        fb_rect(r.x, r.y, r.w, r.h, draw::WIN_LINE as i32);
+        fb_rect(r.x + 1, r.y + 1, r.w - 2, r.h - 2, draw::WIN_BG as i32);
+        for (i, it) in menu_items(menu).iter().enumerate() {
+            let row = match wm_core::drop_row_rect(menu, i as u32) {
+                Some(r) => r,
+                None => continue,
+            };
+            let hovered = s.hover_item == i as u32;
+            let (bg, fg) = if hovered {
+                (HI_BG, HI_FG)
+            } else if it.enabled {
+                (draw::WIN_BG, draw::WIN_FG)
+            } else {
+                (draw::WIN_BG, DISABLED_FG)
+            };
+            if hovered {
+                // Inverted row, inset by the panel border.
+                fb_rect(row.x + 1, row.y, row.w - 2, row.h, HI_BG as i32);
+            }
+            fb_text(
+                row.x + wm_core::DROP_TEXT_PAD,
+                row.y + (wm_core::DROP_ROW_H - 8) / 2,
+                it.label.as_ptr() as i32,
+                it.label.len() as i32,
+                fg as i32,
+                bg as i32,
+                1,
+            );
+        }
+    }
+}
+
 /// Restore whatever was underneath a dirty rect: gray desktop below the menu
 /// bar, and the menu-bar strip (idempotent full redraw) if the rect touches it.
 /// Windows are repainted wholesale afterwards by [`paint_windows`], so this
@@ -137,11 +187,13 @@ fn paint_windows(s: &WmState) {
     }
 }
 
-/// Full deterministic repaint: desktop, menu bar, windows, cursor.
+/// Full deterministic repaint: desktop, menu bar, windows, open dropdown,
+/// cursor.
 fn paint_all(s: &WmState) {
     draw_desktop(s.screen_w, s.screen_h);
     draw_menubar(s.screen_w);
     paint_windows(s);
+    draw_menu(s);
     draw_cursor(&s.cursor);
 }
 
@@ -297,6 +349,54 @@ fn selftest(w: i32, h: i32) {
     );
     s.release();
 
+    // Sprint 4 — menus: File dropdown geometry, hover highlight, input
+    // capture, New/Close Window actions, disabled Edit items.
+    s.press(60, 12); // File bar item ([32, 112), above the bar line)
+    check(s.open_menu == wm_core::BAR_FILE, b"menu open");
+    let dr = dropdown_rect(wm_core::BAR_FILE);
+    check(
+        dr.x == 32 && dr.y == MENUBAR_H && dr.w == 12 * 8 + 16,
+        b"dropdown geometry",
+    );
+    // Hover row 0 (New Window) and paint: the highlight inverts.
+    s.move_to(dr.x + 20, dr.y + 12);
+    check(s.hover_item == 0, b"hover row 0");
+    paint_all(&mut s);
+    unsafe {
+        check(fb_pixel(dr.x, dr.y) == draw::WIN_LINE as i32, b"dropdown border pixel");
+        check(fb_pixel(dr.x + 100, dr.y + 4) == draw::WIN_BG as i32, b"dropdown panel pixel");
+        check(fb_pixel(dr.x + 96, dr.y + 16) == HI_BG as i32, b"highlight pixel");
+    }
+    // Input capture: motion while open must not move windows, and a press
+    // outside closes the menu without acting on the window underneath.
+    let before = s.windows[0].unwrap().rect();
+    s.move_to(500, 500);
+    check(s.windows[0].unwrap().rect() == before, b"menu captures motion");
+    s.press(900, 600);
+    check(s.open_menu == MENU_NONE, b"press outside closes");
+    check(s.windows[0].unwrap().rect() == before, b"capture skips window");
+
+    // Fire New Window, then Close Window (frontmost) through the menu.
+    s.press(60, 12);
+    let dr = dropdown_rect(wm_core::BAR_FILE);
+    s.press(dr.x + 20, dr.y + 12); // row 0: New Window
+    check(s.window_count() == 2, b"new window action");
+    check(s.open_menu == MENU_NONE, b"menu closes on fire");
+    s.press(60, 12);
+    let dr = dropdown_rect(wm_core::BAR_FILE);
+    s.press(dr.x + 20, dr.y + wm_core::DROP_PAD + wm_core::DROP_ROW_H + 4); // row 1
+    check(s.window_count() == 1, b"close window action");
+
+    // Disabled items: Edit ▸ Cut is a no-op and the menu stays open.
+    s.press(150, 12); // Edit bar item ([112, 192))
+    check(s.open_menu == wm_core::BAR_EDIT, b"edit menu open");
+    let er = dropdown_rect(wm_core::BAR_EDIT);
+    s.press(er.x + 10, er.y + wm_core::DROP_PAD + 4); // row 0: Cut (disabled)
+    check(s.open_menu == wm_core::BAR_EDIT, b"disabled item no-op");
+    s.press(150, 12); // same item toggles it closed
+    check(s.open_menu == MENU_NONE, b"bar toggle close");
+    s.release();
+
     // Golden pixels after a full repaint.  Final geometry: win1 at
     // (100, 80, 96, 220) — right 196, bottom 300.
     paint_all(&mut s);
@@ -361,7 +461,12 @@ pub extern "C" fn main() {
         }
         if pressed & BTN_LEFT != 0 {
             state.press(state.cursor.x, state.cursor.y);
-        } else if state.drag_id != NO_DRAG || state.resize_id != NO_DRAG {
+        } else if state.drag_id != NO_DRAG
+            || state.resize_id != NO_DRAG
+            || state.open_menu != MENU_NONE
+        {
+            // Plain motion also feeds the menu hover highlight; move_to
+            // internally dispatches menu-hover / drag / resize.
             state.move_to(state.cursor.x, state.cursor.y);
         }
 
@@ -376,6 +481,7 @@ pub extern "C" fn main() {
             }
             state.dirty.clear();
             paint_windows(&state);
+            draw_menu(&state);
             draw_cursor(&state.cursor);
         }
 

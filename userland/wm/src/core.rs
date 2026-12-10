@@ -42,6 +42,111 @@ pub const BOX_MARGIN: i32 = 4;
 /// Sentinel meaning "no drag / resize in progress".
 pub const NO_DRAG: u32 = u32::MAX;
 
+// ── Menu model (Sprint 4) ────────────────────────────────────────────────────
+
+/// Sentinel meaning "no menu open" / "no item hovered".
+pub const MENU_NONE: u32 = u32::MAX;
+
+/// Menu-bar item ids.
+pub const BAR_APPLE: u32 = 0;
+pub const BAR_FILE: u32 = 1;
+pub const BAR_EDIT: u32 = 2;
+
+/// One menu-bar item: its hit rect, label (empty for the glyph item), and
+/// whether it draws the apple bitmap instead of text.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BarItem {
+    pub id: u32,
+    /// Left edge of the hit rect (x of the label, or 0 for the glyph item).
+    pub x: i32,
+    /// Width of the hit rect: leading pad + label width + trailing pad.
+    pub w: i32,
+    pub label: &'static [u8],
+    pub glyph: bool,
+}
+
+/// The menu bar, left to right.  Hit rects match the draw positions in
+/// `lib.rs` (apple bitmap at 8, File text at 32, Edit at 112; 16 px glyphs
+/// at `MENU_SCALE = 2`).
+pub const BAR_ITEMS: [BarItem; 3] = [
+    BarItem { id: BAR_APPLE, x: 0, w: 32, label: b"", glyph: true },
+    BarItem { id: BAR_FILE, x: 32, w: 80, label: b"File", glyph: false },
+    BarItem { id: BAR_EDIT, x: 112, w: 80, label: b"Edit", glyph: false },
+];
+
+/// What a dropdown item does when clicked.  `About` is a placeholder until
+/// Sprint 5 wires the info alert.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MenuAction {
+    /// Spawn a cascaded window.
+    NewWindow,
+    /// Close the frontmost window.
+    CloseWindow,
+    /// Apple menu placeholder — inert until Sprint 5.
+    About,
+}
+
+/// One dropdown entry.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct MenuItem {
+    pub action: MenuAction,
+    pub label: &'static [u8],
+    /// Disabled items render grey and ignore clicks (period fidelity for the
+    /// Edit menu).
+    pub enabled: bool,
+}
+
+/// The dropdown contents of a menu-bar item.
+pub fn menu_items(menu: u32) -> &'static [MenuItem] {
+    match menu {
+        BAR_APPLE => &[MenuItem { action: MenuAction::About, label: b"About This WM", enabled: true }],
+        BAR_FILE => &[
+            MenuItem { action: MenuAction::NewWindow, label: b"New Window", enabled: true },
+            MenuItem { action: MenuAction::CloseWindow, label: b"Close Window", enabled: true },
+        ],
+        BAR_EDIT => &[
+            MenuItem { action: MenuAction::CloseWindow, label: b"Cut", enabled: false },
+            MenuItem { action: MenuAction::CloseWindow, label: b"Copy", enabled: false },
+            MenuItem { action: MenuAction::CloseWindow, label: b"Paste", enabled: false },
+        ],
+        _ => &[],
+    }
+}
+
+/// Dropdown metrics: row height, top/bottom padding, horizontal padding.
+/// Text is 8 px glyphs (scale 1) centred in each row.
+pub const DROP_PAD: i32 = 8;
+pub const DROP_ROW_H: i32 = 16;
+pub const DROP_TEXT_PAD: i32 = 8;
+
+/// Dropdown rect for a menu-bar item: below the item, width = longest label
+/// + padding, height = rows + padding.
+pub fn dropdown_rect(menu: u32) -> Rect {
+    let bar = BAR_ITEMS.iter().find(|b| b.id == menu).copied();
+    let x = bar.map_or(0, |b| b.x);
+    let mut widest = 0;
+    for it in menu_items(menu) {
+        widest = widest.max(it.label.len());
+    }
+    let w = widest as i32 * 8 + 2 * DROP_TEXT_PAD;
+    let h = menu_items(menu).len() as i32 * DROP_ROW_H + 2 * DROP_PAD;
+    Rect::new(x, MENUBAR_H, w, h)
+}
+
+/// Dropdown row `(i)` rect, or `None` when the index is out of range.
+pub fn drop_row_rect(menu: u32, i: u32) -> Option<Rect> {
+    let r = dropdown_rect(menu);
+    if i >= menu_items(menu).len() as u32 {
+        return None;
+    }
+    Some(Rect::new(
+        r.x,
+        r.y + DROP_PAD + i as i32 * DROP_ROW_H,
+        r.w,
+        DROP_ROW_H,
+    ))
+}
+
 /// Width (px) of the resize hot zone inside each window edge (Sprint 3).
 pub const RESIZE_ZONE: i32 = 8;
 /// Minimum window size (px) — a window can never be resized smaller than this.
@@ -335,6 +440,10 @@ pub struct WmState {
     pub resize_id: u32,
     /// Edge/corner bits grabbed at resize start (see [`EDGE_LEFT`] & friends).
     pub resize_edges: u32,
+    /// Menu-bar item of the open dropdown, or [`MENU_NONE`].
+    pub open_menu: u32,
+    /// Hovered dropdown item index (highlight), or [`MENU_NONE`].
+    pub hover_item: u32,
 }
 
 impl WmState {
@@ -357,6 +466,8 @@ impl WmState {
             grab_dy: 0,
             resize_id: NO_DRAG,
             resize_edges: 0,
+            open_menu: MENU_NONE,
+            hover_item: MENU_NONE,
         }
     }
 
@@ -495,10 +606,126 @@ impl WmState {
         best.map(|(i, r, _)| (i, r))
     }
 
-    /// Left-button press at `(x, y)`: close box closes, zoom box raises +
-    /// toggles maximize, an edge resize zone raises + grabs for resizing, the
-    /// title bar raises + grabs for dragging, content raises.
+    /// Menu-bar item whose hit rect contains `(x, y)`, if any.
+    pub fn bar_hit(&self, x: i32, y: i32) -> Option<u32> {
+        if y >= MENUBAR_H {
+            return None;
+        }
+        BAR_ITEMS
+            .iter()
+            .find(|b| Rect::new(b.x, 0, b.w, MENUBAR_H).contains(x, y))
+            .map(|b| b.id)
+    }
+
+    /// Open a dropdown (damage its rect so the renderer restores underneath).
+    fn open_menu_at(&mut self, menu: u32) {
+        self.open_menu = menu;
+        self.hover_item = MENU_NONE;
+        self.dirty.add(dropdown_rect(menu));
+    }
+
+    /// Close the open dropdown (damage its rect so what was underneath is
+    /// restored).
+    fn close_menu(&mut self) {
+        if self.open_menu != MENU_NONE {
+            let r = dropdown_rect(self.open_menu);
+            self.open_menu = MENU_NONE;
+            self.hover_item = MENU_NONE;
+            self.dirty.add(r);
+        }
+    }
+
+    /// Press handling while a menu is open: the menu **captures input** —
+    /// window hit-testing is suspended.  Clicking an enabled item fires its
+    /// action and closes; a disabled item is a no-op; another bar item
+    /// switches menus; anything else closes without touching windows.
+    fn menu_press(&mut self, x: i32, y: i32) {
+        let open = self.open_menu;
+        if dropdown_rect(open).contains(x, y) {
+            if let Some(i) = self.row_hit(open, x, y) {
+                let item = menu_items(open)[i as usize];
+                if item.enabled {
+                    self.fire(item.action);
+                    self.close_menu();
+                }
+                // Disabled items: stay open, do nothing.
+            }
+            return;
+        }
+        match self.bar_hit(x, y) {
+            Some(id) if id != open => {
+                self.close_menu();
+                self.open_menu_at(id);
+            }
+            Some(_) => self.close_menu(), // same item: toggle closed
+            None => self.close_menu(),    // outside: capture-and-close
+        }
+    }
+
+    /// Row index under `(x, y)` inside a menu's dropdown, if any.  The top
+    /// padding is *not* a row (guard the offset: integer division truncates
+    /// toward zero, so a negative offset would otherwise read as row 0).
+    fn row_hit(&self, menu: u32, x: i32, y: i32) -> Option<u32> {
+        let r = dropdown_rect(menu);
+        if !r.contains(x, y) {
+            return None;
+        }
+        let off = y - r.y - DROP_PAD;
+        if off < 0 {
+            return None;
+        }
+        let i = off / DROP_ROW_H;
+        if drop_row_rect(menu, i as u32).is_some() {
+            Some(i as u32)
+        } else {
+            None
+        }
+    }
+
+    /// Run a menu action.  Pure: window spawn/close happen in state, so the
+    /// whole menu path is host-testable.
+    fn fire(&mut self, action: MenuAction) {
+        match action {
+            MenuAction::NewWindow => {
+                let n = self.window_count() as u32;
+                let x = MENUBAR_H + 32 + n as i32 * 24;
+                let mut win = win_at(self.blank_window(self.z_top as u32 + 1), x, x, b"");
+                win.set_title(cascade_title(n + 1));
+                self.add_window(win);
+            }
+            MenuAction::CloseWindow => {
+                // Frontmost = highest z.
+                let mut best: Option<(usize, i32)> = None;
+                for (i, w) in self.windows.iter().enumerate() {
+                    if let Some(win) = w {
+                        match best {
+                            Some((_, bz)) if bz >= win.z => {}
+                            _ => best = Some((i, win.z)),
+                        }
+                    }
+                }
+                if let Some((i, _)) = best {
+                    self.close(i);
+                }
+            }
+            MenuAction::About => {} // wired in Sprint 5 (info alert)
+        }
+    }
+
+    /// Left-button press at `(x, y)`: with a menu open the menu captures
+    /// input; otherwise the menu bar opens dropdowns, and window regions
+    /// close-box closes, zoom box raises + toggles maximize, an edge resize
+    /// zone raises + grabs for resizing, the title bar raises + grabs for
+    /// dragging, content raises.
     pub fn press(&mut self, x: i32, y: i32) {
+        if self.open_menu != MENU_NONE {
+            self.menu_press(x, y);
+            return;
+        }
+        if let Some(id) = self.bar_hit(x, y) {
+            self.open_menu_at(id);
+            return;
+        }
         let (idx, region) = match self.hit(x, y) {
             Some(h) => h,
             None => return,
@@ -528,9 +755,20 @@ impl WmState {
         }
     }
 
-    /// Cursor motion: dispatches to [`WmState::drag_to`] (move) or
-    /// [`WmState::resize_to`] depending on what the last press grabbed.
+    /// Cursor motion: with a menu open the menu captures input — motion only
+    /// updates the hover highlight, windows never move.  Otherwise motion
+    /// dispatches to [`WmState::drag_to`] (move) or [`WmState::resize_to`]
+    /// depending on what the last press grabbed.
     pub fn move_to(&mut self, x: i32, y: i32) {
+        if self.open_menu != MENU_NONE {
+            let new = self.row_hit(self.open_menu, x, y).unwrap_or(MENU_NONE);
+            if new != self.hover_item {
+                self.hover_item = new;
+                // Highlight moved: the whole dropdown needs a repaint.
+                self.dirty.add(dropdown_rect(self.open_menu));
+            }
+            return;
+        }
         if self.drag_id != NO_DRAG {
             self.drag_to(x, y);
         } else if self.resize_id != NO_DRAG {
@@ -644,11 +882,22 @@ impl WmState {
         self.dirty.add(new);
     }
 
-    /// Left-button release: end any drag or resize.
+    /// Left-button release: end any drag or resize.  Releasing *outside the
+    /// menu system* cancels the open dropdown (press-open-then-release-
+    /// elsewhere is the System-1 cancel gesture); releasing inside the
+    /// dropdown — or back on the bar, which is the click-to-open gesture —
+    /// keeps it open.
     pub fn release(&mut self) {
         self.drag_id = NO_DRAG;
         self.resize_id = NO_DRAG;
         self.resize_edges = 0;
+        if self.open_menu != MENU_NONE {
+            let inside = dropdown_rect(self.open_menu).contains(self.cursor.x, self.cursor.y)
+                || self.bar_hit(self.cursor.x, self.cursor.y).is_some();
+            if !inside {
+                self.close_menu();
+            }
+        }
     }
 
     // ── Initial layouts ──────────────────────────────────────────────────────
