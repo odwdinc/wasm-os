@@ -23,7 +23,7 @@
 //! from the same point on the next call to [`resume_task`].
 
 use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use super::loader::{load, find_export, read_memory_min_pages, for_each_func_import,
                     LoadError, read_u32_leb128};
 use super::interp::{Interpreter, InterpError, HostFn, MAX_FUNCS, STACK_DEPTH, read_i32_leb128};
@@ -552,6 +552,43 @@ fn host_jit_ci_no_jit_count(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]
     Ok(())
 }
 
+/// `jit_miss_count() → i64` — interpreter entries for functions expected to be
+/// JIT-compiled (reset at each module spawn).  Target for a fully JIT'd module:
+/// zero.  A non-zero, growing value means a silent regression to interpreter
+/// fallback that would otherwise be invisible without a debugger.
+fn host_jit_miss_count(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
+    if *vsp >= STACK_DEPTH { return Err(InterpError::StackOverflow); }
+    #[cfg(feature = "kernel_jit")]
+    { vstack[*vsp] = unsafe { crate::jit::compile::JIT_MISS_COUNT as i64 }; }
+    #[cfg(not(feature = "kernel_jit"))]
+    { vstack[*vsp] = 0; }
+    *vsp += 1;
+    Ok(())
+}
+
+/// `func_call_count() → i64` — total WASM `call` dispatches handled by the
+/// interpreter (sum of the per-function `FUNC_CALL_COUNT` table).  Calls that
+/// go JIT→JIT through the function table never reach the interpreter and are
+/// not counted, so a steady-state JIT'd module sits near zero; a large value
+/// localises a hot interpreter path (e.g. an interpreted entry loop).
+fn host_func_call_count(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
+    if *vsp >= STACK_DEPTH { return Err(InterpError::StackOverflow); }
+    let total: u64 = unsafe {
+        // Raw-pointer read: avoids the `static_mut_refs` lint that `.iter()`
+        // on a mutable static triggers (single kernel thread; the only writer
+        // is interpreter dispatch on this same call chain).
+        let arr = core::ptr::addr_of!(crate::wasm::interp::FUNC_CALL_COUNT) as *const u32;
+        let mut sum = 0u64;
+        for i in 0..MAX_FUNCS {
+            sum += arr.add(i).read() as u64;
+        }
+        sum
+    };
+    vstack[*vsp] = total.min(i64::MAX as u64) as i64;
+    *vsp += 1;
+    Ok(())
+}
+
 /// `exit(code: i32)` — terminate the module cleanly (treated as normal return).
 fn host_exit(_vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
     if *vsp < 1 { return Err(InterpError::StackUnderflow); }
@@ -826,6 +863,37 @@ fn host_fb_present(_vstack: &mut [i64], _vsp: &mut usize, _mem: &mut [u8]) -> Re
     Ok(())
 }
 
+// ── fb_blit instrumentation ──────────────────────────────────────────────────
+//
+// Cumulative TSC cycles and call count for `host_fb_blit`, exposed via the
+// `fb_blit_us` host fn so a userland frame report can attribute part of its
+// per-frame time to the framebuffer blit (Sprint 6 audit item).
+
+/// Cumulative TSC cycles spent inside the blit call.
+static FB_BLIT_CYCLES: AtomicU64 = AtomicU64::new(0);
+/// Number of `fb_blit` calls since boot.
+static FB_BLIT_CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// `fb_blit_us() → i64` — cumulative microseconds spent blitting the
+/// framebuffer (TSC cycles / calibrated MHz).  Monotonic; take deltas in a
+/// frame report to get µs/frame.
+fn host_fb_blit_us(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
+    if *vsp >= STACK_DEPTH { return Err(InterpError::StackOverflow); }
+    let mhz = crate::drivers::pit::tsc_mhz().max(1);
+    let us = FB_BLIT_CYCLES.load(Ordering::Relaxed) / mhz;
+    vstack[*vsp] = us.min(i64::MAX as u64) as i64;
+    *vsp += 1;
+    Ok(())
+}
+
+/// `fb_blit_calls() → i64` — number of `fb_blit` calls since boot.
+fn host_fb_blit_calls(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
+    if *vsp >= STACK_DEPTH { return Err(InterpError::StackOverflow); }
+    vstack[*vsp] = FB_BLIT_CALLS.load(Ordering::Relaxed) as i64;
+    *vsp += 1;
+    Ok(())
+}
+
 /// `fb_blit(ptr: i32, width: i32, height: i32)` — blit a packed 0x00RRGGBB
 /// pixel buffer from WASM linear memory to the framebuffer in one lock cycle.
 /// Pixels are stored as little-endian u32 values in WASM memory.
@@ -835,7 +903,7 @@ fn host_fb_blit(vstack: &mut [i64], vsp: &mut usize, mem: &mut [u8]) -> Result<(
     let width  = vstack[*vsp - 2] as usize;
     let ptr    = vstack[*vsp - 3] as usize;
     *vsp -= 3;
-    
+
     let pixel_count = width.saturating_mul(height);
     let byte_count  = pixel_count.saturating_mul(4);
     let end = match ptr.checked_add(byte_count) {
@@ -845,7 +913,10 @@ fn host_fb_blit(vstack: &mut [i64], vsp: &mut usize, mem: &mut [u8]) -> Result<(
     // Pass the raw byte slice — blit_rgb32 reads pixels via unaligned byte
     // accesses, so neither the WASM offset nor the host backing buffer need
     // any particular alignment.
+    let t0 = crate::drivers::pit::rdtsc();
     crate::vga::blit_rgb32(&mem[ptr..end], width, height);
+    FB_BLIT_CYCLES.fetch_add(crate::drivers::pit::rdtsc().saturating_sub(t0), Ordering::Relaxed);
+    FB_BLIT_CALLS.fetch_add(1, Ordering::Relaxed);
     Ok(())
 }
 
@@ -1124,6 +1195,8 @@ pub fn init_host_fns() {
     register_host("env", "jit_oob_count",        host_jit_oob_count);
     register_host("env", "jit_ci_count",          host_jit_ci_count);
     register_host("env", "jit_ci_no_jit_count",   host_jit_ci_no_jit_count);
+    register_host("env", "jit_miss_count",        host_jit_miss_count);
+    register_host("env", "func_call_count",       host_func_call_count);
     register_host("env", "exit",       host_exit);
     register_host("env", "read_char",  host_read_char);
     register_host("env", "read_line",  host_read_line);
@@ -1135,6 +1208,8 @@ pub fn init_host_fns() {
     register_host("env", "fb_set_pixel", host_fb_set_pixel);
     register_host("env", "fb_present",   host_fb_present);
     register_host("env", "fb_blit",      host_fb_blit);
+    register_host("env", "fb_blit_us",      host_fb_blit_us);
+    register_host("env", "fb_blit_calls",   host_fb_blit_calls);
 
     register_host("net", "listen",      host_net_listen);
     register_host("net", "connect",     host_net_connect);

@@ -491,8 +491,82 @@ impl<'a> Interpreter<'a> {
         if func_idx < self.import_count { return Err(InterpError::ImportNotFound); }
         let body_idx = func_idx - self.import_count;
         if body_idx >= self.body_count { return Err(InterpError::FuncIndexOutOfRange); }
+
+        // JIT fast path for the *entry* function itself, mirroring the
+        // OP_CALL fast path.  Without it the entry — for nes.wasm, the whole
+        // emulation loop living in `main` — is interpreted, so every call it
+        // makes into JIT-compiled code (`tick`, `step`, …) pays an interpreter
+        // dispatch: ~1.2M interpreter opcodes/frame for nes.wasm, the single
+        // largest remaining cost at 77 ms/frame (Sprint 6 profiling pass).
+        //
+        // Shadow-mode comparison is deliberately not done for the entry; the
+        // `jit_shadow` facility validates callees, and the entry is covered
+        // end-to-end by the frame-checksum golden in nes-wasm.
+        #[cfg(feature = "kernel_jit")]
+        if let Some(jit_fn) = self.jit_fns[func_idx] {
+            return self.call_jit(func_idx, jit_fn);
+        }
+
         self.push_frame(body_idx)?;
         self.run()
+    }
+
+    /// Invoke a JIT-compiled function directly, bypassing the interpreter
+    /// dispatch loop.  Arguments are popped from the value stack (pushed there
+    /// by `start_task` for the entry, or by the caller for nested use); the
+    /// result is pushed back so `top()` observes it.  Yield/exit propagation
+    /// and page-count sync mirror the OP_CALL JIT fast path.
+    #[cfg(feature = "kernel_jit")]
+    fn call_jit(&mut self, callee: usize, jit_fn: JitFn) -> Result<(), InterpError> {
+        let type_idx  = self.all_func_types[callee];
+        let n_params  = if type_idx < self.type_count { self.type_param_counts[type_idx]  } else { 0 };
+        let n_results = if type_idx < self.type_count { self.type_result_counts[type_idx] } else { 0 };
+
+        if self.vsp < n_params { return Err(InterpError::StackUnderflow); }
+
+        // Pop params from the value stack into the locals buffer.
+        // params[0] = first param (bottom), params[n-1] = last param (top).
+        let mut locals = [0i64; MAX_LOCALS];
+        for i in (0..n_params).rev() {
+            locals[i] = self.v_pop()?;
+        }
+
+        // Record the last interp→JIT call so a crash dump can see it.
+        unsafe {
+            crate::wasm::interp::LAST_JIT_CALLEE = callee;
+            crate::wasm::interp::LAST_JIT_LOCALS = locals.as_mut_ptr() as usize;
+        }
+
+        let jit_result = unsafe {
+            jit_fn(
+                self.mem.as_mut_ptr(),
+                self.globals.as_mut_ptr(),
+                locals.as_mut_ptr(),
+            )
+        };
+
+        // Check for a yield or exit propagated by the JIT'd code, and sync
+        // page tracking in case it called memory.grow (same as OP_CALL).
+        #[cfg(feature = "kernel_jit")]
+        unsafe {
+            if crate::jit::compile::JIT_YIELDED {
+                crate::jit::compile::JIT_YIELDED = false;
+                if crate::jit::compile::JIT_EXITED {
+                    crate::jit::compile::JIT_EXITED = false;
+                    return Err(InterpError::Exited);
+                }
+                return Err(InterpError::Yielded);
+            }
+            let jit_pages = crate::jit::compile::JIT_CURRENT_PAGES as u32;
+            if jit_pages > self.current_pages {
+                self.current_pages = jit_pages;
+            }
+        }
+
+        if n_results > 0 {
+            self.v_push(jit_result)?;
+        }
+        Ok(())
     }
 
     /// Re-enter the dispatch loop after a [`InterpError::Yielded`] suspension.

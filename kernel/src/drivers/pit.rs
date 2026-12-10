@@ -30,8 +30,12 @@ static TSC_BOOT: AtomicU64 = AtomicU64::new(0);
 /// Zero means not yet calibrated — `uptime_ms` falls back to PIT ticks.
 static TSC_MHZ: AtomicU64 = AtomicU64::new(0);
 
+/// Raw TSC reading.  Public so callers that time short spans (e.g. the
+/// `fb_blit` host fn) can measure cycles directly and convert with
+/// [`tsc_mhz`] (cycles per microsecond), instead of going through the
+/// millisecond-quantised [`uptime_ms`].
 #[inline]
-fn rdtsc() -> u64 {
+pub fn rdtsc() -> u64 {
     let lo: u32;
     let hi: u32;
     unsafe {

@@ -36,12 +36,15 @@ extern "C" {
 
     // fn read_char() -> i32;  // re-enable together with the input mapping in NoInputPoller::poll
     fn fb_blit(ptr: i32, width: i32, height: i32);
+    fn fb_blit_us() -> i64;
     fn fs_size(name_ptr: i32, name_len: i32) -> i32;
     fn fs_read(name_ptr: i32, name_len: i32, buf_ptr: i32, buf_cap: i32) -> i32;
     fn print(ptr: i32, len: i32);
     fn sleep_ms(ms: i32);
     fn uptime_ms() -> i32;
     fn wasm_opcount() -> i64;
+    fn jit_miss_count() -> i64;
+    fn func_call_count() -> i64;
 }
 
 struct Printer;
@@ -98,6 +101,49 @@ struct WasmScreen {
 /// without the emulator having to count cycles itself.
 static mut FRAME_COUNT: u32 = 0;
 
+// ── Golden frame checksum ─────────────────────────────────────────────────────
+//
+// A one-line regression assertion: at frame GOLDEN_FRAME the pixel buffer is
+// hashed (FNV-1a over every pixel's bytes) and compared against values
+// recorded from the *interpreter* build, which is the semantic reference.
+// The Sprint 4/5 JIT bugs (br_table entry-0 dispatch, 64-bit cmp for i32)
+// both diverged from frame 12 onward — this check catches that whole bug
+// class immediately instead of after a debugging session.  See
+// docs/jit_work.md §5.
+
+/// Frame whose pixel stats serve as the golden regression value.
+const GOLDEN_FRAME: u32 = 12;
+
+/// Golden (non-black pixel count, FNV-1a checksum) at GOLDEN_FRAME.
+/// Recorded 2026-12-09 from the JIT build whose frame-12 state (nz=32272)
+/// matches the interpreter-verified reference bit-for-bit (docs/jit_work.md
+/// §5); the checksum formula is new, the pixel content is the proven one.
+const GOLDEN_NZ: u32 = 32272;
+const GOLDEN_CKS: u32 = 0x17e7_0da5;
+
+/// Stats captured inside `Screen::frame()` at GOLDEN_FRAME, read by the main
+/// loop once it observes FRAME_COUNT == GOLDEN_FRAME.  Computed inside the
+/// impl because `screen` is mutably borrowed by the PPU for its whole
+/// lifetime (`&mut dyn Screen` has no downcast).
+static mut GOLDEN_NZ_SEEN: u32 = 0;
+static mut GOLDEN_CKS_SEEN: u32 = 0;
+
+/// FNV-1a (32-bit) over the little-endian bytes of every pixel, plus the
+/// non-black pixel count.  Only runs on the golden frame, so the per-frame
+/// cost stays zero.
+fn screen_checksum(buf: &[u32]) -> (u32, u32) {
+    let mut cks: u32 = 0x811c_9dc5; // FNV offset basis
+    let mut nz: u32 = 0;
+    for &p in buf {
+        if p != 0 { nz += 1; }
+        for i in 0..4 {
+            cks ^= (p >> (i * 8)) & 0xff;
+            cks = cks.wrapping_mul(0x0100_0193);
+        }
+    }
+    (nz, cks)
+}
+
 impl WasmScreen {
     fn new() -> Self {
         WasmScreen { buf: alloc::vec![0u32; 256 * 240] }
@@ -124,6 +170,14 @@ impl Screen for WasmScreen {
         unsafe {
             fb_blit(self.buf.as_ptr() as i32, 256, 240);
             FRAME_COUNT = FRAME_COUNT.wrapping_add(1);
+            // Capture the golden-frame stats before the main loop can observe
+            // FRAME_COUNT (single-threaded: frame() completes inside the
+            // tick() that bumps the counter the spin loop is watching).
+            if FRAME_COUNT == GOLDEN_FRAME {
+                let (nz, cks) = screen_checksum(&self.buf);
+                GOLDEN_NZ_SEEN = nz;
+                GOLDEN_CKS_SEEN = cks;
+            }
         }
     }
 }
@@ -320,6 +374,24 @@ pub extern "C" fn main() {
     let mut last_report_frame: u32 = 0;
     let mut last_report_time: i32  = unsafe { uptime_ms() };
     let mut last_report_ops:  i64  = unsafe { wasm_opcount() };
+    // Sprint 6 attribution counters (cumulative host-side; deltas per report).
+    let mut last_blit_us: i64 = unsafe { fb_blit_us() };
+    let mut last_icalls:  i64 = unsafe { func_call_count() };
+
+    // ── Frame pacing ──
+    // NTSC NES targets 60.0988 fps → 16.639 ms/frame.  sleep_ms() only takes
+    // whole milliseconds, so the deadline advances in integer ms and the
+    // 0.639 ms fraction is carried in an accumulator: the long-run rate stays
+    // 60.1 fps while individual sleeps are quantised to ±1 ms.
+    //
+    // Pacing only ever *slows* the loop down to real time: when a frame takes
+    // longer than the budget (now >= deadline) nothing is slept and frames run
+    // back-to-back.  At the pre-Sprint-6 77 ms/frame this code is inert; it
+    // matters once the JIT gets frames under ~16.6 ms.
+    const PACE_BUDGET_MS: i32 = 16;    // whole-ms part of the frame budget
+    const PACE_BUDGET_FRAC: i32 = 639; // thousandths-of-a-ms part, per frame
+    let mut next_frame_ms: i32 = unsafe { uptime_ms() } + PACE_BUDGET_MS + 1;
+    let mut pace_frac: i32 = 0;
 
     loop {
         // Spin until the PPU completes a frame (Screen::frame bumps FRAME_COUNT).
@@ -330,6 +402,21 @@ pub extern "C" fn main() {
             cpu.step();
         }
         frame_counter = unsafe { FRAME_COUNT };
+
+        // Golden frame-12 checksum: the one-line regression assertion.
+        // GOLDEN_*_SEEN were captured inside Screen::frame() before the spin
+        // loop could observe FRAME_COUNT == GOLDEN_FRAME.
+        if frame_counter == GOLDEN_FRAME {
+            let nz  = unsafe { GOLDEN_NZ_SEEN };
+            let cks = unsafe { GOLDEN_CKS_SEEN };
+            dbg_printf!("[nes] frame{} nz={} cks={:08x}\n", GOLDEN_FRAME, nz, cks);
+            if nz != GOLDEN_NZ || cks != GOLDEN_CKS {
+                dbg_printf!(
+                    "[nes] CHECKSUM MISMATCH frame{}: got nz={} cks={:08x}, golden nz={} cks={:08x}\n",
+                    GOLDEN_FRAME, nz, cks, GOLDEN_NZ, GOLDEN_CKS
+                );
+            }
+        }
 
         // Print timing stats once per 30 frames (~500 ms at 30 fps).
         if frame_counter - last_report_frame >= 30 {
@@ -345,14 +432,43 @@ pub extern "C" fn main() {
             let ops_per_frame = if frames_done > 0 { ops_delta / frames_done as i64 } else { 0 };
             let ops_per_sec   = if elapsed_total > 0 { ops_delta * 1000 / elapsed_total as i64 } else { 0 };
 
+            // Sprint 6 attribution: framebuffer-blit µs per frame, interpreter
+            // call dispatches in the interval (icalls — a JIT'd steady state
+            // sits near zero), and interpreter entries into JIT'd functions
+            // (miss — target zero; a growing value is a silent fallback).
+            let blit_now = unsafe { fb_blit_us() };
+            let blit_per_frame = (blit_now - last_blit_us) / frames_done as i64;
+            last_blit_us = blit_now;
+
+            let icalls_now  = unsafe { func_call_count() };
+            let icalls_delta = icalls_now - last_icalls;
+            last_icalls = icalls_now;
+
+            let miss = unsafe { jit_miss_count() };
+
             dbg_printf!(
-                "[nes] frame={} ms/frame={} ops/frame={} ops/sec={} (target 16ms)\n",
-                frame_counter as i32, ms_per_frame, ops_per_frame as i32, ops_per_sec as i32
+                "[nes] frame={} ms/frame={} ops/frame={} ops/sec={} blit={}us/f icalls={} miss={} (target 16ms)\n",
+                frame_counter as i32, ms_per_frame, ops_per_frame as i32, ops_per_sec as i32,
+                blit_per_frame as i32, icalls_delta as i32, miss as i32
             );
 
             last_report_frame = frame_counter;
             last_report_time  = now;
             last_report_ops   = ops_now;
+        }
+
+        // ── Pace to 60.0988 fps ──
+        // Sleep the remainder when the frame finished ahead of the deadline;
+        // run the next frame immediately when behind (or on time).
+        let now_ms = unsafe { uptime_ms() };
+        if now_ms < next_frame_ms {
+            unsafe { sleep_ms(next_frame_ms - now_ms) };
+        }
+        next_frame_ms += PACE_BUDGET_MS;
+        pace_frac += PACE_BUDGET_FRAC;
+        if pace_frac >= 1000 {
+            next_frame_ms += 1;
+            pace_frac -= 1000;
         }
 
         // Yield to the cooperative scheduler so the shell and network stack
