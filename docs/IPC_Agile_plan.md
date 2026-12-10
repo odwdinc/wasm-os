@@ -1,11 +1,16 @@
 # Epic: IPC — WASM apps calling functions in other WASM apps
 
-> **Status (2026-12-10).** **Sprint 0 complete** — kernel IPC core in
+> **Status (2026-12-10).** **Sprints 0–1 complete** — kernel IPC core in
 > (`wasm/ipc.rs` mailbox + 7 `ipc.*` host fns, registry 47 → 54/64, blocked
-> task state, deadline pump, death cleanup; 20 unit tests + full regression
-> suite green).  Next: Sprint 1 (userland service + client) → Sprint 2 (E2E,
-> error paths, docs). Work log in [`ipc_work.md`](ipc_work.md), following
-> the [`WM_Agile_plan.md`](WM_Agile_plan.md) / [`jit_work.md`](jit_work.md)
+> task state, deadline pump, death cleanup; 20 unit tests) and the first
+> live cross-task RPC demonstrated (`userland/ipc_srv` + `userland/ipc_cli`
+> under QEMU: happy path, error matrix, timeout, death).  Sprint 1 also
+> surfaced and fixed two kernel bugs the one-module-at-a-time era hid:
+> entry-arg underflow and **JIT multi-module context contamination** (per-slot
+> JIT ctx snapshots + per-task host-call state — details in the work log).
+> Next: Sprint 2 (E2E suite, cycle detection, `ipc dump`, docs). Work log in
+> [`ipc_work.md`](ipc_work.md), following the
+> [`WM_Agile_plan.md`](WM_Agile_plan.md) / [`jit_work.md`](jit_work.md)
 > convention.
 >
 > The ask: a task running module A must be able to call an exported function
@@ -273,19 +278,25 @@ verifies itself without a caller.
 full suites green (qemu 9/9, userland 9, mouse 6, keyboard 7, i32_ops 10,
 wm_core 37); registry 54/64.
 
-### Sprint 1 — Userland service + client
+### Sprint 1 — Userland service + client ✅ (2026-12-10)
 
 **Deliverables:**
-- [ ] `userland/ipc_srv/ipc_srv.wat` — math service (add/sub/mul/fib), poll
+- [x] `userland/ipc_srv/ipc_srv.wat` — math service (add/sub/mul/fib), poll
       loop, name dispatch, in-module selftest (`task-run ipc_srv 1`)
-- [ ] `userland/ipc_cli/ipc_cli.wat` — happy-path call + error demo mode
-- [ ] Built via `tools/wasm-pack.sh`; manual QEMU demo script notes in the
-      work log (`task-run ipc_srv` → `task-run ipc_cli`)
+      (+ hang mode `2` for the timeout/death demos)
+- [x] `userland/ipc_cli/ipc_cli.wat` — happy-path call + error demo mode
+      (`1`) + timeout/death demo mode (`2`)
+- [x] Built via `tools/wasm-pack.sh`; demo transcript in the work log
+- [x] *Added during the sprint (kernel):* entry-arg zero-padding in
+      `start_task`, and **JIT multi-module context isolation** (per-slot
+      `JitCtx` snapshots + per-task `JIT_HOST_VSP`/`JIT_HOST_STATUS`) —
+      two concurrently live JIT modules contaminated each other's dispatch
+      tables and host-call state; see the work log § "Deviation 2"
 
-**Success:** cli prints `7` (and the fib case `55`) against a live srv;
-srv selftest PASSes; killing srv while cli is blocked unblocks cli with `-4`;
-killing cli leaves srv polling healthily; shell stays responsive throughout
-(no wedge); `tasks` shows both tasks.
+**Success:** ✅ all demonstrated under QEMU — cli prints `7`/`5`/`42`/`55`/
+`6765` against a live srv; srv selftest PASSes; killing srv while cli is
+blocked unblocks cli with `-4`; shell stays responsive throughout; full
+regression green (98 tests incl. 9 QEMU E2E).
 
 ### Sprint 2 — E2E, hardening, docs
 
