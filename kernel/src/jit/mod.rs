@@ -54,10 +54,16 @@ pub mod compile;
 pub const JIT_TABLE_SIZE: usize = 512; // must equal MAX_FUNCS
 pub static mut JIT_FN_TABLE: [usize; JIT_TABLE_SIZE] = [0usize; JIT_TABLE_SIZE];
 
+// JIT_HOST_FN_TABLE: absolute-function-index → host fn pointer (as usize, 0 = not host).
+// Parallel to JIT_FN_TABLE. Populated for indices [0, import_count) only.
+// Used by the call_indirect runtime dispatcher to route to host imports when
+// the indirect target is a host function.
+pub static mut JIT_HOST_FN_TABLE: [usize; JIT_TABLE_SIZE] = [0usize; JIT_TABLE_SIZE];
+
 // ── JIT code buffer ───────────────────────────────────────────────────────────
 
 /// Total size of the JIT code buffer in bytes.
-pub const JIT_BUF_SIZE: usize = 2048 * 1024;
+pub const JIT_BUF_SIZE: usize = 8192 * 1024;
 
 /// Static backing store for all generated machine code.
 ///
@@ -79,7 +85,7 @@ static mut JIT_FILL: usize = 0;
 /// Must be called once before any JIT'd function pointer is invoked.
 /// Safe to call multiple times (idempotent).
 pub fn make_jit_executable() {
-    let base = unsafe { JIT_BUF.0.as_ptr() as usize };
+    let base = unsafe { core::ptr::addr_of!(JIT_BUF.0) as usize };
     let pages = JIT_BUF_SIZE.div_ceil(4096);
     for i in 0..pages {
         let virt = base + i * 4096;
@@ -105,7 +111,7 @@ pub fn jit_alloc(len: usize) -> Option<*mut u8> {
         if aligned + len > JIT_BUF_SIZE {
             return None;
         }
-        let ptr = JIT_BUF.0.as_mut_ptr().add(aligned);
+        let ptr = core::ptr::addr_of_mut!(JIT_BUF.0).cast::<u8>().add(aligned);
         JIT_FILL = aligned + len;
         Some(ptr)
     }
@@ -118,10 +124,11 @@ pub fn jit_used() -> usize {
 
 /// Base virtual address of the JIT code buffer.
 pub fn jit_buf_base() -> usize {
-    unsafe { JIT_BUF.0.as_ptr() as usize }
+    unsafe { core::ptr::addr_of!(JIT_BUF.0) as usize }
 }
 
 /// Reset the fill cursor to zero (invalidates all previously emitted code).
+#[allow(dead_code)]
 pub fn jit_reset() {
     unsafe { JIT_FILL = 0; }
 }

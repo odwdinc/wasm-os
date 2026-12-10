@@ -7,6 +7,13 @@ edition = "2021"
 
 # Run with: cd wasm-test && cargo test
 
+[features]
+default = ["std"]
+std = []
+# These features are defined to match kernel features and silence warnings
+kernel_jit = []
+jit_shadow = []
+
 [dependencies]
 # Same libm the kernel uses; interp.rs calls libm:: for float ops.
 libm = { version = "0.2", default-features = false }

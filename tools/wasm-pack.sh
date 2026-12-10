@@ -50,9 +50,16 @@ while IFS= read -r -d '' CRATE_TOML; do
         PKG_NAME=$(awk -F'"' '/^\[package\]/{in_pkg=1} in_pkg && /^name/{print $2; exit}' "$CRATE_TOML")
         LIB_NAME="${PKG_NAME//-/_}"
     fi
-    echo "[rust-wasm] building $CRATE_DIR -> $LIB_NAME.wasm"
-    (cd "$CRATE_DIR" && cargo build --release 2>&1)
-    WASM_SRC="$CRATE_DIR/target/wasm32-unknown-unknown/release/${LIB_NAME}.wasm"
+
+    if [[ "$LIB_NAME" == *"test"* ]]; then
+    echo "[rust-wasm] building debug $CRATE_DIR -> $LIB_NAME.wasm"
+        (cd "$CRATE_DIR" && cargo build 2>&1)
+        WASM_SRC="$CRATE_DIR/target/wasm32-unknown-unknown/debug/${LIB_NAME}.wasm"
+    else    
+        echo "[rust-wasm] building release $CRATE_DIR -> $LIB_NAME.wasm"
+        (cd "$CRATE_DIR" && cargo build --release 2>&1)
+        WASM_SRC="$CRATE_DIR/target/wasm32-unknown-unknown/release/${LIB_NAME}.wasm"
+    fi
     if [ -f "$WASM_SRC" ]; then
         cp "$WASM_SRC" "$CRATE_DIR/${LIB_NAME}.wasm"
         echo "[rust-wasm] -> $CRATE_DIR/${LIB_NAME}.wasm"

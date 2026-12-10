@@ -157,13 +157,16 @@ fn vq_total_bytes(q: usize)    -> usize { vq_used_base(q) + 4 + q * 8 + 2 }
 /// Number of 4096-byte pages required for a virtqueue of depth `q`.
 fn vq_pages_needed(q: usize)   -> usize { (vq_total_bytes(q) + 4095) / 4096 }
 
-/// Raw storage for one virtqueue.  Six pages so we can always find a run of
-/// up to three physically-contiguous pages (needed for q=256) even if the BSS
-/// frame allocator gives non-contiguous frames.
-#[repr(C, align(4096))]
-struct VirtqBuf([u8; 4096 * 6]);
+/// Number of pages in VIRTQ_BUF. Sized for queue depth 1024 (the maximum
+/// QEMU's transitional virtio-blk reports: 8 pages of ring storage) plus
+/// headroom for the contiguous-page scan below.
+const VIRTQ_BUF_PAGES: usize = 10;
 
-static mut VIRTQ_BUF: VirtqBuf = VirtqBuf([0u8; 4096 * 6]);
+/// Raw storage for one virtqueue.
+#[repr(C, align(4096))]
+struct VirtqBuf([u8; 4096 * VIRTQ_BUF_PAGES]);
+
+static mut VIRTQ_BUF: VirtqBuf = VirtqBuf([0u8; 4096 * VIRTQ_BUF_PAGES]);
 
 // ── Request buffers (one request in flight at a time) ─────────────────────────
 
@@ -234,15 +237,20 @@ impl VirtioBlk {
         // QUEUE_NUM is read-only in legacy QEMU; we must use whatever it reports.
         unsafe { outw(io_base + VIRT_QUEUE_SELECT, 0); }
         let q_size = unsafe { inw(io_base + VIRT_QUEUE_NUM) } as usize;
-        if q_size == 0 {
+        if q_size == 0 || q_size > 4096 {
             return None;
         }
         let pages_needed = vq_pages_needed(q_size);
+        if pages_needed > VIRTQ_BUF_PAGES {
+            crate::println!("[virtio] q_size={} needs {} pages, buffer only has {}",
+                q_size, pages_needed, VIRTQ_BUF_PAGES);
+            return None;
+        }
 
         // Scan our 6-page buffer for `pages_needed` physically-contiguous pages.
         let buf_virt = { core::ptr::addr_of!(VIRTQ_BUF) as usize };
         let mut q_virt: Option<usize> = None;
-        'outer: for i in 0..=(6 - pages_needed) {
+        'outer: for i in 0..=(VIRTQ_BUF_PAGES - pages_needed) {
             for j in 0..pages_needed - 1 {
                 let p0 = virt_to_phys(buf_virt + (i + j) * 4096);
                 let p1 = virt_to_phys(buf_virt + (i + j + 1) * 4096);

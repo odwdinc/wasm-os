@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! x86-64 instruction emitter.
 //!
 //! [`CodeBuf`] wraps a mutable byte slice and tracks the write cursor.
@@ -22,7 +23,9 @@ pub enum Reg {
     Rbp = 5,
     Rsi = 6,
     Rdi = 7,
+    #[allow(dead_code)]
     R8  = 8,
+    #[allow(dead_code)]
     R9  = 9,
     R10 = 10,
     R11 = 11,
@@ -38,10 +41,13 @@ impl Reg {
     /// True if the register needs a REX extension bit (R8–R15).
     #[inline] pub fn needs_rex(self) -> bool { (self as u8) >= 8 }
     /// Zero-extend register value to u32.
+    #[allow(dead_code)]
     #[inline] pub fn as_u32(self) -> u32 { self as u32 }
     /// Zero-extend register value to u64.
+    #[allow(dead_code)]
     #[inline] pub fn as_u64(self) -> u64 { self as u64 }
     /// Zero-extend register value to u8.
+    #[allow(dead_code)]
     #[inline] pub fn as_u8(self) -> u8 { self as u8 }
 }
 
@@ -284,6 +290,27 @@ impl<'a> CodeBuf<'a> {
         self.emit_u8(0xE8 | reg.enc());  // ModRM: /5 for SHR
     }
 
+    /// `sar r32, cl`  (arithmetic right shift, 32-bit; result zero-extends into upper 32)
+    pub fn emit_sar32_rcx(&mut self, reg: Reg) {
+        if reg.needs_rex() { self.emit_u8(0x41); }  // REX.B only — no REX.W
+        self.emit_u8(0xD3);
+        self.emit_u8(0xF8 | reg.enc());
+    }
+
+    /// `shl r32, cl`  (logical left shift, 32-bit; result zero-extends into upper 32)
+    pub fn emit_shl32_rcx(&mut self, reg: Reg) {
+        if reg.needs_rex() { self.emit_u8(0x41); }  // REX.B only — no REX.W
+        self.emit_u8(0xD3);
+        self.emit_u8(0xE0 | reg.enc());
+    }
+
+    /// `shr r32, cl`  (logical right shift, 32-bit; result zero-extends into upper 32)
+    pub fn emit_shr32_rcx(&mut self, reg: Reg) {
+        if reg.needs_rex() { self.emit_u8(0x41); }  // REX.B only — no REX.W
+        self.emit_u8(0xD3);
+        self.emit_u8(0xE8 | reg.enc());
+    }
+
     // ── Negation ─────────────────────────────────────────────────────────────────
 
     /// `neg reg`  (two's complement negation)
@@ -505,6 +532,36 @@ impl<'a> CodeBuf<'a> {
         self.emit_u8(0xF0); // imm8 = -16 (0xF0)
     }
 
+    /// `sub rsp, imm32`
+    pub fn emit_sub_rsp_i32(&mut self, imm: u32) {
+        self.emit_rex_w();
+        self.emit_u8(0x81);
+        self.emit_u8(0xEC); // ModRM: mod=11, /2 (SUB), rm=RSP — no SIB at mod=11
+        self.emit_u32(imm);
+    }
+
+    // ── Control-frame RSP save slots ──────────────────────────────────────────
+    //
+    // The JIT uses RSP directly as the WASM operand stack, so a `br` out of a
+    // block/loop must restore RSP to that frame's entry depth or every
+    // subsequent load reads the wrong slot.  Each control frame saves its entry
+    // RSP into a reserved slot below R12 (`mov [r12 + disp], rsp`), and branches
+    // restore it (`mov rsp, [r12 + disp]`).
+
+    /// Emit `mov [r12 + disp], rsp` (REX.W + REX.B for the r12 base).
+    pub fn emit_save_rsp_r12(&mut self, disp: i32) {
+        self.emit_u8(0x49); // REX.W | REX.B
+        self.emit_u8(0x89); // MOV r/m64, r64
+        self.emit_mem_modrm(Reg::Rsp, Reg::R12, disp);
+    }
+
+    /// Emit `mov rsp, [r12 + disp]` (REX.W + REX.B for the r12 base).
+    pub fn emit_restore_rsp_r12(&mut self, disp: i32) {
+        self.emit_u8(0x49); // REX.W | REX.B
+        self.emit_u8(0x8B); // MOV r64, r/m64
+        self.emit_mem_modrm(Reg::Rsp, Reg::R12, disp);
+    }
+
     /// `mov rax, imm64` then `add rax, imm32_offset`  — emit a 64-bit address + small offset.
     /// Shorter than: two separate full-width moves.  Used to address fields in static structs.
     pub fn emit_mov_ri64_and_offset(&mut self, dst: Reg, base: u64, offset_bytes: i32) {
@@ -574,6 +631,16 @@ impl<'a> CodeBuf<'a> {
     ///   push r15
     ///   sub  rsp, 8        ; padding → 16-byte stack alignment
     /// ```
+    // pub fn emit_prologue(&mut self) {
+    //     self.emit_push(Reg::Rbp);
+    //     self.emit_mov_rr(Reg::Rbp, Reg::Rsp);
+    //     self.emit_push(Reg::Rbx);
+    //     self.emit_push(Reg::R12);
+    //     self.emit_push(Reg::R13);
+    //     self.emit_push(Reg::R14);
+    //     self.emit_push(Reg::R15);
+    //     self.emit_sub_rsp_i8(8);
+    // }
     pub fn emit_prologue(&mut self) {
         self.emit_push(Reg::Rbp);
         self.emit_mov_rr(Reg::Rbp, Reg::Rsp);
@@ -583,6 +650,7 @@ impl<'a> CodeBuf<'a> {
         self.emit_push(Reg::R14);
         self.emit_push(Reg::R15);
         self.emit_sub_rsp_i8(8);
+        self.emit_xor_rr(Reg::Rax, Reg::Rax); // Initialize return value to 0
     }
 
     /// Standard System-V epilogue (mirror of [`emit_prologue`]).

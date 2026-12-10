@@ -658,19 +658,22 @@ pub fn clear_screen() {
 
 /// Blit a packed pixel buffer to the top-left of the framebuffer.
 ///
-/// `buf` contains `width * height` u32 values each packed as `0x00RRGGBB`.
+/// `buf` contains `width * height` little-endian u32 pixels, each packed as
+/// `0x00RRGGBB`.  Bytes are read individually so `buf` may have any alignment.
 /// Acquires the framebuffer lock **once** for the whole operation.
-pub fn blit_rgb32(buf: &[u32], width: usize, height: usize) {
+pub fn blit_rgb32(buf: &[u8], width: usize, height: usize) {
+    if buf.len() < width.saturating_mul(height).saturating_mul(4) { return; }
     if let Some(w) = WRITER.lock().as_mut() {
         let bpp    = w.info.bytes_per_pixel;
         let stride = w.info.stride;
         let bgr    = matches!(w.info.pixel_format, PixelFormat::Bgr);
         for y in 0..height {
             for x in 0..width {
-                let rgb = buf[y * width + x];
-                let r = ((rgb >> 16) & 0xFF) as u8;
-                let g = ((rgb >>  8) & 0xFF) as u8;
-                let b = ( rgb        & 0xFF) as u8;
+                let i = (y * width + x) * 4;
+                // Unaligned little-endian u32 read — `buf` may have any alignment.
+                let r = buf[i + 2];
+                let g = buf[i + 1];
+                let b = buf[i];
                 let off = (y * stride + x) * bpp;
                 if off + bpp > w.buf_len { continue; }
                 unsafe {

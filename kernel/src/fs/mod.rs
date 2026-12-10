@@ -165,10 +165,10 @@ pub fn alloc_write_buf(data: &[u8]) -> Option<&'static [u8]> {
 // A dedicated bump arena separate from the kernel heap.  No heap competition,
 // no panic on OOM — alloc_disk_slot simply returns None when full.
 //
-// Total capacity: 4 MiB — enough for all WASM modules + ROM files combined.
+// Total capacity: 16 MiB — enough for all WASM modules + ROM files combined.
 // Increase FILE_BUF_SIZE if more space is needed.
 
-const FILE_BUF_SIZE: usize = 4 * 1024 * 1024; // 4 MiB
+const FILE_BUF_SIZE: usize = 16 * 1024 * 1024; // 16 MiB
 const DISK_SLOTS:    usize = 64;
 
 // SAFETY: accessed only on the single kernel thread, before any tasks start.

@@ -1,0 +1,14 @@
+{
+  "name": "mcp-qemu",
+  "version": "1.0.0",
+  "private": true,
+  "description": "MCP server bridging Claude Code to QEMU's GDB stub for kernel/JIT debugging",
+  "type": "commonjs",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2"
+  }
+}

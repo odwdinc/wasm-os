@@ -23,15 +23,18 @@ STAMP_FILE="$ROOT/.fs_hash"
 
 echo "[2/4] checking filesystem inputs..."
 
-mapfile -d '' WASM_FILES < <(find "$ROOT/userland" -name "*.wasm" -print0 | sort -z)
+# mapfile -d '' WASM_FILES < <(find "$ROOT/userland" -name "*.wasm" -print0 | sort -z)
+mapfile -d '' WASM_FILES < <(
+    find "./userland" -mindepth 2 -maxdepth 2 -name "*.wasm" -print0 ! -path "./userland/*/target/*" | sort -z
+)
 
-# Also include any ROM files placed in roms/ at the repo root.
-ROM_FILES=()
-if [ -d "$ROOT/roms" ]; then
-    mapfile -d '' ROM_FILES < <(find "$ROOT/roms" -name "*.*" -print0 | sort -z)
+# Also include any Data files placed in data/ at the repo root.
+DATA_FILES=()
+if [ -d "$ROOT/data" ]; then
+    mapfile -d '' DATA_FILES < <(find "$ROOT/data" -type f -name "*.*" -print0 | sort -z)
 fi
 
-ALL_FS_FILES=("${WASM_FILES[@]}" "${ROM_FILES[@]}")
+ALL_FS_FILES=("${WASM_FILES[@]}" "${DATA_FILES[@]}")
 
 # Compute combined hash
 NEW_HASH=$(printf '%s\0' "${ALL_FS_FILES[@]}" | xargs -0 sha256sum 2>/dev/null | sha256sum | cut -d ' ' -f1)

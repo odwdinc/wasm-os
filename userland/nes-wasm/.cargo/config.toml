@@ -9,7 +9,4 @@ target = "wasm32-unknown-unknown"
 # interpreter does not implement 0xFC sub-ops >= 8.  LLVM will emit plain
 # loops instead.
 rustflags = [
-    "-C", "link-arg=-z",
-    "-C", "link-arg=stack-size=65536",
-    "-C", "target-feature=-bulk-memory",
 ]

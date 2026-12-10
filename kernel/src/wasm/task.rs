@@ -183,9 +183,10 @@ pub fn task_step(id: usize) -> Option<Result<TaskResult, RunError>> {
                 Ok(TaskResult::Yielded) => {
                     let sleep_ms = engine::take_pending_sleep_ms();
                     if sleep_ms > 0 {
-                        // Convert ms → ticks (100 Hz → 1 tick = 10 ms; round up).
-                        let wake = crate::drivers::pit::ticks()
-                            + (sleep_ms as u64 + 9) / 10;
+                        // PIT runs at 1000 Hz (1 tick = 1 ms).  Add one tick of
+                        // slack: we may already be partway through the current
+                        // tick, so a bare `ticks + ms` can fire ~1 ms early.
+                        let wake = crate::drivers::pit::ticks() + sleep_ms as u64 + 1;
                         t.state = TaskState::Sleeping(wake);
                     } else {
                         t.state = TaskState::Suspended;

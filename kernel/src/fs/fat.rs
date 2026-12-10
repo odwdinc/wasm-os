@@ -138,7 +138,10 @@ struct RamFatBuf([u8; RAM_FAT_SIZE]);
 static mut RAM_FAT: RamFatBuf = RamFatBuf([0u8; RAM_FAT_SIZE]);
 
 pub struct RamDisk;
-impl RamDisk { fn get() -> Self { RamDisk } }
+impl RamDisk {
+    #[allow(dead_code)]
+    fn get() -> Self { RamDisk }
+}
 
 impl BlockDevice for RamDisk {
     fn read_block(&mut self, lba: u32, buf: &mut [u8; BLOCK_SIZE]) -> Result<(), ()> {
@@ -161,6 +164,7 @@ impl BlockDevice for RamDisk {
 use crate::drivers::virtio_blk::VirtioBlk;
 
 pub enum MountedFs {
+    #[allow(dead_code)]
     Ram(FileSystem<BlockIo<RamDisk>>),
     Virtio(FileSystem<BlockIo<VirtioBlk>>),
 }
@@ -184,6 +188,7 @@ pub fn mount_virtio(blk: VirtioBlk) -> bool {
 ///
 /// Copies `img` into the 2 MiB [`RAM_FAT_SIZE`] static buffer, then opens
 /// a FAT filesystem over it.  Returns `true` on success.
+#[allow(dead_code)]
 pub fn mount_ramdisk(img: &[u8]) -> bool {
     let copy_len = img.len().min(RAM_FAT_SIZE);
     unsafe {

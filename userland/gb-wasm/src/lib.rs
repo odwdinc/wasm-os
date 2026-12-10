@@ -102,7 +102,7 @@ impl rgy::Hardware for Hardware {
         for (x, col) in buffer.iter().enumerate() {
             self.display[line * VRAM_WIDTH + x as usize] = *col;
         }
-
+        dbg_print!(".");
         if line == 0 {
             unsafe {
                 fb_blit(self.display.as_ptr() as i32, VRAM_HEIGHT.try_into().unwrap(), VRAM_WIDTH.try_into().unwrap());

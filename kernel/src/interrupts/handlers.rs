@@ -66,39 +66,50 @@ extern "C" {
 
 global_asm!(
     // ── Stubs without error code ──────────────────────────────────────────
-    // Each stub saves caller-saved regs, sets up args, calls exc_handler.
-    // Stack after 9 pushes (no-ec case):
-    //   [rsp + 9*8 +  0] = rip
-    //   [rsp + 9*8 +  8] = cs
-    //   [rsp + 9*8 + 16] = rflags
+    // Each stub saves all GPRs into a context block, sets up args, calls
+    // exc_handler.  Layout below RSP after 15 pushes (lowest addr first):
+    //   [rsp + 0 ] rbx  [+ 8]  rbp  [+16] r15  [+24] r14
+    //   [+32] r13  [+40] r12  [+48] r11  [+56] r10
+    //   [+64] r9   [+72] r8   [+80] rdi  [+88] rsi
+    //   [+96] rdx  [+104] rcx [+112] rax
+    // After 15 pushes (no-ec case):
+    //   [rsp + 15*8 +  0] = rip
+    //   [rsp + 15*8 +  8] = cs
+    //   [rsp + 15*8 + 16] = rflags
 
     ".macro exc_stub_no_ec vec",
     ".global exc_stub_\\vec",
     "exc_stub_\\vec:",
     "push rax", "push rcx", "push rdx", "push rsi", "push rdi",
     "push r8",  "push r9",  "push r10", "push r11",
+    "push r12", "push r13", "push r14", "push r15",
+    "push rbp", "push rbx",
     "mov rdi, \\vec",
     "xor rsi, rsi",
-    "mov rdx, [rsp + 72]",   // rip  (9 * 8 = 72)
+    "mov rdx, [rsp + 120]",  // rip  (15 * 8 = 120)
+    "mov rcx, rsp",          // ctx pointer
     "call exc_handler",
     "2: hlt", "jmp 2b",
     ".endm",
 
     // ── Stubs with error code ─────────────────────────────────────────────
-    // Stack after 9 pushes (ec case):
-    //   [rsp + 9*8 +  0] = error_code
-    //   [rsp + 9*8 +  8] = rip
-    //   [rsp + 9*8 + 16] = cs
-    //   [rsp + 9*8 + 24] = rflags
+    // After 15 pushes (ec case):
+    //   [rsp + 15*8 +  0] = error_code
+    //   [rsp + 15*8 +  8] = rip
+    //   [rsp + 15*8 + 16] = cs
+    //   [rsp + 15*8 + 24] = rflags
 
     ".macro exc_stub_ec vec",
     ".global exc_stub_\\vec",
     "exc_stub_\\vec:",
     "push rax", "push rcx", "push rdx", "push rsi", "push rdi",
     "push r8",  "push r9",  "push r10", "push r11",
+    "push r12", "push r13", "push r14", "push r15",
+    "push rbp", "push rbx",
     "mov rdi, \\vec",
-    "mov rsi, [rsp + 72]",   // error_code  (9 * 8 = 72)
-    "mov rdx, [rsp + 80]",   // rip         (9 * 8 + 8 = 80)
+    "mov rsi, [rsp + 120]",  // error_code  (15 * 8 = 120)
+    "mov rdx, [rsp + 128]",  // rip         (15 * 8 + 8 = 128)
+    "mov rcx, rsp",          // ctx pointer
     "call exc_handler",
     "3: hlt", "jmp 3b",
     ".endm",
@@ -145,13 +156,33 @@ extern "C" {
     pub fn exc_stub_19();
 }
 
-/// Diagnostic exception handler — prints vec/ec/rip and halts the CPU.
+/// All GPRs as captured by the exception stub.  Memory order matches the push
+/// order in the stub macros (lowest address = last pushed).
+#[repr(C)]
+pub struct ExcContext {
+    pub rbx: u64,
+    pub rbp: u64,
+    pub r15: u64,
+    pub r14: u64,
+    pub r13: u64,
+    pub r12: u64,
+    pub r11: u64,
+    pub r10: u64,
+    pub r9:  u64,
+    pub r8:  u64,
+    pub rdi: u64,
+    pub rsi: u64,
+    pub rdx: u64,
+    pub rcx: u64,
+    pub rax: u64,
+}
+
+/// Diagnostic exception handler — prints register / stack context and halts.
 ///
 /// Called from assembly stubs with System V AMD64 calling convention:
-///   rdi = vector number, rsi = error code, rdx = faulting RIP.
+///   rdi = vector, rsi = error_code, rdx = faulting RIP, rcx = &ExcContext.
 #[no_mangle]
-pub extern "C" fn exc_handler(vec: u64, ec: u64, rip: u64) {
-    // For page faults (vec=14), CR2 holds the faulting virtual address.
+pub extern "C" fn exc_handler(vec: u64, ec: u64, rip: u64, ctx: *const ExcContext) {
     let cr2: u64 = if vec == 14 {
         let v: u64;
         unsafe { core::arch::asm!("mov {:r}, cr2", out(reg) v, options(nomem, nostack)); }
@@ -159,57 +190,73 @@ pub extern "C" fn exc_handler(vec: u64, ec: u64, rip: u64) {
     } else {
         0
     };
-    if vec == 14 {
-        // Read callee-saved JIT registers (not clobbered by the stub):
-        // R15 = WASM mem base, R14 = globals base, R13 = locals base, R12 = WASM stack base.
-        let r15: u64;
-        let r14: u64;
-        let r13: u64;
-        let r12: u64;
-        unsafe {
-            core::arch::asm!(
-                "mov {r15}, r15",
-                "mov {r14}, r14",
-                "mov {r13}, r13",
-                "mov {r12}, r12",
-                r15 = out(reg) r15,
-                r14 = out(reg) r14,
-                r13 = out(reg) r13,
-                r12 = out(reg) r12,
-                options(nomem, nostack),
-            );
-        }
+
+    let ctx = unsafe { &*ctx };
+
+    crate::println!(
+        "[EXCEPTION] vec={} ec={:#x} rip={:#x} cr2={:#x}",
+        vec, ec, rip, cr2
+    );
+    crate::println!(
+        "[EXCEPTION] rax={:#x} rcx={:#x} rdx={:#x} rbx={:#x}",
+        ctx.rax, ctx.rcx, ctx.rdx, ctx.rbx
+    );
+    crate::println!(
+        "[EXCEPTION] rsi={:#x} rdi={:#x} rbp={:#x}  r8={:#x}",
+        ctx.rsi, ctx.rdi, ctx.rbp, ctx.r8
+    );
+    crate::println!(
+        "[EXCEPTION]  r9={:#x} r10={:#x} r11={:#x} r12={:#x}",
+        ctx.r9, ctx.r10, ctx.r11, ctx.r12
+    );
+    crate::println!(
+        "[EXCEPTION] r13={:#x} r14={:#x} r15={:#x}",
+        ctx.r13, ctx.r14, ctx.r15
+    );
+
+    // Compute the trapping RSP from the saved-context address.  IDT entries
+    // use IST=0 (same stack), CPL=0 (no priv change) → IRET frame is just
+    // {error_code (if ec), rip, cs, rflags} pushed by the CPU.
+    let ctx_addr  = ctx as *const ExcContext as u64;
+    let stub_rsp  = ctx_addr + 15 * 8;        // RSP at stub entry
+    let has_ec    = matches!(vec, 8 | 10 | 11 | 12 | 13 | 14 | 17);
+    let ec_off    = if has_ec { 8 } else { 0 };
+    let trap_rsp  = stub_rsp + ec_off + 24;   // skip ec, rip, cs, rflags
+
+    // Read CS / RFLAGS from the IRET frame for completeness.
+    let frame_base = stub_rsp + ec_off;
+    let cs:     u64 = unsafe { *((frame_base +  8) as *const u64) };
+    let rflags: u64 = unsafe { *((frame_base + 16) as *const u64) };
+    crate::println!(
+        "[EXCEPTION] cs={:#x} rflags={:#x} trap_rsp={:#x}",
+        cs, rflags, trap_rsp
+    );
+
+    // Dump 16 qwords of the trapping stack.  These are the callee-saved
+    // values popped by the unwinding epilogue (or zeros, if we fell off).
+    crate::println!("[EXCEPTION] stack near trap_rsp:");
+    for i in 0..16 {
+        let addr = trap_rsp + (i as u64) * 8;
+        let val  = unsafe { *(addr as *const u64) };
+        crate::println!("  [{:#018x}] {:#018x}", addr, val);
+    }
+
+    #[cfg(feature = "kernel_jit")]
+    unsafe {
+        let last_fn  = crate::wasm::interp::LAST_JIT_CALLEE;
+        let last_rdx = crate::wasm::interp::LAST_JIT_LOCALS;
+        let jit_base = crate::jit::jit_buf_base();
         crate::println!(
-            "[EXCEPTION] vec={} ec={:#x} rip={:#x} cr2={:#x}",
-            vec, ec, rip, cr2
+            "[EXCEPTION] last interp->jit: fn={} locals_ptr=0x{:x}",
+            last_fn, last_rdx
         );
         crate::println!(
-            "[EXCEPTION] r12={:#x} r13={:#x} r14={:#x} r15={:#x}",
-            r12, r13, r14, r15
-        );
-        // JIT crash context: last interpreter→JIT call.
-        #[cfg(feature = "kernel_jit")]
-        unsafe {
-            let last_fn  = crate::wasm::interp::LAST_JIT_CALLEE;
-            let last_rdx = crate::wasm::interp::LAST_JIT_LOCALS;
-            let jit_base = crate::jit::jit_buf_base();
-            crate::println!(
-                "[EXCEPTION] last interp->jit: fn={} locals_ptr=0x{:x}",
-                last_fn, last_rdx
-            );
-            crate::println!(
-                "[EXCEPTION] jit_base=0x{:x}  rip_offset=0x{:x}",
-                jit_base,
-                rip.wrapping_sub(jit_base as u64)
-            );
-        }
-    } else {
-        crate::println!(
-            "[EXCEPTION] vec={} ec={:#x} rip={:#x}",
-            vec, ec, rip
+            "[EXCEPTION] jit_base=0x{:x}  rip_offset=0x{:x}",
+            jit_base,
+            rip.wrapping_sub(jit_base as u64)
         );
     }
-    // Disable interrupts and loop so the message stays visible.
+
     unsafe { core::arch::asm!("cli", options(nomem, nostack)); }
     loop { unsafe { core::arch::asm!("hlt", options(nomem, nostack)); } }
 }

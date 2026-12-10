@@ -29,6 +29,125 @@ use super::loader::{load, find_export, read_memory_min_pages, for_each_func_impo
 use super::interp::{Interpreter, InterpError, HostFn, MAX_FUNCS, STACK_DEPTH, read_i32_leb128};
 use alloc::vec::Vec;
 
+// ── Per-task fiber stacks (cooperative coroutine switching) ───────────────────
+//
+// Each task slot has a private x86-64 stack.  When a task yields (host_yield /
+// host_sleep_ms), `task_context_switch` saves the task RSP and restores the
+// engine RSP.  On resume_task, the switch is reversed.  Because the task's
+// native stack is preserved, the JIT call chain survives the yield/resume
+// cycle transparently — no frame-state serialisation or JIT exclusion needed.
+
+const TASK_STACK_SIZE: usize = 256 * 1024; // 256 KiB per slot
+
+#[derive(Copy, Clone)]
+#[repr(C, align(16))]
+struct TaskStack([u8; TASK_STACK_SIZE]);
+
+const BLANK_TASK_STACK: TaskStack = TaskStack([0u8; TASK_STACK_SIZE]);
+
+// SAFETY: single-threaded cooperative kernel; only one task runs at a time.
+static mut TASK_STACKS: [TaskStack; MAX_INSTANCES] = [BLANK_TASK_STACK; MAX_INSTANCES];
+
+/// Saved x86-64 RSP for each task when it is suspended inside a yield call.
+static mut TASK_RSP: [usize; MAX_INSTANCES] = [0; MAX_INSTANCES];
+
+/// Engine RSP saved by start_task / resume_task before switching to a task.
+static mut ENGINE_RSP: usize = 0;
+
+/// Pool slot index of the currently executing task.
+static mut CURRENT_TASK_SLOT: usize = 0;
+
+/// Absolute WASM function index to call when a fiber first starts.
+static mut PENDING_FUNC_IDX: usize = 0;
+
+// Fiber completion state — written by task_first_entry, read by fiber_outcome.
+static mut FIBER_DONE:      bool       = false;
+static mut FIBER_OK:        bool       = false;
+static mut FIBER_HAS_VALUE: bool       = false;
+static mut FIBER_VALUE:     i64        = 0;
+static mut FIBER_ERR:       InterpError = InterpError::MalformedCode;
+
+// ── Assembly context switch ───────────────────────────────────────────────────
+//
+// Saves the six System V callee-saved registers (RBP, RBX, R12–R15) plus RSP
+// to `*save_rsp`, then loads `load_rsp` and pops the same layout.
+//
+// Calling convention (System V AMD64):
+//   RDI = save_rsp (*mut usize)   RSI = load_rsp (usize)
+core::arch::global_asm!(
+    ".globl task_context_switch",
+    "task_context_switch:",
+    "push rbp",
+    "push rbx",
+    "push r12",
+    "push r13",
+    "push r14",
+    "push r15",
+    "mov qword ptr [rdi], rsp",
+    "mov rsp, rsi",
+    "pop r15",
+    "pop r14",
+    "pop r13",
+    "pop r12",
+    "pop rbx",
+    "pop rbp",
+    "ret",
+);
+
+unsafe extern "C" {
+    /// Switch stacks: save callee-saved regs + RSP to `*save_rsp`, load `load_rsp`.
+    fn task_context_switch(save_rsp: *mut usize, load_rsp: usize);
+}
+
+// ── Fiber entry point ─────────────────────────────────────────────────────────
+//
+// Called (via `ret` from task_context_switch) the first time a task fiber is
+// entered.  Runs the WASM entry function on the task's private stack, records
+// the outcome, then switches back to the engine stack.
+
+unsafe extern "C" fn task_first_entry() {
+    let slot     = CURRENT_TASK_SLOT;
+    let func_idx = PENDING_FUNC_IDX;
+
+    let inst = POOL[slot].inst.assume_init_mut();
+    match inst.interp.call(func_idx) {
+        Ok(()) => {
+            FIBER_DONE      = true;
+            FIBER_OK        = true;
+            let top         = inst.interp.top();
+            FIBER_HAS_VALUE = top.is_some();
+            FIBER_VALUE     = top.unwrap_or(0);
+        }
+        Err(InterpError::Exited) => {
+            FIBER_DONE      = true;
+            FIBER_OK        = true;
+            FIBER_HAS_VALUE = false;
+        }
+        Err(e) => {
+            FIBER_DONE = true;
+            FIBER_OK   = false;
+            FIBER_ERR  = e;
+        }
+    }
+    // Switch back to the engine.  TASK_RSP[slot] is written here but won't be
+    // used again (the task is done); the engine reads FIBER_DONE / FIBER_OK.
+    task_context_switch(&raw mut TASK_RSP[slot], ENGINE_RSP);
+    unreachable!()
+}
+
+/// Decode the fiber outcome after a context switch back to the engine.
+unsafe fn fiber_outcome() -> Result<TaskResult, RunError> {
+    if !FIBER_DONE {
+        return Ok(TaskResult::Yielded);
+    }
+    if FIBER_OK {
+        let v = if FIBER_HAS_VALUE { Some(FIBER_VALUE) } else { None };
+        Ok(TaskResult::Completed(v))
+    } else {
+        Err(RunError::Interp(FIBER_ERR))
+    }
+}
+
 // ── Args buffer ──────────────────────────────────────────────────────────────
 //
 // Holds the raw argument string for the currently-running module so that
@@ -38,19 +157,6 @@ use alloc::vec::Vec;
 const ARGS_CAP: usize = 128;
 static mut ARGS_BUF: [u8; ARGS_CAP] = [0u8; ARGS_CAP];
 static mut ARGS_LEN: usize = 0;
-
-/// Store `args` so the next module can read them via `args_get`.
-/// Accepts the raw space-joined argument string (everything after the module name).
-// pub fn set_args(args: &str) {
-//     unsafe {
-//         let bytes = args.as_bytes();
-//         let len = bytes.len().min(ARGS_CAP);
-//         ARGS_BUF[..len].copy_from_slice(&bytes[..len]);
-//         ARGS_LEN = len;
-//         crate::println!("[set_args] ARGS_LEN:{}", ARGS_LEN);
-//     }
-
-// }
 
 pub fn set_args(args: &str) {
     unsafe {
@@ -99,9 +205,9 @@ pub fn take_pending_sleep_ms() -> u32 {
 // ── Capacity limits ───────────────────────────────────────────────────────────
 
 /// Maximum WASM pages (64 KiB each) any module may request.
-pub const MAX_MEM_PAGES: u32  = 64;
+pub const MAX_MEM_PAGES: u32  = 512;
 /// Maximum simultaneously live instances.
-pub const MAX_INSTANCES: usize = 4;
+pub const MAX_INSTANCES: usize = 2;
 const PAGE_SIZE: usize = 65536;
 
 // ── Per-slot memory pool ──────────────────────────────────────────────────────
@@ -193,10 +299,10 @@ fn host_print(vstack: &mut [i64], vsp: &mut usize, mem: &mut [u8]) -> Result<(),
     let ptr = vstack[*vsp - 2] as usize;
     *vsp -= 2;
     let end = ptr.saturating_add(len).min(mem.len());
-    // Temporary debug: log ptr/len for small prints to diagnose JIT bug
-    // if len <= 4 && ptr >= 100 && ptr <= 120 {
-    //     crate::println!("[dbg] print(ptr={}, len={}) bytes={:?}", ptr, len, &mem[ptr..end]);
-    // }
+
+    // DEBUG: Always log the raw values
+    // crate::println!("[DEBUG] print called with ptr={}, len={}", ptr, len);
+
     if let Ok(s) = core::str::from_utf8(&mem[ptr..end]) {
         crate::print!("{}", s);
     }
@@ -213,8 +319,17 @@ fn host_print_int(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Resul
 }
 
 /// `yield()` — cooperatively surrender the CPU to the scheduler.
+///
+/// Switches from the task's private fiber stack to the engine stack.  The task
+/// resumes transparently when `resume_task` switches back.  Because the native
+/// call chain is frozen on the task stack, the JIT (and interpreter) see this
+/// as a normal host-function return — no `Err(Yielded)` propagation needed.
 fn host_yield(_vstack: &mut [i64], _vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
-    Err(InterpError::Yielded)
+    unsafe {
+        FIBER_DONE = false;
+        task_context_switch(&raw mut TASK_RSP[CURRENT_TASK_SLOT], ENGINE_RSP);
+    }
+    Ok(())
 }
 
 /// `sleep_ms(ms: i32)` — yield for at least `ms` milliseconds.
@@ -223,7 +338,11 @@ fn host_sleep_ms(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result
     let ms = vstack[*vsp - 1] as i32;
     *vsp -= 1;
     PENDING_SLEEP_MS.store(ms.max(0) as u32, Ordering::Relaxed);
-    Err(InterpError::Yielded)
+    unsafe {
+        FIBER_DONE = false;
+        task_context_switch(&raw mut TASK_RSP[CURRENT_TASK_SLOT], ENGINE_RSP);
+    }
+    Ok(())
 }
 
 /// `print_i64(n: i64)` — print a signed 64-bit integer followed by a newline.
@@ -272,6 +391,39 @@ fn host_wasm_opcount(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Re
     Ok(())
 }
 
+/// `jit_oob_count() → i64` — JIT OOB-trap fires since last module spawn.
+fn host_jit_oob_count(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
+    if *vsp >= STACK_DEPTH { return Err(InterpError::StackOverflow); }
+    #[cfg(feature = "kernel_jit")]
+    { vstack[*vsp] = unsafe { crate::jit::compile::JIT_OOB_COUNT as i64 }; }
+    #[cfg(not(feature = "kernel_jit"))]
+    { vstack[*vsp] = 0; }
+    *vsp += 1;
+    Ok(())
+}
+
+/// `jit_ci_count() → i64` — total call_indirect dispatches.
+fn host_jit_ci_count(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
+    if *vsp >= STACK_DEPTH { return Err(InterpError::StackOverflow); }
+    #[cfg(feature = "kernel_jit")]
+    { vstack[*vsp] = unsafe { crate::jit::compile::JIT_CALL_INDIRECT_COUNT as i64 }; }
+    #[cfg(not(feature = "kernel_jit"))]
+    { vstack[*vsp] = 0; }
+    *vsp += 1;
+    Ok(())
+}
+
+/// `jit_ci_no_jit_count() → i64` — call_indirect dispatches where callee wasn't JIT-compiled.
+fn host_jit_ci_no_jit_count(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
+    if *vsp >= STACK_DEPTH { return Err(InterpError::StackOverflow); }
+    #[cfg(feature = "kernel_jit")]
+    { vstack[*vsp] = unsafe { crate::jit::compile::JIT_CI_NO_JIT_COUNT as i64 }; }
+    #[cfg(not(feature = "kernel_jit"))]
+    { vstack[*vsp] = 0; }
+    *vsp += 1;
+    Ok(())
+}
+
 /// `exit(code: i32)` — terminate the module cleanly (treated as normal return).
 fn host_exit(_vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
     if *vsp < 1 { return Err(InterpError::StackUnderflow); }
@@ -279,26 +431,18 @@ fn host_exit(_vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<()
     Err(InterpError::Exited)
 }
 
-/// `read_char() → i32` — block until a printable key is pressed; returns its ASCII code.
-/// Returns 10 (newline) for Enter, -1 on unrecognised key.
+/// `read_char() → i32` — checks if a key is pressed; returns its ASCII code.
 fn host_read_char(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
     if *vsp >= STACK_DEPTH { return Err(InterpError::StackOverflow); }
-    use crate::drivers::keyboard::{next_key, Key};
-    let code: i32 = loop {
-        match next_key() {
-            Key::Char(c) => break c as i32,
-            Key::Enter   => break 10,
-            Key::Backspace | Key::Unknown => continue,
-            Key::ArrowLeft => continue,
-            Key::ArrowRight => continue,
-            Key::ArrowUp => continue,
-            Key::ArrowDown => continue,
-            Key::Delete => continue,
-            Key::Home => continue,
-            Key::End => continue,
-            Key::Tab => continue,
-        }
+    use crate::drivers::keyboard::{try_sc};
+
+    let code: i32 = if let Some(k) = try_sc() {
+        k.into()
+    } else {
+        0
     };
+
+
     vstack[*vsp] = code as i64;
     *vsp += 1;
     Ok(())
@@ -322,36 +466,38 @@ fn host_read_line(vstack: &mut [i64], vsp: &mut usize, mem: &mut [u8]) -> Result
         return Ok(());
     }
 
-    use crate::drivers::keyboard::{next_key, Key};
+    use crate::drivers::keyboard::{try_next_key, Key};
     let mut len = 0usize;
     loop {
-        match next_key() {
-            Key::Enter => {
-                crate::println!();
-                break;
-            }
-            Key::Backspace => {
-                if len > 0 {
-                    len -= 1;
-                    // Overwrite the last char on screen with a space.
-                    crate::print!("\x08 \x08");
+        if let Some(key) = try_next_key(){
+            match key {
+                Key::Enter => {
+                    crate::println!();
+                    break;
                 }
-            }
-            Key::Char(c) if (c as u32) < 128 => {
-                if len < cap {
-                    mem[ptr + len] = c as u8;
-                    len += 1;
-                    crate::print!("{}", c);
+                Key::Backspace => {
+                    if len > 0 {
+                        len -= 1;
+                        // Overwrite the last char on screen with a space.
+                        crate::print!("\x08 \x08");
+                    }
                 }
+                Key::Char(c) if (c as u32) < 128 => {
+                    if len < cap {
+                        mem[ptr + len] = c as u8;
+                        len += 1;
+                        crate::print!("{}", c);
+                    }
+                }
+                Key::ArrowLeft => {},
+                Key::ArrowRight => {},
+                Key::ArrowUp => {},
+                Key::ArrowDown => {},
+                Key::Delete => {},
+                Key::Home => {},
+                Key::End => {},
+                _ => {}
             }
-            Key::ArrowLeft => {},
-            Key::ArrowRight => {},
-            Key::ArrowUp => {},
-            Key::ArrowDown => {},
-            Key::Delete => {},
-            Key::Home => {},
-            Key::End => {},
-            _ => {}
         }
     }
 
@@ -375,18 +521,53 @@ fn host_fs_read(vstack: &mut [i64], vsp: &mut usize, mem: &mut [u8]) -> Result<(
     let result: i64 = 'done: {
         // Validate name slice.
         let name_end = name_ptr.saturating_add(name_len);
-        if name_end > mem.len() { break 'done -1; }
+        if name_end > mem.len() {
+            crate::println!("[fs_read] name OOB: name_ptr={} name_len={} name_end={} mem_len={}", name_ptr, name_len, name_end, mem.len());
+            break 'done -1;
+        }
         let name = match core::str::from_utf8(&mem[name_ptr..name_end]) {
-            Ok(s) => s, Err(_) => break 'done -1,
+            Ok(s) => s,
+            Err(_) => { crate::println!("[fs_read] name not utf8"); break 'done -1; }
         };
         // Look up the file.
         let data = match crate::fs::find_file(name) {
-            Some(d) => d, None => break 'done -1,
+            Some(d) => d,
+            None => { crate::println!("[fs_read] file not found: '{}'", name); break 'done -1; }
         };
-        // Validate destination buffer.
+        // Validate destination buffer fits within physically-allocated memory.
+        // SLOT_MEM is statically allocated to MAX_MEM_PAGES * PAGE_SIZE bytes per
+        // slot, so buf_end up to that limit is always backed by real memory even
+        // when JIT_MEM_LEN/current_pages is smaller.  Some userland allocators
+        // (notably wee_alloc with large allocations) hand out pointers past the
+        // current memory.size after only a partial memory.grow; auto-extend the
+        // visible WASM memory to cover the buffer rather than failing the read.
         let buf_end = buf_ptr.saturating_add(buf_cap);
-        if buf_end > mem.len() || data.len() > buf_cap { break 'done -1; }
-        mem[buf_ptr..buf_ptr + data.len()].copy_from_slice(data);
+        let max_bytes = MAX_MEM_PAGES as usize * PAGE_SIZE;
+        if buf_end > max_bytes || data.len() > buf_cap {
+            crate::println!("[fs_read] buf OOB or size mismatch: buf_ptr={} buf_cap={} buf_end={} max_bytes={} data_len={}", buf_ptr, buf_cap, buf_end, max_bytes, data.len());
+            break 'done -1;
+        }
+        if buf_end > mem.len() {
+            // Grow the WASM-visible memory to cover the buffer.  Physical
+            // memory is already allocated, so we just bump the bookkeeping.
+            let needed_pages = buf_end.div_ceil(PAGE_SIZE);
+            let new_mem_len  = needed_pages * PAGE_SIZE;
+            #[cfg(feature = "kernel_jit")]
+            unsafe {
+                if (needed_pages as u64) > crate::jit::compile::JIT_CURRENT_PAGES {
+                    crate::jit::compile::JIT_CURRENT_PAGES = needed_pages as u64;
+                    crate::jit::compile::JIT_MEM_LEN       = new_mem_len;
+                }
+            }
+            // Use a raw pointer to write past mem.len(); the underlying SLOT_MEM
+            // backs the full max range and the bookkeeping above is now in sync.
+            let base = mem.as_mut_ptr();
+            unsafe {
+                core::ptr::copy_nonoverlapping(data.as_ptr(), base.add(buf_ptr), data.len());
+            }
+        } else {
+            mem[buf_ptr..buf_ptr + data.len()].copy_from_slice(data);
+        }
         data.len() as i64
     };
 
@@ -526,41 +707,14 @@ fn host_fb_blit(vstack: &mut [i64], vsp: &mut usize, mem: &mut [u8]) -> Result<(
     
     let pixel_count = width.saturating_mul(height);
     let byte_count  = pixel_count.saturating_mul(4);
-    if ptr.saturating_add(byte_count) > mem.len() { return Ok(()); }
-    // Reinterpret the WASM byte slice as a &[u32] (little-endian, 4-byte aligned).
-    // WASM linear memory is always aligned to at least 4 bytes at ptr==0, and
-    // our buffer is Vec<u32> so ptr is 4-byte aligned.
-    let pixels: &[u32] = unsafe {
-        core::slice::from_raw_parts(mem.as_ptr().add(ptr) as *const u32, pixel_count)
+    let end = match ptr.checked_add(byte_count) {
+        Some(e) if e <= mem.len() => e,
+        _ => return Ok(()),
     };
-    // Debug: count non-zero pixels in full frame, sample corners
-    let nonzero_total = pixels.iter().filter(|&&p| p != 0).count();
-    let s0 = pixels.get(0).copied().unwrap_or(0);
-    let s1 = pixels.get(pixel_count / 4).copied().unwrap_or(0);
-    let s2 = pixels.get(pixel_count / 2).copied().unwrap_or(0);
-    let s3 = pixels.get(pixel_count - 1).copied().unwrap_or(0);
-    crate::println!("[fb_blit] ptr=0x{:x} {}x{} nonzero={}/{} samples=[{:08x},{:08x},{:08x},{:08x}]",
-        ptr, width, height, nonzero_total, pixel_count, s0, s1, s2, s3);
-    // Scan 64 KB before and after the buffer for any non-zero u32
-    let scan_start = ptr.saturating_sub(65536);
-    let scan_end   = (ptr + byte_count + 65536).min(mem.len()).saturating_sub(3);
-    let mut first_nz_off: Option<(isize, u32)> = None;
-    let mut nz_count = 0usize;
-    let mut i = scan_start;
-    while i < scan_end {
-        let v = u32::from_le_bytes([mem[i], mem[i+1], mem[i+2], mem[i+3]]);
-        if v != 0 {
-            if first_nz_off.is_none() { first_nz_off = Some((i as isize - ptr as isize, v)); }
-            nz_count += 1;
-        }
-        i += 4;
-    }
-    if let Some((off, val)) = first_nz_off {
-        crate::println!("[fb_blit] first nonzero in scan: ptr{:+} = 0x{:08x}, total_nz_u32={}", off, val, nz_count);
-    } else {
-        crate::println!("[fb_blit] scan ±64KB: all zero (nz=0)");
-    }
-    crate::vga::blit_rgb32(pixels, width, height);
+    // Pass the raw byte slice — blit_rgb32 reads pixels via unaligned byte
+    // accesses, so neither the WASM offset nor the host backing buffer need
+    // any particular alignment.
+    crate::vga::blit_rgb32(&mem[ptr..end], width, height);
     Ok(())
 }
 
@@ -831,10 +985,13 @@ pub fn init_host_fns() {
     register_host("env", "print_i64",  host_print_i64);
     register_host("env", "print_char", host_print_char);
     register_host("env", "print_hex",  host_print_hex);
-    register_host("env", "yield",      host_yield);
-    register_host("env", "sleep_ms",   host_sleep_ms);
+    register_host("env", "yield",    host_yield);
+    register_host("env", "sleep_ms", host_sleep_ms);
     register_host("env", "uptime_ms",   host_uptime_ms);
-    register_host("env", "wasm_opcount", host_wasm_opcount);
+    register_host("env", "wasm_opcount",   host_wasm_opcount);
+    register_host("env", "jit_oob_count",        host_jit_oob_count);
+    register_host("env", "jit_ci_count",          host_jit_ci_count);
+    register_host("env", "jit_ci_no_jit_count",   host_jit_ci_no_jit_count);
     register_host("env", "exit",       host_exit);
     register_host("env", "read_char",  host_read_char);
     register_host("env", "read_line",  host_read_line);
@@ -1101,8 +1258,10 @@ pub fn spawn(name: &str, bytes: &'static [u8]) -> Result<usize, RunError> {
     if let Some(sec) = module.import_section {
         for_each_func_import(sec, &mut |module_name, func_name| {
             if idx < MAX_FUNCS {
-                host_fns[idx] = lookup_host(module_name, func_name);
-                if host_fns[idx].is_none() { missing = true; }
+                match lookup_host(module_name, func_name) {
+                    Some(fp) => { host_fns[idx] = Some(fp); }
+                    None     => { missing = true; }
+                }
                 idx += 1;
             }
         });
@@ -1121,6 +1280,8 @@ pub fn spawn(name: &str, bytes: &'static [u8]) -> Result<usize, RunError> {
     // JIT-compile all function bodies that the compiler supports.
     // Functions that fall back to the interpreter are silently skipped.
     interp.compile_jit();
+    #[cfg(feature = "kernel_jit")]
+    crate::jit::compile::print_jit_reject_stats();
 
     // Write instance into the pool slot.
     unsafe {
@@ -1168,6 +1329,7 @@ pub fn for_each_instance<F: FnMut(usize, &str, usize)>(mut f: F) {
 // ── Task execution helpers ────────────────────────────────────────────────────
 
 /// Outcome of a single execution step for a cooperative task.
+#[allow(dead_code)]
 pub enum TaskResult {
     /// The entry function returned normally; holds the top-of-stack value
     /// (the function's return value), if any.
@@ -1182,47 +1344,73 @@ pub enum TaskResult {
 /// Pushes `args` onto the value stack before calling.  Returns
 /// [`TaskResult::Yielded`] if the module calls `env.yield` or `env.sleep_ms`
 /// before returning; call [`resume_task`] to continue from where it stopped.
+///
+/// Execution runs on the task's dedicated fiber stack so that JIT call chains
+/// are preserved intact across yield/resume cycles.
 pub fn start_task(handle: usize, entry: &str, args: &[i32]) -> Result<TaskResult, RunError> {
     if handle >= MAX_INSTANCES { return Err(RunError::EntryNotFound); }
-    let inst = unsafe {
+    unsafe {
         if !POOL[handle].active { return Err(RunError::EntryNotFound); }
-        POOL[handle].inst.assume_init_mut()
-    };
-    let module   = load(inst.bytes).map_err(RunError::Load)?;
+    }
+
+    let bytes = unsafe { POOL[handle].inst.assume_init_ref().bytes };
+    let module   = load(bytes).map_err(RunError::Load)?;
     let func_idx = find_export(&module, entry)
         .ok_or(RunError::EntryNotFound)? as usize;
 
-    inst.interp.reset_for_call();
-    for &arg in args {
-        if inst.interp.vsp >= STACK_DEPTH {
-            return Err(RunError::Interp(InterpError::StackOverflow));
+    {
+        let inst = unsafe { POOL[handle].inst.assume_init_mut() };
+        inst.interp.reset_for_call();
+        for &arg in args {
+            if inst.interp.vsp >= STACK_DEPTH {
+                return Err(RunError::Interp(InterpError::StackOverflow));
+            }
+            inst.interp.vstack[inst.interp.vsp] = arg as i64;
+            inst.interp.vsp += 1;
         }
-        inst.interp.vstack[inst.interp.vsp] = arg as i64;
-        inst.interp.vsp += 1;
     }
-    match inst.interp.call(func_idx) {
-        Ok(())                             => Ok(TaskResult::Completed(inst.interp.top())),
-        Err(InterpError::Yielded)          => Ok(TaskResult::Yielded),
-        Err(InterpError::Exited)           => Ok(TaskResult::Completed(None)),
-        Err(e)                             => Err(RunError::Interp(e)),
+
+    unsafe {
+        CURRENT_TASK_SLOT = handle;
+        PENDING_FUNC_IDX  = func_idx;
+        FIBER_DONE        = false;
+
+        // Set up a fresh fiber stack.  The layout (growing downward from
+        // stack_top = 16n) after the context switch pops 6 saved-regs + ret:
+        //   RSP = stack_top - 8   (16n - 8, correct System V entry alignment)
+        //   Execution jumps to task_first_entry.
+        let base      = TASK_STACKS[handle].0.as_mut_ptr();
+        let stack_top = ((base as usize + TASK_STACK_SIZE) & !15) as *mut usize;
+        // Slot layout (8 bytes each, index from stack_top downward):
+        //   [-1]: unused padding   [-2]: task_first_entry (ret addr)
+        //   [-3..=-8]: 0 (r15..rbp callee-saved regs)
+        // Initial TASK_RSP points at the r15 slot (index -8, i.e. -64 bytes).
+        let rsp_init = stack_top.sub(8); // points at r15 slot
+        // Zero the 6 callee-saved slots.
+        core::ptr::write_bytes(rsp_init as *mut u8, 0, 48);
+        // Write task_first_entry as the return address (slot -2 from stack_top).
+        *stack_top.sub(2) = task_first_entry as *const () as usize;
+        TASK_RSP[handle] = rsp_init as usize;
+
+        // Switch to the task fiber.  Returns when the task yields or completes.
+        task_context_switch(&raw mut ENGINE_RSP, TASK_RSP[handle]);
+
+        fiber_outcome()
     }
 }
 
 /// Continue a suspended task from the exact point it yielded.
 ///
-/// The interpreter's frame/value/control stacks are preserved between
-/// calls — no re-parsing or re-initialisation is needed.
+/// The task's fiber stack is restored, resuming execution transparently inside
+/// the yield call that originally suspended it.
 pub fn resume_task(handle: usize) -> Result<TaskResult, RunError> {
     if handle >= MAX_INSTANCES { return Err(RunError::EntryNotFound); }
-    let inst = unsafe {
+    unsafe {
         if !POOL[handle].active { return Err(RunError::EntryNotFound); }
-        POOL[handle].inst.assume_init_mut()
-    };
-    match inst.interp.resume() {
-        Ok(())                             => Ok(TaskResult::Completed(inst.interp.top())),
-        Err(InterpError::Yielded)          => Ok(TaskResult::Yielded),
-        Err(InterpError::Exited)           => Ok(TaskResult::Completed(None)),
-        Err(e)                             => Err(RunError::Interp(e)),
+        CURRENT_TASK_SLOT = handle;
+        FIBER_DONE        = false;
+        task_context_switch(&raw mut ENGINE_RSP, TASK_RSP[handle]);
+        fiber_outcome()
     }
 }
 
@@ -1235,6 +1423,7 @@ pub fn resume_task(handle: usize) -> Result<TaskResult, RunError> {
 /// short synchronous invocations from the shell (`run` command); long-running
 /// or truly concurrent modules should use [`spawn`] + [`start_task`] +
 /// [`task`](crate::wasm::task) instead.
+#[allow(dead_code)]
 pub fn run(bytes: &'static [u8], entry: &str, args: &[i32]) -> Result<Option<i64>, RunError> {
     let handle = spawn("", bytes)?;
     let mut result = start_task(handle, entry, args);

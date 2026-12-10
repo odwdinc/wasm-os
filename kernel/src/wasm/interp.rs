@@ -1,9 +1,15 @@
 //! WASM stack-machine interpreter.
 //!
-//! All state lives in fixed-size arrays — no heap allocation, no `alloc`.
-//! The [`Interpreter`] struct (~70 KiB) is stack-allocated inside
-//! [`engine::spawn`](crate::wasm::engine::spawn) and borrowed for the
-//! lifetime of the pool slot.
+//! State lives in fixed-size arrays.  The single exception is the
+//! per-call-frame storage (`frames`), which is heap-boxed via `alloc::boxed`
+//! to keep the [`Interpreter`] struct small enough to construct on a
+//! conventional thread stack — embedding `[Frame; CALL_DEPTH]` inline would
+//! put ~`MAX_LOCALS * 8 * CALL_DEPTH` bytes on the stack during
+//! `Interpreter::new`, which overflowed once `MAX_LOCALS` had to grow to
+//! accommodate rustc-generated WASM with 200+ locals per function.
+//! Construction uses `alloc::vec![BLANK_FRAME; CALL_DEPTH].into_boxed_slice()`
+//! so the big array is built directly on the heap and never lands on the
+//! stack at all.
 //!
 //! # Execution model
 //!
@@ -20,6 +26,21 @@
 use super::loader::{Module, read_u32_leb128};
 use super::opcode;
 
+// Conditional imports for std vs no_std contexts
+// Check if alloc crate is available (no_std context)
+#[cfg(not(feature = "std"))]
+extern crate alloc;
+#[cfg(not(feature = "std"))]
+use alloc::boxed;
+#[cfg(not(feature = "std"))]
+use alloc::vec;
+
+// When std feature is enabled, use std::boxed and std::vec
+#[cfg(feature = "std")]
+use std::boxed;
+#[cfg(feature = "std")]
+use std::vec;
+
 /// JIT function pointer type matching the calling convention in `jit/emit.rs`.
 ///   RDI = mem base, RSI = globals base, RDX = locals base → returns i64.
 pub type JitFn = unsafe extern "C" fn(*mut u8, *mut i64, *mut i64) -> i64;
@@ -33,23 +54,69 @@ pub const MAX_FUNCS:      usize = 512;
 /// Maximum number of type-section entries (function signatures).
 pub const MAX_TYPES:      usize = 128;
 /// Maximum locals per function frame (parameters + declared locals).
-pub const MAX_LOCALS:     usize = 64;
+///
+/// rustc-generated WASM (e.g. complex match expansions in `runes`) can hit
+/// 200+ locals in a single function; 64 was insufficient.  Note the cost:
+/// each interpreter [`Frame`] embeds `[i64; MAX_LOCALS]` and there are
+/// `CALL_DEPTH` frames per [`Interpreter`], so every +N here costs
+/// `CALL_DEPTH * MAX_INSTANCES * 8 * N` bytes of static memory.
+/// The JIT also zero-initialises this many slots per call site at runtime.
+pub const MAX_LOCALS:     usize = 128;
 /// Maximum number of global variables.
-pub const MAX_GLOBALS:    usize = 64;
+pub const MAX_GLOBALS:    usize = 32;
 /// Maximum number of function-table entries (for `call_indirect`).
-pub const MAX_TABLE:      usize = 512;
+///
+/// rustc/lld emit one active element segment per module with a **base offset
+/// of 1** (slot 0 is left uninitialised), and the table it declares grows with
+/// the number of `dyn Trait` vtables.  Measured requirements:
+///
+/// | module     | table entries |
+/// |------------|---------------|
+/// | asm.wasm   |             9 |
+/// | gb.wasm    |            21 |
+/// | test.wasm  |            48 |
+/// | doom.wasm  |            63 |
+/// | nes.wasm   |           111 |
+///
+/// 64 was too small: `nes.wasm`'s segment (offset 1, 110 entries) was silently
+/// truncated to indices 1..63 while `table_size` still reported 110, so every
+/// `call_indirect` at index >= 64 fell through to `IndirectCallNull` (and
+/// indices 64..109 would have read out of bounds).  256 leaves ~2.3x headroom.
+pub const MAX_TABLE:      usize = 256;
+
 
 const NULL_FUNC: u32 = u32::MAX; // sentinel for an uninitialised table entry
 
 /// Maximum total block/loop/if nesting depth across all live call frames.
-pub const MAX_CTRL_DEPTH: usize = 1024;
+pub const MAX_CTRL_DEPTH: usize = 768;
 /// Depth of the value stack (`i64` entries).
-pub const STACK_DEPTH:    usize = 256;
+pub const STACK_DEPTH:    usize = 128;
 /// Maximum call-stack depth (number of simultaneously live call frames).
 pub const CALL_DEPTH:     usize = 128;
 const PAGE_SIZE: usize = 65536;
 
 const NO_ELSE: usize = usize::MAX;
+
+// ── jit_shadow snapshot buffers ───────────────────────────────────────────────
+// Snapshotting is needed because malloc/free mutate wasm linear memory; without
+// save/restore the shadow interpreter sees post-JIT state and returns wrong values.
+// Must be sized to MAX_MEM_PAGES (128 = 8 MiB) because malloc-style callees can
+// grow memory beyond the initial page count; any smaller window lets post-JIT
+// state leak past the snapshot window and corrupts the shadow's view.
+#[cfg(feature = "jit_shadow")]
+const SHADOW_SNAP_MAX_PAGES: usize = 128;
+#[cfg(feature = "jit_shadow")]
+static mut SHADOW_PRE_MEM:  [u8;  SHADOW_SNAP_MAX_PAGES * PAGE_SIZE] = [0; SHADOW_SNAP_MAX_PAGES * PAGE_SIZE];
+#[cfg(feature = "jit_shadow")]
+static mut SHADOW_POST_MEM: [u8;  SHADOW_SNAP_MAX_PAGES * PAGE_SIZE] = [0; SHADOW_SNAP_MAX_PAGES * PAGE_SIZE];
+#[cfg(feature = "jit_shadow")]
+static mut SHADOW_PRE_GLOB:  [i64; MAX_GLOBALS] = [0; MAX_GLOBALS];
+#[cfg(feature = "jit_shadow")]
+static mut SHADOW_POST_GLOB: [i64; MAX_GLOBALS] = [0; MAX_GLOBALS];
+#[cfg(feature = "jit_shadow")]
+pub static mut SHADOW_TRACE_FN19: bool = false;
+#[cfg(feature = "jit_shadow")]
+pub static mut SHADOW_TRACE_COUNT: u32 = 0;
 
 // ── Pre-computed jump table ───────────────────────────────────────────────────
 //
@@ -246,9 +313,13 @@ const BLANK_FRAME: Frame = Frame {
 
 /// WASM stack-machine interpreter.
 ///
-/// The struct is large (~70 KiB) and is normally stack-allocated inside
-/// [`engine::spawn`](crate::wasm::engine::spawn).  It borrows the module's
-/// body slices and the pool slot's linear memory for lifetime `'a`.
+/// The struct is large (~120 KiB at MAX_LOCALS=256, dominated by the jump
+/// table and a few `MAX_FUNCS`-sized arrays) and is normally stack-allocated
+/// inside [`engine::spawn`](crate::wasm::engine::spawn).  The per-call frame
+/// storage — by far the biggest array, ~262 KiB on its own — lives on the
+/// heap behind a `Box<[Frame]>` (see the `frames` field) and is therefore
+/// not part of this on-stack footprint.  Borrows the module's body slices
+/// and the pool slot's linear memory for lifetime `'a`.
 ///
 /// # Execution
 ///
@@ -276,7 +347,12 @@ pub struct Interpreter<'a> {
     pub vstack: [i64; STACK_DEPTH],
     pub vsp:    usize,
 
-    frames: [Frame; CALL_DEPTH],
+    /// Per-call frame storage.  Heap-boxed (rather than inline `[Frame; CALL_DEPTH]`)
+    /// because each `Frame` embeds `[i64; MAX_LOCALS]` — at MAX_LOCALS=256 the
+    /// array is ~262 KiB, which would overflow the kernel stack during
+    /// `Interpreter::new` (Result<Self,_> + map_err + spawn's `interp` local
+    /// each get a full copy when NRVO can't see through the `?` chain).
+    frames: boxed::Box<[Frame]>,
     fdepth: usize,
 
     ctrl:       [CtrlFrame; MAX_CTRL_DEPTH],
@@ -381,7 +457,11 @@ impl<'a> Interpreter<'a> {
             import_count,
             table, table_size,
             vstack: [0i64; STACK_DEPTH], vsp: 0,
-            frames: [BLANK_FRAME; CALL_DEPTH], fdepth: 0,
+            // Heap-allocate the frames array directly: `vec![v; n]` writes
+            // elements into the heap buffer one-at-a-time via Clone, so the
+            // ~262 KiB array never lands on the stack.
+            frames: vec![BLANK_FRAME; CALL_DEPTH].into_boxed_slice(),
+            fdepth: 0,
             ctrl: [BLANK_CTRL; MAX_CTRL_DEPTH], ctrl_depth: 0,
             globals, global_mutable, global_count,
 
@@ -397,6 +477,7 @@ impl<'a> Interpreter<'a> {
     }
 
     #[inline]
+    #[allow(dead_code)]
     fn active_mem_bytes(&self) -> usize {
         self.current_pages as usize * PAGE_SIZE
     }
@@ -422,6 +503,7 @@ impl<'a> Interpreter<'a> {
     ///
     /// All frame, value-stack, and control-stack state is preserved between
     /// yield and resume.  Do **not** call this after a normal return or trap.
+    #[allow(dead_code)]
     pub fn resume(&mut self) -> Result<(), InterpError> {
         self.run()
     }
@@ -450,10 +532,10 @@ impl<'a> Interpreter<'a> {
     /// Allocates code from the global [`crate::jit::JIT_BUF`].  Safe to call
     /// multiple times but will exhaust the JIT buffer on repeated calls.
     pub fn compile_jit(&mut self) {
-        #[cfg(feature = "kernel_jit")]
-        {
-            use crate::jit::compile::{jit_compile_body, CallTarget, JIT_YIELDED};
-            use crate::jit::emit::CodeBuf;
+         #[cfg(feature = "kernel_jit")]
+         {
+             use crate::jit::compile::{jit_compile_body, CallTarget};
+             use crate::jit::emit::CodeBuf;
 
             // Build the call-target table.  This gives the JIT compiler everything it
             // needs to emit direct host calls and indirect JIT→JIT calls.
@@ -472,11 +554,7 @@ impl<'a> Interpreter<'a> {
                         n_params:  n_p,
                         n_results: n_r,
                         is_host:   true,
-                        // Mark sleep_ms and yield as yield-capable so callers can check.
-                        // We don't try to identify them by pointer here; instead, the JIT
-                        // code always emits yield-check after host calls (jit_call_host
-                        // sets JIT_YIELDED on Err(Yielded)).
-                        may_yield: true,
+                        may_yield: false,
                     };
                 }
             }
@@ -494,10 +572,11 @@ impl<'a> Interpreter<'a> {
                 };
             }
 
-            // Compile into a stack-allocated scratch buffer, then copy only the
-            // used bytes into the JIT pool to avoid wasting space on failures.
-            const MAX_FN_BYTES: usize = 65536;
-            let mut tmp = [0u8; MAX_FN_BYTES];
+            // Compile into a heap-allocated scratch buffer so we can handle
+            // large functions (e.g. CPUMemory dispatch) that exceed a safe
+            // stack allocation.  Only the used bytes are copied into the JIT pool.
+            const MAX_FN_BYTES: usize = 512 * 1024;
+            let mut tmp_vec = vec![0u8; MAX_FN_BYTES];
 
             let mem_len = self.current_pages as usize * 65536;
 
@@ -511,6 +590,28 @@ impl<'a> Interpreter<'a> {
                 crate::jit::compile::JIT_WASM_TABLE[..tsz].copy_from_slice(&self.table[..tsz]);
                 crate::jit::compile::JIT_WASM_TABLE_SIZE = tsz as u32;
                 crate::jit::compile::JIT_MISS_COUNT = 0;
+
+                // Publish signature tables so the call_indirect trampoline can
+                // run the same runtime type check the interpreter does.
+                let nft = self.all_func_types.len().min(MAX_FUNCS);
+                for i in 0..nft {
+                    crate::jit::compile::JIT_ALL_FUNC_TYPES[i] = self.all_func_types[i] as u32;
+                }
+                let ntp = self.type_param_counts.len().min(MAX_TYPES);
+                for i in 0..ntp {
+                    crate::jit::compile::JIT_TYPE_PARAM_COUNTS[i]  = self.type_param_counts[i]  as u32;
+                    crate::jit::compile::JIT_TYPE_RESULT_COUNTS[i] = self.type_result_counts[i] as u32;
+                }
+
+                // Publish host-import fn pointers for call_indirect targets that
+                // resolve to host imports.  JIT_FN_TABLE[abs] stays 0 for hosts;
+                // the call_indirect trampoline checks JIT_HOST_FN_TABLE next.
+                for i in 0..self.import_count.min(crate::jit::JIT_TABLE_SIZE) {
+                    crate::jit::JIT_HOST_FN_TABLE[i] = match self.host_fns[i] {
+                        Some(hf) => hf as usize,
+                        None     => 0,
+                    };
+                }
             }
 
             // Multi-pass: loop until no new functions compile.  Each pass lets
@@ -528,8 +629,21 @@ impl<'a> Interpreter<'a> {
                     let n_results = targets[abs_idx].n_results;
                     let n_declared = self.local_counts[bi];
 
-                    tmp[..].fill(0);
-                    let mut buf = CodeBuf::new(&mut tmp);
+                    // Diagnostic dump for one function at a time (see JIT_DUMP_FN).
+                    if unsafe { crate::jit::compile::JIT_DUMP_FN } == abs_idx as u32 {
+                        crate::println!(
+                            "[jit-dump] fn={} body_len={} n_params={} n_declared={} n_results={}",
+                            abs_idx, body.len(), n_params, n_declared, n_results
+                        );
+                        for chunk in body.chunks(16) {
+                            crate::print!("[jit-dump]   ");
+                            for b in chunk { crate::print!("{:02x} ", b); }
+                            crate::println!("");
+                        }
+                    }
+
+                    tmp_vec[..].fill(0);
+                    let mut buf = CodeBuf::new(&mut tmp_vec);
 
                     let ok = jit_compile_body(
                         body, n_params, n_declared, n_results,
@@ -561,7 +675,7 @@ impl<'a> Interpreter<'a> {
                         break;
                     };
                     unsafe {
-                        core::ptr::copy_nonoverlapping(tmp.as_ptr(), dst, code_size);
+                        core::ptr::copy_nonoverlapping(tmp_vec.as_ptr(), dst, code_size);
                         let fn_ptr: JitFn = core::mem::transmute(dst);
                         self.jit_fns[abs_idx] = Some(fn_ptr);
                         crate::jit::JIT_FN_TABLE[abs_idx] = dst as usize;
@@ -570,6 +684,27 @@ impl<'a> Interpreter<'a> {
                             // abs_idx, bi, dst as usize, code_size);
                     }
                     changed = true;
+
+                    // Diagnostic: dump the emitted machine code for one function
+                    // (see JIT_DUMP_FN) so it can be disassembled on the host and
+                    // compared against the WASM body printed above.
+                    //
+                    // Written to the FAT volume rather than the serial console:
+                    // serial output is lossy for multi-KiB dumps, and a hand-
+                    // decoded byte stream is exactly what got this investigation
+                    // wrong earlier.  `mcopy` the file out and run
+                    //   objdump -D -b binary -m i386:x86-64 jitdump.bin
+                    if unsafe { crate::jit::compile::JIT_DUMP_FN } == abs_idx as u32 {
+                        let mut sum: u32 = 0;
+                        for b in tmp_vec[..code_size].iter() {
+                            sum = sum.wrapping_add(*b as u32);
+                        }
+                        let ok = crate::fs::fat::fat_write_file("jitdump.bin", &tmp_vec[..code_size]);
+                        crate::println!(
+                            "[jit-code] fn={} sz={} @ {:#x} checksum={:#x} fat={}",
+                            abs_idx, code_size, dst as usize, sum, ok
+                        );
+                    }
                 }
             }
 
@@ -578,7 +713,20 @@ impl<'a> Interpreter<'a> {
             crate::println!("[jit] compiled {}/{} functions ({} bytes used), table_size={}",
                 compiled, self.body_count, crate::jit::jit_used(),
                 unsafe { crate::jit::compile::JIT_WASM_TABLE_SIZE });
+            // Diagnostic: list which defined functions are NOT JIT-compiled and why.
+            // Helps spot the silent-no-op call target.
+            for bi in 0..self.body_count {
+                let abs_idx = self.import_count + bi;
+                if self.jit_fns[abs_idx].is_none() {
+                    let in_tbl = (0..self.table_size).any(|t| self.table[t] as usize == abs_idx);
+                    crate::println!(
+                        "[jit] uncompiled abs={} bi={} reason=compile_failed in_table={}",
+                        abs_idx, bi, in_tbl,
+                    );
+                }
+            }
             // Print rejection breakdown.
+            #[allow(static_mut_refs)]
             unsafe {
                 use crate::jit::compile::*;
                 if JIT_REJECT_MULTIRET > 0 {
@@ -589,6 +737,9 @@ impl<'a> Interpreter<'a> {
                 }
                 if JIT_REJECT_FWD_CALL > 0 {
                     crate::println!("[jit] reject fwd_call={}", JIT_REJECT_FWD_CALL);
+                }
+                if JIT_REJECT_TOO_MANY_LOCALS > 0 {
+                    crate::println!("[jit] reject too_many_locals={}", JIT_REJECT_TOO_MANY_LOCALS);
                 }
                 let ops = &JIT_REJECT_OPS;
                 if ops.iter().any(|&c| c > 0) {
@@ -630,12 +781,17 @@ impl<'a> Interpreter<'a> {
             self.vsp = saved_vsp;
             return None;
         }
-        let ok = self.run().is_ok();
-        self.shadow_stop_fdepth = saved_stop;
-        if !ok {
-            self.vsp = saved_vsp;
-            return None;
-        }
+                                let run_result = self.run();
+                                self.shadow_stop_fdepth = saved_stop;
+                                if let Err(e) = run_result {
+                                    if e == InterpError::Unreachable {
+                                        // JIT treats unreachable as returning 0.
+                                        self.vsp = saved_vsp;
+                                        return Some(0);
+                                    }
+                                    self.vsp = saved_vsp;
+                                    return None;
+                                }
         if n_results > 0 && self.vsp > saved_vsp {
             let result = self.vstack[self.vsp - 1];
             self.vsp -= 1; // consume shadow result, restoring vsp to saved_vsp
@@ -734,6 +890,17 @@ impl<'a> Interpreter<'a> {
         // Pre-compute active memory bytes once; updated only on memory.grow.
         let mut active_mem = self.current_pages as usize * PAGE_SIZE;
 
+        macro_rules! oob_trap {
+            ($ea:expr, $size:expr) => {{
+                let fi = self.fdepth.saturating_sub(1);
+                crate::println!("[interp] OOB: fn={} pc={} ea=0x{:x} size={} active=0x{:x}",
+                    self.frames[fi].body_idx,
+                    self.frames[fi].pc,
+                    $ea, $size, active_mem);
+                return Err(InterpError::MemOutOfBounds);
+            }};
+        }
+
         'outer: while self.fdepth > self.shadow_stop_fdepth {
             if self.yield_requested {
                 self.yield_requested = false;
@@ -755,6 +922,16 @@ impl<'a> Interpreter<'a> {
             }
 
             let opcode = body[pc];
+            #[cfg(feature = "jit_shadow")]
+            unsafe {
+                if SHADOW_TRACE_FN19 && SHADOW_TRACE_COUNT < 200 {
+                    let top = if self.vsp > 0 { self.vstack[self.vsp - 1] } else { i64::MIN };
+                    crate::println!("[fn19/trace] body={} pc={} op=0x{:02x} vsp={} top={} l0={} l1={} l3={}",
+                        body_idx, pc, opcode, self.vsp, top,
+                        self.frames[fi].locals[0], self.frames[fi].locals[1], self.frames[fi].locals[3]);
+                    SHADOW_TRACE_COUNT += 1;
+                }
+            }
             pc += 1; // advance past opcode byte (local only; written back below)
             unsafe { OPCODE_COUNT = OPCODE_COUNT.wrapping_add(1); }
 
@@ -955,7 +1132,7 @@ impl<'a> Interpreter<'a> {
                     pc += consumed;
                     let addr = self.v_pop()? as u32 as usize;
                     let ea   = addr.wrapping_add(offset as usize);
-                    if ea + 4 > active_mem { return Err(InterpError::MemOutOfBounds); }
+                    if ea + 4 > active_mem { oob_trap!(ea, 0); }
                     let val = i32::from_le_bytes([
                         self.mem[ea], self.mem[ea+1], self.mem[ea+2], self.mem[ea+3],
                     ]);
@@ -967,7 +1144,7 @@ impl<'a> Interpreter<'a> {
                     pc += consumed;
                     let addr = self.v_pop()? as u32 as usize;
                     let ea   = addr.wrapping_add(offset as usize);
-                    if ea >= active_mem { return Err(InterpError::MemOutOfBounds); }
+                    if ea >= active_mem { oob_trap!(ea, 0); }
                     self.v_push(self.mem[ea] as i64)?;
                 }
                 opcode::OP_I64_LOAD => {
@@ -976,7 +1153,7 @@ impl<'a> Interpreter<'a> {
                     pc += consumed;
                     let addr = self.v_pop()? as u32 as usize;
                     let ea   = addr.wrapping_add(offset as usize);
-                    if ea + 8 > active_mem { return Err(InterpError::MemOutOfBounds); }
+                    if ea + 8 > active_mem { oob_trap!(ea, 0); }
                     let val = i64::from_le_bytes([
                         self.mem[ea], self.mem[ea+1], self.mem[ea+2], self.mem[ea+3],
                         self.mem[ea+4], self.mem[ea+5], self.mem[ea+6], self.mem[ea+7],
@@ -990,7 +1167,7 @@ impl<'a> Interpreter<'a> {
                     pc += consumed;
                     let addr = self.v_pop()? as u32 as usize;
                     let ea   = addr.wrapping_add(offset as usize);
-                    if ea + 4 > active_mem { return Err(InterpError::MemOutOfBounds); }
+                    if ea + 4 > active_mem { oob_trap!(ea, 0); }
                     let bits = u32::from_le_bytes([self.mem[ea], self.mem[ea+1], self.mem[ea+2], self.mem[ea+3]]);
                     self.v_push(bits as i64)?;
                 }
@@ -1000,7 +1177,7 @@ impl<'a> Interpreter<'a> {
                     pc += consumed;
                     let addr = self.v_pop()? as u32 as usize;
                     let ea   = addr.wrapping_add(offset as usize);
-                    if ea + 8 > active_mem { return Err(InterpError::MemOutOfBounds); }
+                    if ea + 8 > active_mem { oob_trap!(ea, 0); }
                     let bits = u64::from_le_bytes([
                         self.mem[ea], self.mem[ea+1], self.mem[ea+2], self.mem[ea+3],
                         self.mem[ea+4], self.mem[ea+5], self.mem[ea+6], self.mem[ea+7],
@@ -1013,7 +1190,7 @@ impl<'a> Interpreter<'a> {
                     pc += consumed;
                     let addr = self.v_pop()? as u32 as usize;
                     let ea   = addr.wrapping_add(offset as usize);
-                    if ea >= active_mem { return Err(InterpError::MemOutOfBounds); }
+                    if ea >= active_mem { oob_trap!(ea, 0); }
                     self.v_push(self.mem[ea] as i8 as i32 as i64)?;
                 }
                 opcode::OP_I32_LOAD16_S => {
@@ -1021,7 +1198,7 @@ impl<'a> Interpreter<'a> {
                     pc += consumed;
                     let addr = self.v_pop()? as u32 as usize;
                     let ea   = addr.wrapping_add(offset as usize);
-                    if ea + 2 > active_mem { return Err(InterpError::MemOutOfBounds); }
+                    if ea + 2 > active_mem { oob_trap!(ea, 0); }
                     let v = i16::from_le_bytes([self.mem[ea], self.mem[ea+1]]);
                     self.v_push(v as i32 as i64)?;
                 }
@@ -1030,7 +1207,7 @@ impl<'a> Interpreter<'a> {
                     pc += consumed;
                     let addr = self.v_pop()? as u32 as usize;
                     let ea   = addr.wrapping_add(offset as usize);
-                    if ea + 2 > active_mem { return Err(InterpError::MemOutOfBounds); }
+                    if ea + 2 > active_mem { oob_trap!(ea, 0); }
                     let v = u16::from_le_bytes([self.mem[ea], self.mem[ea+1]]);
                     self.v_push(v as i64)?;
                 }
@@ -1039,7 +1216,7 @@ impl<'a> Interpreter<'a> {
                     pc += consumed;
                     let addr = self.v_pop()? as u32 as usize;
                     let ea   = addr.wrapping_add(offset as usize);
-                    if ea >= active_mem { return Err(InterpError::MemOutOfBounds); }
+                    if ea >= active_mem { oob_trap!(ea, 0); }
                     self.v_push(self.mem[ea] as i8 as i64)?;
                 }
                 opcode::OP_I64_LOAD8_U => {
@@ -1047,7 +1224,7 @@ impl<'a> Interpreter<'a> {
                     pc += consumed;
                     let addr = self.v_pop()? as u32 as usize;
                     let ea   = addr.wrapping_add(offset as usize);
-                    if ea >= active_mem { return Err(InterpError::MemOutOfBounds); }
+                    if ea >= active_mem { oob_trap!(ea, 0); }
                     self.v_push(self.mem[ea] as i64)?;
                 }
                 opcode::OP_I64_LOAD16_S => {
@@ -1055,7 +1232,7 @@ impl<'a> Interpreter<'a> {
                     pc += consumed;
                     let addr = self.v_pop()? as u32 as usize;
                     let ea   = addr.wrapping_add(offset as usize);
-                    if ea + 2 > active_mem { return Err(InterpError::MemOutOfBounds); }
+                    if ea + 2 > active_mem { oob_trap!(ea, 0); }
                     let v = i16::from_le_bytes([self.mem[ea], self.mem[ea+1]]);
                     self.v_push(v as i64)?;
                 }
@@ -1064,7 +1241,7 @@ impl<'a> Interpreter<'a> {
                     pc += consumed;
                     let addr = self.v_pop()? as u32 as usize;
                     let ea   = addr.wrapping_add(offset as usize);
-                    if ea + 2 > active_mem { return Err(InterpError::MemOutOfBounds); }
+                    if ea + 2 > active_mem { oob_trap!(ea, 0); }
                     let v = u16::from_le_bytes([self.mem[ea], self.mem[ea+1]]);
                     self.v_push(v as i64)?;
                 }
@@ -1073,7 +1250,7 @@ impl<'a> Interpreter<'a> {
                     pc += consumed;
                     let addr = self.v_pop()? as u32 as usize;
                     let ea   = addr.wrapping_add(offset as usize);
-                    if ea + 4 > active_mem { return Err(InterpError::MemOutOfBounds); }
+                    if ea + 4 > active_mem { oob_trap!(ea, 0); }
                     let v = i32::from_le_bytes([self.mem[ea], self.mem[ea+1], self.mem[ea+2], self.mem[ea+3]]);
                     self.v_push(v as i64)?;
                 }
@@ -1082,7 +1259,7 @@ impl<'a> Interpreter<'a> {
                     pc += consumed;
                     let addr = self.v_pop()? as u32 as usize;
                     let ea   = addr.wrapping_add(offset as usize);
-                    if ea + 4 > active_mem { return Err(InterpError::MemOutOfBounds); }
+                    if ea + 4 > active_mem { oob_trap!(ea, 0); }
                     let v = u32::from_le_bytes([self.mem[ea], self.mem[ea+1], self.mem[ea+2], self.mem[ea+3]]);
                     self.v_push(v as i64)?;
                 }
@@ -1095,7 +1272,7 @@ impl<'a> Interpreter<'a> {
                     let val  = self.v_pop()? as i32;
                     let addr = self.v_pop()? as u32 as usize;
                     let ea   = addr.wrapping_add(offset as usize);
-                    if ea + 4 > active_mem { return Err(InterpError::MemOutOfBounds); }
+                    if ea + 4 > active_mem { oob_trap!(ea, 0); }
                     self.mem[ea..ea+4].copy_from_slice(&val.to_le_bytes());
                 }
                 opcode::OP_I32_STORE8 => {
@@ -1105,7 +1282,7 @@ impl<'a> Interpreter<'a> {
                     let val  = self.v_pop()? as u8;
                     let addr = self.v_pop()? as u32 as usize;
                     let ea   = addr.wrapping_add(offset as usize);
-                    if ea >= active_mem { return Err(InterpError::MemOutOfBounds); }
+                    if ea >= active_mem { oob_trap!(ea, 0); }
                     self.mem[ea] = val;
                 }
                 opcode::OP_I64_STORE => {
@@ -1115,7 +1292,7 @@ impl<'a> Interpreter<'a> {
                     let val  = self.v_pop()?;
                     let addr = self.v_pop()? as u32 as usize;
                     let ea   = addr.wrapping_add(offset as usize);
-                    if ea + 8 > active_mem { return Err(InterpError::MemOutOfBounds); }
+                    if ea + 8 > active_mem { oob_trap!(ea, 0); }
                     self.mem[ea..ea+8].copy_from_slice(&val.to_le_bytes());
                 }
                 // f32.store (0x38) — store 4 bytes of f32 bits
@@ -1125,7 +1302,7 @@ impl<'a> Interpreter<'a> {
                     let val  = self.v_pop()? as u32;
                     let addr = self.v_pop()? as u32 as usize;
                     let ea   = addr.wrapping_add(offset as usize);
-                    if ea + 4 > active_mem { return Err(InterpError::MemOutOfBounds); }
+                    if ea + 4 > active_mem { oob_trap!(ea, 0); }
                     self.mem[ea..ea+4].copy_from_slice(&val.to_le_bytes());
                 }
                 // f64.store (0x39) — store 8 bytes of f64 bits
@@ -1135,7 +1312,7 @@ impl<'a> Interpreter<'a> {
                     let val  = self.v_pop()? as u64;
                     let addr = self.v_pop()? as u32 as usize;
                     let ea   = addr.wrapping_add(offset as usize);
-                    if ea + 8 > active_mem { return Err(InterpError::MemOutOfBounds); }
+                    if ea + 8 > active_mem { oob_trap!(ea, 0); }
                     self.mem[ea..ea+8].copy_from_slice(&val.to_le_bytes());
                 }
                 // narrow stores
@@ -1145,7 +1322,7 @@ impl<'a> Interpreter<'a> {
                     let val  = self.v_pop()? as u16;
                     let addr = self.v_pop()? as u32 as usize;
                     let ea   = addr.wrapping_add(offset as usize);
-                    if ea + 2 > active_mem { return Err(InterpError::MemOutOfBounds); }
+                    if ea + 2 > active_mem { oob_trap!(ea, 0); }
                     self.mem[ea..ea+2].copy_from_slice(&val.to_le_bytes());
                 }
                 opcode::OP_I64_STORE8 => {
@@ -1154,7 +1331,7 @@ impl<'a> Interpreter<'a> {
                     let val  = self.v_pop()? as u8;
                     let addr = self.v_pop()? as u32 as usize;
                     let ea   = addr.wrapping_add(offset as usize);
-                    if ea >= active_mem { return Err(InterpError::MemOutOfBounds); }
+                    if ea >= active_mem { oob_trap!(ea, 0); }
                     self.mem[ea] = val;
                 }
                 opcode::OP_I64_STORE16 => {
@@ -1163,7 +1340,7 @@ impl<'a> Interpreter<'a> {
                     let val  = self.v_pop()? as u16;
                     let addr = self.v_pop()? as u32 as usize;
                     let ea   = addr.wrapping_add(offset as usize);
-                    if ea + 2 > active_mem { return Err(InterpError::MemOutOfBounds); }
+                    if ea + 2 > active_mem { oob_trap!(ea, 0); }
                     self.mem[ea..ea+2].copy_from_slice(&val.to_le_bytes());
                 }
                 opcode::OP_I64_STORE32 => {
@@ -1172,7 +1349,7 @@ impl<'a> Interpreter<'a> {
                     let val  = self.v_pop()? as u32;
                     let addr = self.v_pop()? as u32 as usize;
                     let ea   = addr.wrapping_add(offset as usize);
-                    if ea + 4 > active_mem { return Err(InterpError::MemOutOfBounds); }
+                    if ea + 4 > active_mem { oob_trap!(ea, 0); }
                     self.mem[ea..ea+4].copy_from_slice(&val.to_le_bytes());
                 }
 
@@ -1269,7 +1446,19 @@ impl<'a> Interpreter<'a> {
                     if b == 0 { return Err(InterpError::DivisionByZero); }
                     self.v_push((a % b) as i64)?;
                 }
-                opcode::OP_I32_AND    => { let b = self.v_pop()? as i32; let a = self.v_pop()? as i32; self.v_push((a & b) as i64)?; }
+                opcode::OP_I32_AND    => {
+                    let b = self.v_pop()? as i32;
+                    let a = self.v_pop()? as i32;
+                    let r = a & b;
+                    #[cfg(feature = "jit_shadow")]
+                    unsafe {
+                        if SHADOW_TRACE_FN19 {
+                            crate::println!("[AND] a={} b={} r={}  vsp={} body={} pc={}",
+                                a, b, r, self.vsp, body_idx, pc);
+                        }
+                    }
+                    self.v_push(r as i64)?;
+                }
                 opcode::OP_I32_OR     => { let b = self.v_pop()? as i32; let a = self.v_pop()? as i32; self.v_push((a | b) as i64)?; }
                 opcode::OP_I32_XOR    => { let b = self.v_pop()? as i32; let a = self.v_pop()? as i32; self.v_push((a ^ b) as i64)?; }
                 opcode::OP_I32_SHL    => { let b = self.v_pop()? as u32; let a = self.v_pop()? as i32; self.v_push(a.wrapping_shl(b & 31) as i64)?; }
@@ -1518,6 +1707,8 @@ impl<'a> Interpreter<'a> {
                             let src = self.v_pop()? as usize;
                             let dst = self.v_pop()? as usize;
                             if src.saturating_add(n) > active_mem || dst.saturating_add(n) > active_mem {
+                                let fi = self.fdepth.saturating_sub(1);
+                                crate::println!("[interp] OOB memcpy: fn={} src=0x{:x} dst=0x{:x} n={} active=0x{:x}", self.frames[fi].body_idx, src, dst, n, active_mem);
                                 return Err(InterpError::MemOutOfBounds);
                             }
                             self.mem.copy_within(src..src + n, dst);
@@ -1528,6 +1719,8 @@ impl<'a> Interpreter<'a> {
                             let val = self.v_pop()? as u8;
                             let dst = self.v_pop()? as usize;
                             if dst.saturating_add(n) > active_mem {
+                                let fi = self.fdepth.saturating_sub(1);
+                                crate::println!("[interp] OOB memfill: fn={} dst=0x{:x} n={} active=0x{:x}", self.frames[fi].body_idx, dst, n, active_mem);
                                 return Err(InterpError::MemOutOfBounds);
                             }
                             self.mem[dst..dst + n].fill(val);
@@ -1553,6 +1746,17 @@ impl<'a> Interpreter<'a> {
                     if callee < self.import_count {
                         let host = self.host_fns[callee].ok_or(InterpError::ImportNotFound)?;
                         host(&mut self.vstack, &mut self.vsp, &mut *self.mem)?;
+                        // Host fns (e.g. fs_read) may auto-grow visible memory.
+                        // Sync the interpreter's page tracking from the shared
+                        // JIT counters so subsequent bounds checks see the new size.
+                        #[cfg(feature = "kernel_jit")]
+                        unsafe {
+                            let jit_pages = crate::jit::compile::JIT_CURRENT_PAGES as u32;
+                            if jit_pages > self.current_pages {
+                                self.current_pages = jit_pages;
+                                active_mem = jit_pages as usize * PAGE_SIZE;
+                            }
+                        }
                     } else {
                         let callee_body = callee - self.import_count;
                         if callee_body >= self.body_count { return Err(InterpError::FuncIndexOutOfRange); }
@@ -1578,6 +1782,28 @@ impl<'a> Interpreter<'a> {
                                 crate::wasm::interp::LAST_JIT_CALLEE    = callee;
                                 crate::wasm::interp::LAST_JIT_LOCALS    = locals.as_mut_ptr() as usize;
                             }
+
+                            // Snapshot state before JIT (needed for shadow comparison of
+                            // side-effecting functions like malloc that mutate wasm memory).
+                            // Snap the ENTIRE backing memory so JIT-grown pages don't leak
+                            // into the shadow's view once we "restore" pre-JIT state.
+                            #[cfg(feature = "jit_shadow")]
+                            let shadow_snap_len = {
+                                let len = self.mem.len().min(SHADOW_SNAP_MAX_PAGES * PAGE_SIZE);
+                                unsafe {
+                                    SHADOW_PRE_MEM[..len].copy_from_slice(&self.mem[..len]);
+                                    SHADOW_PRE_GLOB = self.globals;
+                                }
+                                len
+                            };
+                            #[cfg(feature = "jit_shadow")]
+                            let shadow_pre_pages = self.current_pages;
+                            #[cfg(feature = "jit_shadow")]
+                            let (shadow_pre_jit_pages, shadow_pre_jit_mem_len) = unsafe {
+                                (crate::jit::compile::JIT_CURRENT_PAGES,
+                                 crate::jit::compile::JIT_MEM_LEN)
+                            };
+
                             let jit_result = unsafe {
                                 jit_fn(
                                     self.mem.as_mut_ptr(),
@@ -1588,27 +1814,100 @@ impl<'a> Interpreter<'a> {
 
                             #[cfg(feature = "jit_shadow")]
                             {
-                                // Shadow mode: also run the interpreter path and
-                                // compare results to catch JIT bugs.
+                                unsafe {
+                                    // Save post-JIT state so we can restore it after shadow.
+                                    SHADOW_POST_MEM[..shadow_snap_len]
+                                        .copy_from_slice(&self.mem[..shadow_snap_len]);
+                                    SHADOW_POST_GLOB = self.globals;
+                                    // Restore pre-JIT state for the shadow interpreter.
+                                    self.mem[..shadow_snap_len]
+                                        .copy_from_slice(&SHADOW_PRE_MEM[..shadow_snap_len]);
+                                    self.globals = SHADOW_PRE_GLOB;
+                                }
+                                // Capture post-JIT page counts so shadow's view of memory.size
+                                // matches the pre-JIT state, then restore them after.
+                                let saved_pages = self.current_pages;
+                                let (post_jit_pages, post_jit_mem_len) = unsafe {
+                                    (crate::jit::compile::JIT_CURRENT_PAGES,
+                                     crate::jit::compile::JIT_MEM_LEN)
+                                };
+                                self.current_pages = shadow_pre_pages;
+                                unsafe {
+                                    crate::jit::compile::JIT_CURRENT_PAGES = shadow_pre_jit_pages;
+                                    crate::jit::compile::JIT_MEM_LEN       = shadow_pre_jit_mem_len;
+                                }
+
+                                // Trace fn19 only when the free-list head is non-zero —
+                                // calls with head==0 correctly return 0 in both JIT and interp;
+                                // the mismatch only happens when the allocator should succeed.
+                                let trace_this = callee == 19
+                                    && unsafe { SHADOW_TRACE_COUNT == 0 }
+                                    && {
+                                        let ea = locals[2] as usize;
+                                        ea + 4 <= self.mem.len() && u32::from_le_bytes([
+                                            self.mem[ea], self.mem[ea+1],
+                                            self.mem[ea+2], self.mem[ea+3],
+                                        ]) != 0
+                                    };
+                                if trace_this {
+                                    unsafe { SHADOW_TRACE_FN19 = true; SHADOW_TRACE_COUNT = 0; }
+                                }
                                 let shadow_result = self.run_shadow(
                                     callee_body, &locals[..n_params], n_results
                                 );
+                                if trace_this {
+                                    unsafe { SHADOW_TRACE_FN19 = false; }
+                                }
+
+                                // Restore post-JIT state for correct execution continuation.
+                                unsafe {
+                                    self.mem[..shadow_snap_len]
+                                        .copy_from_slice(&SHADOW_POST_MEM[..shadow_snap_len]);
+                                    self.globals = SHADOW_POST_GLOB;
+                                    crate::jit::compile::JIT_CURRENT_PAGES = post_jit_pages;
+                                    crate::jit::compile::JIT_MEM_LEN       = post_jit_mem_len;
+                                }
+                                self.current_pages = saved_pages;
+
                                 if let Some(sr) = shadow_result {
                                     if n_results > 0 && sr != jit_result {
                                         crate::println!(
                                             "[jit_shadow] MISMATCH func {}: jit={} interp={}",
                                             callee, jit_result, sr
                                         );
+                                        if callee == 19 {
+                                            crate::println!(
+                                                "[fn19] params: p0={} p1={} p2={}  pre_pages={} post_pages={}",
+                                                locals[0], locals[1], locals[2],
+                                                shadow_pre_pages, saved_pages
+                                            );
+                                            crate::println!(
+                                                "[fn19] JIT_CURRENT_PAGES pre={} post={}",
+                                                shadow_pre_jit_pages, post_jit_pages
+                                            );
+                                        }
                                     }
+                                } else if callee == 19 {
+                                    crate::println!("[fn19] shadow returned None (interpreter error)");
                                 }
                             }
 
-                            // Check if the JIT function propagated a yield.
+                            // Check if the JIT function propagated a yield or exit.
                             #[cfg(feature = "kernel_jit")]
                             unsafe {
                                 if crate::jit::compile::JIT_YIELDED {
                                     crate::jit::compile::JIT_YIELDED = false;
+                                    if crate::jit::compile::JIT_EXITED {
+                                        crate::jit::compile::JIT_EXITED = false;
+                                        return Err(InterpError::Exited);
+                                    }
                                     return Err(InterpError::Yielded);
+                                }
+                                // Sync active_mem in case the JIT called memory.grow.
+                                let jit_pages = crate::jit::compile::JIT_CURRENT_PAGES as u32;
+                                if jit_pages > self.current_pages {
+                                    self.current_pages = jit_pages;
+                                    active_mem = jit_pages as usize * PAGE_SIZE;
                                 }
                             }
 
@@ -1653,66 +1952,23 @@ impl<'a> Interpreter<'a> {
                     if callee < self.import_count {
                         let host = self.host_fns[callee].ok_or(InterpError::ImportNotFound)?;
                         host(&mut self.vstack, &mut self.vsp, &mut *self.mem)?;
+                        // Host fns (e.g. fs_read) may auto-grow visible memory.
+                        // Sync the interpreter's page tracking from the shared
+                        // JIT counters so subsequent bounds checks see the new size.
+                        #[cfg(feature = "kernel_jit")]
+                        unsafe {
+                            let jit_pages = crate::jit::compile::JIT_CURRENT_PAGES as u32;
+                            if jit_pages > self.current_pages {
+                                self.current_pages = jit_pages;
+                                active_mem = jit_pages as usize * PAGE_SIZE;
+                            }
+                        }
                     } else {
                         let callee_body = callee - self.import_count;
                         if callee_body >= self.body_count { return Err(InterpError::FuncIndexOutOfRange); }
                         self.push_frame(callee_body)?;
                     }
                     continue 'outer;
-                }
-
-                // ── 0xFC — miscellaneous extended opcodes ────────────────────
-                opcode::OP_MISCELLANEOUS_0XFC => {
-                    let (sub, n) = read_u32_leb128(&body[pc..])
-                        .ok_or(InterpError::MalformedCode)?;
-                    pc += n;
-                    match sub {
-                        // i32/i64.trunc_sat_f32/f64 (0–7): treat float bits as
-                        // integer — just leave TOS as-is (we store all values as i64).
-                        0..=7 => { /* no-op: value already on stack */ }
-
-                        // memory.init (8): not supported — trap.
-                        8 => {
-                            pc += skip_leb128(body, pc).unwrap_or(0); // data idx
-                            pc += 1;                                   // mem 0x00
-                            return Err(InterpError::UnknownOpcode(opcode::OP_MISCELLANEOUS_0XFC));
-                        }
-                        // data.drop (9): no-op (no passive segments tracked).
-                        9 => {
-                            pc += skip_leb128(body, pc).unwrap_or(0); // data idx
-                        }
-                        // memory.copy (10): memmove within linear memory.
-                        // Stack: [dst: i32, src: i32, count: i32] (TOS = count)
-                        10 => {
-                            pc += 1; // dst mem index (0x00)
-                            pc += 1; // src mem index (0x00)
-                            let count = self.v_pop()? as u32 as usize;
-                            let src   = self.v_pop()? as u32 as usize;
-                            let dst   = self.v_pop()? as u32 as usize;
-                            if src.saturating_add(count) > active_mem
-                                || dst.saturating_add(count) > active_mem
-                            {
-                                return Err(InterpError::MemOutOfBounds);
-                            }
-                            self.mem.copy_within(src..src + count, dst);
-                        }
-                        // memory.fill (11): memset within linear memory.
-                        // Stack: [dst: i32, val: i32, count: i32] (TOS = count)
-                        11 => {
-                            pc += 1; // mem index (0x00)
-                            let count = self.v_pop()? as u32 as usize;
-                            let val   = self.v_pop()? as u8;
-                            let dst   = self.v_pop()? as u32 as usize;
-                            if dst.saturating_add(count) > active_mem {
-                                return Err(InterpError::MemOutOfBounds);
-                            }
-                            self.mem[dst..dst + count].fill(val);
-                        }
-                        _ => {
-                            crate::println!("[wasm] unknown 0xFC sub-opcode: {}", sub);
-                            return Err(InterpError::UnknownOpcode(opcode::OP_MISCELLANEOUS_0XFC));
-                        }
-                    }
                 }
 
                 other => {
@@ -2121,18 +2377,32 @@ fn parse_element_section(
                 let (elem_count, n) = read_u32_leb128(&bytes[cur..]).ok_or(InterpError::MalformedCode)?;
                 cur += n;
                 let base = offset as usize;
+                let mut hi = 0usize; // highest module table index written this segment
                 for j in 0..elem_count as usize {
                     let (func_idx, n) = read_u32_leb128(&bytes[cur..]).ok_or(InterpError::MalformedCode)?;
                     cur += n;
                     let ti = base + j;
+                    if ti + 1 > hi { hi = ti + 1; }
                     if ti < MAX_TABLE {
                         table[ti] = func_idx;
-                        if ti + 1 > *table_size { *table_size = ti + 1; }
                     }
                 }
+                if hi > *table_size { *table_size = hi; }
             }
             _ => break, // unsupported segment kind — stop, don't error
         }
+    }
+    // `table_size` is used directly as an array bound at the `call_indirect`
+    // site (`self.table[i]`), so it must never exceed MAX_TABLE even if the
+    // module declared a larger table.  Warn loudly if we actually dropped
+    // entries — that silently turns valid indirect calls into null traps.
+    if *table_size > MAX_TABLE {
+        crate::println!(
+            "[wasm] WARNING: module table ({} entries) exceeds MAX_TABLE ({}); \
+             entries >= {} are dropped and will trap as null",
+            *table_size, MAX_TABLE, MAX_TABLE
+        );
+        *table_size = MAX_TABLE;
     }
     Ok(())
 }

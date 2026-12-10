@@ -1,0 +1,23 @@
+[workspace]
+
+[package]
+name = "doom"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wee_alloc = { version = "0.4", default-features = false }
+
+
+[profile.release]
+opt-level = 'z'
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[build-dependencies]
+bindgen = "0.69"  # For generating Rust bindings to C DOOM code
+cc = "1.2.60"

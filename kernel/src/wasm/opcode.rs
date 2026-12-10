@@ -22,7 +22,6 @@ pub const OP_GLOBAL_SET:    u8 = 0x24;
 pub const OP_I32_LOAD:      u8 = 0x28;
 pub const OP_I32_LOAD8_U:   u8 = 0x2D;
 pub const OP_I32_STORE:     u8 = 0x36;
-pub const OP_I32_STORE8:    u8 = 0x3A;
 pub const OP_MEMORY_SIZE:   u8 = 0x3F;
 pub const OP_MEMORY_GROW:   u8 = 0x40;
 // ── 0xFC — miscellaneous extended opcodes ───────────────────────────────
@@ -101,6 +100,11 @@ pub const OP_I64_LOAD16_U: u8 = 0x33;
 pub const OP_I64_LOAD32_S: u8 = 0x34;
 pub const OP_I64_LOAD32_U: u8 = 0x35;
 // narrow stores
+// Per the WASM spec: 0x3A i32.store8, 0x3B i32.store16, 0x3C i64.store8,
+// 0x3D i64.store16, 0x3E i64.store32. (An earlier "fix" here swapped 0x3B and
+// 0x3C, which routed every real i32.store16 to the 1-byte handler — that made
+// every u16 field in a WASM struct keep a stale high byte.)
+pub const OP_I32_STORE8:  u8 = 0x3A;
 pub const OP_I32_STORE16: u8 = 0x3B;
 pub const OP_I64_STORE8:  u8 = 0x3C;
 pub const OP_I64_STORE16: u8 = 0x3D;
@@ -110,10 +114,43 @@ pub const OP_I64_DIV_S: u8 = 0x7F;
 pub const OP_I64_DIV_U: u8 = 0x80;
 pub const OP_I64_REM_S: u8 = 0x81;
 pub const OP_I64_REM_U: u8 = 0x82;
+// float constants
+pub const OP_F32_CONST: u8 = 0x43;
+pub const OP_F64_CONST: u8 = 0x44;
+// f64 comparisons
+pub const OP_F64_EQ: u8 = 0x61;
+pub const OP_F64_NE: u8 = 0x62;
+pub const OP_F64_LT: u8 = 0x63;
+pub const OP_F64_GT: u8 = 0x64;
+pub const OP_F64_LE: u8 = 0x65;
+pub const OP_F64_GE: u8 = 0x66;
+// f64 unary
+pub const OP_F64_ABS:     u8 = 0x99;
+pub const OP_F64_NEG:     u8 = 0x9A;
+pub const OP_F64_CEIL:    u8 = 0x9B;
+pub const OP_F64_FLOOR:   u8 = 0x9C;
+pub const OP_F64_TRUNC:   u8 = 0x9D;
+pub const OP_F64_NEAREST: u8 = 0x9E;
+pub const OP_F64_SQRT:    u8 = 0x9F;
+// f64 arithmetic
+pub const OP_F64_ADD: u8 = 0xA0;
+pub const OP_F64_SUB: u8 = 0xA1;
+pub const OP_F64_MUL: u8 = 0xA2;
+pub const OP_F64_DIV: u8 = 0xA3;
+// truncation conversions (float → int)
+pub const OP_I32_TRUNC_F64_S: u8 = 0xAA;
+pub const OP_I32_TRUNC_F64_U: u8 = 0xAB;
+pub const OP_I32_TRUNC_F32_S: u8 = 0xA8;
+pub const OP_I32_TRUNC_F32_U: u8 = 0xA9;
 // type conversions
 pub const OP_I32_WRAP_I64:     u8 = 0xA7;
 pub const OP_I64_EXTEND_I32_S: u8 = 0xAC;
 pub const OP_I64_EXTEND_I32_U: u8 = 0xAD;
+// float conversions
+pub const OP_F64_CONVERT_I32_S: u8 = 0xB7;
+pub const OP_F64_CONVERT_I32_U: u8 = 0xB8;
+pub const OP_F64_CONVERT_I64_S: u8 = 0xB9;
+pub const OP_F64_CONVERT_I64_U: u8 = 0xBA;
 // sign-extension
 pub const OP_I32_EXTEND8_S:  u8 = 0xC0;
 pub const OP_I32_EXTEND16_S: u8 = 0xC1;

@@ -1,7 +1,7 @@
 pub fn run(name: &str) {
     if name.is_empty() {
         let t = crate::drivers::pit::ticks();
-        crate::println!("ticks: {}  (~{} s)", t, t / 100);
+        crate::println!("ticks: {}  (~{} s)", t, t / 1000);
         return;
     }
     let data = match crate::fs::find_file(name) {

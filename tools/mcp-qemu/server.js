@@ -1,0 +1,1102 @@
+#!/usr/bin/env node
+// MCP server: QEMU/GDB debugging bridge for the wasm-os kernel.
+//
+// Architecture: ONE persistent `gdb -i=mi2` session connected to QEMU's
+// gdbstub (tcp::1234).  QEMU's gdbstub DELETES all breakpoints when a GDB
+// client disconnects, so the old batch-per-call design could never keep
+// breakpoints alive across tool calls.  With a persistent MI session:
+//   - breakpoints survive between MCP tool calls
+//   - the guest keeps running while we set breakpoints (QEMU supports it)
+//   - inspection tools auto-interrupt the guest when it's running
+//
+// Relocation: the bootloader loads the kernel at runtime base 0x8000000000
+// (verified: rip=0x80000bcc5d, bytes at 0x800007d0e4 match the ELF).  GDB's
+// symtab is loaded with `add-symbol-file` at the relocated base so symbols,
+// breakpoints and backtraces resolve to real runtime addresses.  The offset
+// is auto-detected from $rip once the guest boots (override with the
+// KERNEL_RELOC env var or the `reloc` tool).
+
+const { Server } = require('@modelcontextprotocol/sdk/server/index.js');
+const { StdioServerTransport } = require('@modelcontextprotocol/sdk/server/stdio.js');
+const {
+  CallToolRequestSchema,
+  ListToolsRequestSchema,
+} = require('@modelcontextprotocol/sdk/types.js');
+
+const { spawn, execSync, execFileSync } = require('child_process');
+const net = require('net');
+const path = require('path');
+const fs = require('fs');
+
+// ── Config ─────────────────────────────────────────────────────────────────────
+
+const ROOT = path.resolve(__dirname, '../..');
+const QEMU_BIN = process.env.QEMU_BIN || 'qemu-system-x86_64';
+const GDB_BIN = process.env.GDB_BIN || 'gdb';
+const GDB_PORT = Number(process.env.QEMU_GDB_PORT || 1234);
+const KERNEL_ELF = process.env.KERNEL_ELF ||
+  path.join(ROOT, 'target/x86_64-unknown-none/debug/kernel');
+const BOOT_IMG = process.env.BOOT_IMG ||
+  path.join(ROOT, 'target/x86_64-unknown-none/debug/kernel-bios.img');
+const FS_IMG = process.env.FS_IMG || path.join(ROOT, 'disk.img');
+const SERIAL_LOG = path.join(ROOT, 'target/x86_64-unknown-none/debug/serial.log');
+const SERIAL_SOCK = path.join(ROOT, 'target/x86_64-unknown-none/debug/serial.sock');
+const MON_SOCK = path.join(ROOT, 'target/x86_64-unknown-none/debug/monitor.sock');
+const GDB_TIMEOUT_MS = Number(process.env.GDB_TIMEOUT_MS || 15000);
+
+// Opt-in stderr tracing (MCP_QEMU_TRACE=1) for debugging the QEMU/gdb plumbing.
+const TRACE = !!process.env.MCP_QEMU_TRACE;
+const trace = (...a) => { if (TRACE) { try { process.stderr.write(`[mcp-qemu ${new Date().toISOString()}] ${a.map(String).join(' ')}\n`); } catch {} } };
+
+// ── State ──────────────────────────────────────────────────────────────────────
+
+let qemuProc = null;
+let qemuStartedAt = null;
+let serialClient = null;
+let serialLogBuf = '';
+let monitorClient = null;
+let monitorBuf = '';
+
+// Persistent GDB/MI session
+let gdbProc = null;
+let miSeq = 0;
+let miBuf = '';
+let miLastStarted = null;
+const miPending = new Map();   // seq -> {lines, timer, resolve}
+let stopWaiters = [];
+let lastStop = null;           // last *stopped record
+let targetConnected = false;
+let targetRunning = false;
+
+// Runtime relocation of the kernel image.
+let KRELOC = BigInt(process.env.KERNEL_RELOC || '0x8000000000');
+let relocDetected = false;
+let elfSections = null;        // parsed from readelf
+
+// ── GDB/MI plumbing ────────────────────────────────────────────────────────────
+
+function miUnquote(s) {
+  try { return JSON.parse(s); } catch { return s; }
+}
+
+function miAttach(proc) {
+  proc.stdout.on('data', (d) => {
+    miBuf += d.toString('utf8');
+    let idx;
+    while ((idx = miBuf.indexOf('\n')) >= 0) {
+      const line = miBuf.slice(0, idx);
+      miBuf = miBuf.slice(idx + 1);
+      miLine(line);
+    }
+  });
+  proc.on('exit', () => {
+    gdbProc = null;
+    targetConnected = false;
+    targetRunning = false;
+    for (const [, p] of miPending) {
+      clearTimeout(p.timer);
+      p.resolve({ ok: false, msg: 'gdb exited', output: p.lines.join('') });
+    }
+    miPending.clear();
+    const ws = stopWaiters;
+    stopWaiters = [];
+    for (const w of ws) { clearTimeout(w.timer); w.resolve(null); }
+  });
+}
+
+function miLine(line) {
+  trace(`MI< ${line.slice(0, 220)}`);
+  // Result record: <seq>^(done|error|exit|running|connected)[,body]
+  const m = /^(\d+)\^(done|error|exit|running|connected)(?:,(.*))?$/s.exec(line);
+  if (m) {
+    const p = miPending.get(Number(m[1]));
+    if (p) {
+      miPending.delete(Number(m[1]));
+      clearTimeout(p.timer);
+      if (m[2] === 'error') {
+        const msgM = /msg="((?:[^"\\]|\\.)*)"/.exec(m[3] || '');
+        p.resolve({ ok: false, msg: msgM ? miUnquote('"' + msgM[1] + '"') : (m[3] || 'error'), output: p.lines.join('') });
+      } else {
+        p.resolve({ ok: true, result: m[3] || '', output: p.lines.join('') });
+      }
+    }
+    return;
+  }
+  // Async execution records
+  if (line.startsWith('*stopped')) {
+    lastStop = line;
+    targetRunning = false;
+    trace(`*stopped: ${line.slice(0, 160)}`);
+    const ws = stopWaiters;
+    stopWaiters = [];
+    for (const w of ws) { clearTimeout(w.timer); w.resolve(line); }
+    return;
+  }
+  if (line.startsWith('*running')) { targetRunning = true; return; }
+  if (line.startsWith('*exit') || line.startsWith('*detached')) {
+    targetRunning = false;
+    targetConnected = false;
+    return;
+  }
+  // Console output for the command currently in flight
+  if (line.startsWith('~') || line.startsWith('@')) {
+    if (miLastStarted) miLastStarted.lines.push(miUnquote(line.slice(1)));
+    return;
+  }
+  // =record-*, +notify, &console-stream: ignore (could enrich later)
+}
+
+function miCmd(cmd, timeoutMs = GDB_TIMEOUT_MS) {
+  return new Promise((resolve) => {
+    if (!gdbProc || !gdbProc.stdin.writable) {
+      resolve({ ok: false, msg: 'no gdb session — call qemu_start first', output: '' });
+      return;
+    }
+    const seq = ++miSeq;
+    const entry = {
+      lines: [],
+      resolve,
+      timer: setTimeout(() => {
+        miPending.delete(seq);
+        resolve({ ok: false, msg: `gdb command timed out after ${timeoutMs}ms`, output: entry.lines.join('') });
+      }, timeoutMs),
+    };
+    miPending.set(seq, entry);
+    miLastStarted = entry;
+    // MI wire format is SEQ-COMMAND: the command itself has NO leading dash.
+    // (gdb 16 rejects "1--exec-continue" as "Undefined MI command: -exec-continue".)
+    if (cmd.startsWith('-')) cmd = cmd.slice(1);
+    trace(`MI> ${seq}-${cmd.slice(0, 200)}`);
+    gdbProc.stdin.write(`${seq}-${cmd}\n`);
+  });
+}
+
+// Run a plain GDB console command through the MI session.
+async function gdbConsole(cmd, timeoutMs = GDB_TIMEOUT_MS) {
+  const esc = String(cmd).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n');
+  return miCmd(`interpreter-exec console "${esc}"`, timeoutMs);
+}
+
+// Wait for the NEXT *stopped record.
+function waitStop(timeoutMs) {
+  return new Promise((resolve) => {
+    const w = {
+      resolve,
+      timer: setTimeout(() => {
+        stopWaiters = stopWaiters.filter((x) => x !== w);
+        resolve(null);
+      }, timeoutMs),
+    };
+    stopWaiters.push(w);
+  });
+}
+
+// Make sure the target is halted before inspecting; halt via the QEMU monitor
+// if running. (exec-interrupt hangs gdb under KVM — see monitor helpers note.)
+async function ensureStopped(timeoutMs = 3000) {
+  if (!targetConnected) throw new Error('not connected to target — call qemu_start first');
+  if (!targetRunning) return lastStop;
+  if (monitorClient && !monitorClient.destroyed) {
+    // Preferred path: monitor `stop` halts the VM through the main loop and
+    // gdb emits a *stopped record.
+    const stopPromise = waitStop(timeoutMs + 3000);
+    monitorSend('stop');
+    const stop = await stopPromise;
+    if (!stop) throw new Error('could not halt guest (monitor stop timed out)');
+  } else {
+    // Fallback (no monitor socket): try exec-interrupt anyway.
+    const r = await miCmd('exec-interrupt', timeoutMs);
+    if (!r.ok) throw new Error('interrupt failed: ' + r.msg);
+    const stop = await waitStop(timeoutMs + 2000);
+    if (!stop) throw new Error('could not halt guest (interrupt timed out)');
+  }
+  return lastStop;
+}
+
+// ── Serial helpers ─────────────────────────────────────────────────────────────
+
+function tryConnect(host, port, timeoutMs) {
+  return new Promise((resolve) => {
+    const s = net.createConnection({ host, port });
+    const done = (v) => { s.destroy(); resolve(v); };
+    s.setTimeout(timeoutMs);
+    s.on('connect', () => done(true));
+    s.on('error', () => done(false));
+    s.on('timeout', () => done(false));
+  });
+}
+
+function gdbAlive() {
+  return gdbProc !== null && !gdbProc.killed && targetConnected;
+}
+
+function waitForSocket(sockPath, timeoutMs, label = 'socket') {
+  const t0 = Date.now();
+  return new Promise((resolve, reject) => {
+    const tick = () => {
+      try { fs.statSync(sockPath); return resolve(); } catch {}
+      if (Date.now() - t0 > timeoutMs) return reject(new Error(`${label} never appeared`));
+      setTimeout(tick, 50);
+    };
+    tick();
+  });
+}
+function waitForSerialSocket(timeoutMs) {
+  return waitForSocket(SERIAL_SOCK, timeoutMs, 'serial socket');
+}
+
+function connectSerialClient() {
+  return new Promise((resolve, reject) => {
+    const c = net.createConnection(SERIAL_SOCK);
+    c.setEncoding('latin1');
+    c.on('connect', () => { serialClient = c; resolve(); });
+    c.on('error', reject);
+    c.on('data', (d) => {
+      serialLogBuf += d;
+      try { fs.appendFileSync(SERIAL_LOG, d); } catch {}
+    });
+  });
+}
+
+function serialSend(str) {
+  if (!serialClient || serialClient.destroyed) throw new Error('no serial client');
+  serialClient.write(str);
+}
+
+// ── QEMU monitor helpers ───────────────────────────────────────────────────────
+//
+// QEMU's gdbstub does NOT answer `exec-interrupt` (or `break-insert`, which
+// interrupts internally) while the VM runs under KVM: gdb sends the request,
+// QEMU never replies, and gdb blocks forever — every later MI command queues
+// behind it and times out. The guest itself keeps running fine.
+//
+// Workaround: the HMP monitor `stop` command runs through QEMU's main loop
+// (proven alive — the serial chardev works while running), halts the VM, and
+// gdb then receives a normal `*stopped` record. So we halt via the monitor and
+// let gdb stay in charge of everything else.
+
+function connectMonitor() {
+  return new Promise((resolve, reject) => {
+    const c = net.createConnection(MON_SOCK);
+    c.setEncoding('latin1');
+    c.on('connect', () => { monitorClient = c; resolve(); });
+    c.on('error', reject);
+    c.on('data', (d) => {
+      monitorBuf += d;
+      if (monitorBuf.length > 16384) monitorBuf = monitorBuf.slice(-8192);
+    });
+  });
+}
+
+// Fire-and-forget monitor command. The VM-state effect (a `*stopped` in gdb)
+// is what we wait on, not the monitor's echoed prompt.
+function monitorSend(cmd) {
+  if (!monitorClient || monitorClient.destroyed) throw new Error('no monitor client');
+  monitorClient.write(cmd + '\n');
+}
+
+// Send a monitor command and return its echoed output (best-effort; used for
+// `info status`-style queries, not for halting).
+async function monitorCmd(cmd, timeoutMs = 1500) {
+  const start = monitorBuf.length;
+  monitorSend(cmd);
+  const t0 = Date.now();
+  while (Date.now() - t0 < timeoutMs) {
+    if (monitorBuf.indexOf('(qemu)', start) >= 0) break;
+    await new Promise((r) => setTimeout(r, 40));
+  }
+  return monitorBuf.slice(start);
+}
+
+// ── QEMU lifecycle ─────────────────────────────────────────────────────────────
+
+async function startQemu(waitForHalt, haltOnly) {
+  if (qemuProc) {
+    return `QEMU already running (pid ${qemuProc.pid}). Use qemu_stop first.`;
+  }
+  if (await tryConnect('127.0.0.1', GDB_PORT, 400)) {
+    return `error: something already listens on gdb port ${GDB_PORT}. Stop it or set QEMU_GDB_PORT.`;
+  }
+  try { fs.unlinkSync(SERIAL_SOCK); } catch {}
+  try { fs.unlinkSync(MON_SOCK); } catch {}
+  try { fs.writeFileSync(SERIAL_LOG, ''); } catch {}
+
+  const qemuArgs = [
+    '-machine', 'accel=kvm,type=q35',
+    '-drive', `format=raw,file=${BOOT_IMG}`,
+    '-m', '512M',
+    '-netdev', 'user,id=net0,hostfwd=tcp::8080-:8080',
+    '-device', 'virtio-net-pci,netdev=net0',
+    '-display', 'none',
+    '-serial', `unix:${SERIAL_SOCK},server,nowait`,
+    '-monitor', `unix:${MON_SOCK},server,nowait`,
+    '-no-reboot', '-no-shutdown',
+    '-d', 'guest_errors',
+    '-s', '-S',
+  ];
+  if (fs.existsSync(FS_IMG)) {
+    qemuArgs.push(
+      '-drive', `format=raw,file=${FS_IMG},id=fs0,if=none`,
+      '-device', 'virtio-blk-pci,drive=fs0,disable-modern=on',
+    );
+  }
+  qemuProc = spawn(QEMU_BIN, qemuArgs, { stdio: 'ignore' });
+  qemuStartedAt = Date.now();
+  trace(`qemu spawned pid=${qemuProc.pid} args=${qemuArgs.join(' ')}`);
+  qemuProc.on('error', (e) => trace(`qemu error: ${e.message}`));
+  qemuProc.on('exit', (code) => {
+    if (qemuProc && qemuProc.pid) {
+      // keep state for qemu_status until stopQemu cleans up
+    }
+  });
+
+  await waitForSerialSocket(3000);
+  trace('serial socket present');
+  await connectSerialClient();
+  trace('serial client connected');
+
+  // QEMU monitor — required for halting the guest (`stop`), since the gdbstub
+  // ignores exec-interrupt under KVM.
+  monitorBuf = '';
+  try {
+    await waitForSocket(MON_SOCK, 5000, 'monitor socket');
+    await connectMonitor();
+    trace('monitor client connected');
+  } catch (e) {
+    trace(`monitor connect failed: ${e.message}`);
+  }
+
+  // Persistent GDB/MI session (no ELF as file arg — symtab comes from
+  // add-symbol-file at the relocated base, so symbols resolve to runtime
+  // addresses directly).
+  miBuf = '';
+  miLastStarted = null;
+  miPending.clear();
+  stopWaiters = [];
+  lastStop = null;
+  targetConnected = false;
+  targetRunning = false;
+  gdbProc = spawn(GDB_BIN, ['-nx', '-q', '-i=mi2'], { cwd: ROOT, stdio: ['pipe', 'pipe', 'pipe'] });
+  trace(`gdb spawned pid=${gdbProc.pid}`);
+  gdbProc.stdin.on('error', () => {});
+  gdbProc.stderr.on('data', () => {});
+  miAttach(gdbProc);
+
+  const r1 = await gdbConsole('set pagination off');
+  trace(`set pagination off -> ok=${r1.ok} msg=${r1.msg}`);
+  const r2 = await gdbConsole('set remotetimeout 10');
+  trace(`set remotetimeout -> ok=${r2.ok} msg=${r2.msg}`);
+  // Never block on "Make breakpoint pending?" prompts — fail fast instead so
+  // the address-based fallback in set_breakpoint is reachable.
+  const r3 = await gdbConsole('set breakpoint pending off');
+  trace(`set breakpoint pending off -> ok=${r3.ok} msg=${r3.msg}`);
+  const conn = await miCmd(`interpreter-exec console "target remote 127.0.0.1:${GDB_PORT}"`, 15000);
+  trace(`target remote -> ok=${conn.ok} msg=${conn.msg} out=${JSON.stringify((conn.output || '').slice(0, 200))}`);
+  if (!conn.ok) {
+    return `error: failed to connect gdb to QEMU gdbstub: ${conn.msg}`;
+  }
+  targetConnected = true;
+  const ls = await loadSymtab();
+  trace(`loadSymtab -> ${JSON.stringify(ls).slice(0, 300)}`);
+
+  if (!haltOnly) {
+    // Boot the guest immediately; breakpoints can be added while running.
+    const rc = await miCmd('exec-continue');
+    trace(`exec-continue -> ok=${rc.ok} msg=${rc.msg}`);
+  }
+
+  const upMs = Date.now() - qemuStartedAt;
+  return [
+    `QEMU started (pid ${qemuProc.pid}), gdb MI session attached on port ${GDB_PORT}.`,
+    `kernel reloc base: 0x${KRELOC.toString(16)}${relocDetected ? ' (detected from rip)' : ' (default)'}`,
+    haltOnly ? 'guest HALTED at reset (use continue_ to boot).' : 'guest BOOTING (serial ready).',
+    `uptime ${upMs}ms`,
+  ].join('\n');
+}
+
+function stopQemu() {
+  const bits = [];
+  if (gdbProc) {
+    const gp = gdbProc; // capture: module var is nulled before the kill timer fires
+    gdbProc = null;
+    targetConnected = false;
+    targetRunning = false;
+    try { gp.stdin.write('gdb-exit\n'); } catch {}
+    setTimeout(() => { try { gp.kill('SIGKILL'); } catch {} }, 300);
+    bits.push('gdb session closed');
+  }
+  if (serialClient) { try { serialClient.destroy(); } catch {} serialClient = null; bits.push('serial client closed'); }
+  if (monitorClient) { try { monitorClient.destroy(); } catch {} monitorClient = null; bits.push('monitor client closed'); }
+  if (qemuProc) {
+    const qp = qemuProc;
+    qemuProc = null;
+    qemuStartedAt = null;
+    try { qp.kill('SIGTERM'); } catch {}
+    setTimeout(() => { try { qp.kill('SIGKILL'); } catch {} }, 1000);
+    bits.push('QEMU killed');
+  }
+  try { fs.unlinkSync(SERIAL_SOCK); } catch {}
+  try { fs.unlinkSync(MON_SOCK); } catch {}
+  return bits.length ? bits.join('; ') : 'nothing to stop';
+}
+
+// ── Relocation / symtab ────────────────────────────────────────────────────────
+
+function parseElfSections() {
+  // Returns [{name, vaddr(BigInt), size, type, flags}] for alloc sections.
+  let out;
+  try {
+    const txt = execSync(`readelf -S -W ${JSON.stringify(KERNEL_ELF)}`, { encoding: 'utf8', timeout: 10000 });
+    out = [];
+    for (const line of txt.split('\n')) {
+      // Wide format columns: [Nr] Name Type Address Off Size EntSize Flg Lk Inf Al
+      const m = /^\s*\[\s*\d+\]\s+(\S+)\s+(\S+)\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)\s+(\S+)/.exec(line);
+      if (!m) continue;
+      const [, name, type, addr, , size, , flags] = m;
+      if (!flags.includes('A')) continue;   // only allocated sections
+      if (name.startsWith('.debug') || name.startsWith('.comment') || name.startsWith('.note')) continue;
+      out.push({ name, type, vaddr: BigInt('0x' + addr), size: BigInt('0x' + size), flags });
+    }
+  } catch (e) {
+    trace(`parseElfSections failed: ${e && e.message}`);
+    return [];
+  }
+  return out;
+}
+
+async function loadSymtab() {
+  if (!elfSections) elfSections = parseElfSections();
+  if (!elfSections.length) return { ok: false, msg: 'no ELF sections parsed (readelf failed?)' };
+  const text = elfSections.find((s) => s.name === '.text');
+  if (!text) return { ok: false, msg: 'no .text section in ELF' };
+  let cmd = `add-symbol-file ${JSON.stringify(KERNEL_ELF)} 0x${(text.vaddr + KRELOC).toString(16)}`;
+  for (const s of elfSections) {
+    if (s.name === '.text') continue;
+    cmd += ` -s ${s.name} 0x${(s.vaddr + KRELOC).toString(16)}`;
+  }
+  const r = await gdbConsole(cmd, 20000);
+  return r.ok ? { ok: true } : { ok: false, msg: r.msg };
+}
+
+// Auto-detect the runtime base from $rip once the guest has booted into
+// high memory.  At reset rip=0xfff0 (real mode) — not detectable then.
+async function maybeDetectKreloc() {
+  if (relocDetected || !targetConnected) return;
+  const r = await gdbConsole('p/x $rip', 5000);
+  const out = (r.output || '') + (r.result || '');
+  const m = /=\s*(0x[0-9a-fA-F]+)/.exec(out);
+  if (!m) return;
+  const v = BigInt(m[1]);
+  if (v >= 0x100000000n) {
+    KRELOC = v & ~0xFFFFFFFFn;
+    relocDetected = true;
+    await loadSymtab();
+  }
+}
+
+// Shift bare hex addresses below 4GiB by KRELOC (file offsets / link
+// addresses).  Expressions ($rip, symbols) pass through — the symtab is
+// already relocated, so symbols resolve correctly on their own.
+function relocAddr(expr) {
+  const s = String(expr).trim();
+  if (/^0x[0-9a-fA-F]+$/i.test(s)) {
+    const v = BigInt(s);
+    if (v < 0x100000000n && KRELOC !== 0n) return '0x' + (v + KRELOC).toString(16);
+    return s;
+  }
+  return s;
+}
+
+// ── MCP helpers ────────────────────────────────────────────────────────────────
+
+const text = (s) => ({ content: [{ type: 'text', text: String(s) }] });
+const errText = (s) => ({ content: [{ type: 'text', text: `error: ${s}` }], isError: true });
+
+// ── Tool definitions ───────────────────────────────────────────────────────────
+
+const TOOLS = [
+  {
+    name: 'qemu_start',
+    description: 'Boot the kernel in QEMU (headless, gdbstub on tcp::1234) and attach a persistent GDB/MI session. By default the guest boots immediately; pass halt=true to stay halted at reset. Call this before any other tool.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        halt: { type: 'boolean', description: 'Stay halted at reset instead of booting (default false)' },
+      },
+    },
+  },
+  {
+    name: 'qemu_stop',
+    description: 'Kill QEMU, close the GDB session and the serial socket.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'qemu_status',
+    description: 'Report QEMU/GDB session state: pids, running vs halted, last stop, breakpoint count, relocation base.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'serial_send',
+    description: 'Send text to the kernel serial console (shell). send_enter appends \\r. Returns serial output captured after sending.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', description: 'Text to send (no trailing newline needed)' },
+        send_enter: { type: 'boolean', description: 'Append carriage return (default true)' },
+      },
+      required: ['text'],
+    },
+  },
+  {
+    name: 'serial_read',
+    description: 'Return serial output captured since the last read (clear=true resets the buffer without returning it).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        clear: { type: 'boolean', description: 'Clear buffer and return nothing' },
+      },
+    },
+  },
+  {
+    name: 'gdb_cmd',
+    description: 'Run one or more plain GDB console commands in the persistent session (e.g. "info threads", "maintenance info sections"). Breakpoints and state persist afterwards.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        commands: { type: 'array', items: { type: 'string' } },
+      },
+      required: ['commands'],
+    },
+  },
+  {
+    name: 'set_breakpoint',
+    description: 'Set a breakpoint: symbol (e.g. kernel::jit::compile::jit_compile_body), file:line, or hex address. Symbol breakpoints resolve against the relocated symtab and persist across calls.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        location: { type: 'string', description: 'Symbol, file:line, or 0x-address' },
+      },
+      required: ['location'],
+    },
+  },
+  {
+    name: 'delete_breakpoint',
+    description: 'Delete a breakpoint by its GDB number (see gdb_cmd "info breakpoints").',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        number: { type: 'string', description: 'Breakpoint number' },
+      },
+      required: ['number'],
+    },
+  },
+  {
+    name: 'continue_',
+    description: 'Resume the guest. If wait_ms > 0, block until a breakpoint/stop occurs (default 5000ms; 0 = return immediately). Returns stop info if it stopped.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        wait_ms: { type: 'number', description: 'How long to wait for a stop (default 5000, 0=fire and forget)' },
+      },
+    },
+  },
+  {
+    name: 'step_instruction',
+    description: 'Single-step the guest (interrupting it first if running). Returns rip and the next instructions.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        count: { type: 'number', description: 'Number of steps (default 1)' },
+      },
+    },
+  },
+  {
+    name: 'next_instruction',
+    description: 'Step over one source line / instruction (default 1).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        count: { type: 'number', description: 'Number of steps (default 1)' },
+      },
+    },
+  },
+  {
+    name: 'finish',
+    description: 'Run until the current function returns; shows the return value and caller frame.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'read_registers',
+    description: 'Read GPRs / rip / rsp / rflags. Default set: rip rsp rbp rax rbx rcx rdx rsi rdi r8-r15.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        regs: { type: 'array', items: { type: 'string' } },
+      },
+    },
+  },
+  {
+    name: 'read_memory',
+    description: 'Examine memory. addr: hex (bare <4GiB addresses are shifted by the kernel reloc base), $rip, or a symbol. unit: b/h/w/g. format: x/i/etc.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        addr: { type: 'string' },
+        count: { type: 'number', description: 'Items to show (default 8)' },
+        unit: { type: 'string', description: 'b, h, w, or g (default g)' },
+        format: { type: 'string', description: 'x (hex), i (instructions), etc (default x)' },
+      },
+      required: ['addr'],
+    },
+  },
+  {
+    name: 'write_memory',
+    description: 'Write raw bytes (hex string) to guest memory at addr.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        addr: { type: 'string' },
+        bytes_hex: { type: 'string', description: 'Even-length hex string, e.g. "9090c3"' },
+      },
+      required: ['addr', 'bytes_hex'],
+    },
+  },
+  {
+    name: 'disassemble',
+    description: 'Disassemble at a symbol or address. With a symbol, disassembles the whole function; with an address, `count` instructions (default 16).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        symbol: { type: 'string', description: 'Function symbol (takes precedence)' },
+        start_addr: { type: 'string', description: 'Hex address or expression' },
+        count: { type: 'number' },
+      },
+    },
+  },
+  {
+    name: 'backtrace',
+    description: 'Backtrace of the halted guest (default depth 12). Interrupts the guest first if it is running.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        depth: { type: 'number' },
+      },
+    },
+  },
+  {
+    name: 'jit_table',
+    description: 'Dump the kernel JIT function table (crate::jit::JIT_FN_TABLE): per-slot code pointer + length.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        max_entries: { type: 'number', description: 'Cap on slots printed (default 32)' },
+      },
+    },
+  },
+  {
+    name: 'jit_stats',
+    description: 'Read kernel JIT counters (compile counts, rejects, OOB, indirect-call stats, memory stats).',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'set_variable',
+    description: 'Evaluate a GDB statement, e.g. set $rax = 0 or set var x = 5.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        statement: { type: 'string' },
+      },
+      required: ['statement'],
+    },
+  },
+  {
+    name: 'print_symbol',
+    description: 'Print a GDB expression / symbol value, e.g. crate::jit::JIT_FN_TABLE[0].',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        expression: { type: 'string' },
+      },
+      required: ['expression'],
+    },
+  },
+  {
+    name: 'reloc',
+    description: 'Show or set the kernel runtime relocation base (default 0x8000000000, auto-detected from rip). Setting it reloads the symtab.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        offset_hex: { type: 'string', description: 'New base as hex, e.g. 0x8000000000. Omit to just query.' },
+      },
+    },
+  },
+  {
+    name: 'screenshot',
+    description: 'Capture the QEMU display (VGA framebuffer) as a PNG screenshot via the HMP monitor (screendump). Works while the guest is running or halted. Returns the saved file path and the image itself.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Output PNG path (default: target/x86_64-unknown-none/debug/screenshot.png)' },
+      },
+    },
+  },
+];
+
+// ── Tool implementation ────────────────────────────────────────────────────────
+
+async function callTool(name, args) {
+  switch (name) {
+    case 'qemu_start':
+      return text(await startQemu(false, !!args.halt));
+
+    case 'qemu_stop':
+      return text(stopQemu());
+
+    case 'qemu_status': {
+      const bits = [];
+      bits.push(`QEMU: ${qemuProc && !qemuProc.killed ? `running (pid ${qemuProc.pid}, uptime ${Math.round((Date.now() - qemuStartedAt) / 1000)}s)` : 'not running'}`);
+      bits.push(`gdb MI session: ${gdbAlive() ? 'attached' : 'none'}`);
+      bits.push(`target: ${targetConnected ? (targetRunning ? 'RUNNING' : 'halted') : 'disconnected'}`);
+      if (lastStop) bits.push(`last stop: ${lastStop.slice(0, 300)}`);
+      bits.push(`kernel reloc base: 0x${KRELOC.toString(16)}${relocDetected ? ' (detected)' : ' (default)'}`);
+      if (targetConnected) {
+        const r = await gdbConsole('info breakpoints', 5000);
+        if (r.ok) bits.push('breakpoints:\n' + r.output.trim());
+      }
+      return text(bits.join('\n'));
+    }
+
+    case 'serial_send': {
+      const payload = String(args.text) + (args.send_enter === false ? '' : '\r');
+      serialSend(payload);
+      await new Promise((r) => setTimeout(r, 300));
+      const out = serialLogBuf;
+      serialLogBuf = '';
+      return text(out || '(no serial output yet)');
+    }
+
+    case 'serial_read': {
+      if (args.clear) { serialLogBuf = ''; return text('(cleared)'); }
+      const out = serialLogBuf;
+      serialLogBuf = '';
+      return text(out || '(no new serial output)');
+    }
+
+    case 'gdb_cmd': {
+      const out = [];
+      for (const cmd of args.commands) {
+        const r = await gdbConsole(cmd);
+        out.push(`gdb> ${cmd}\n${(r.output + (r.ok ? '' : `\nERROR: ${r.msg} `)).trim() || '(no output)'}`);
+      }
+      return text(out.join('\n\n'));
+    }
+
+    case 'set_breakpoint': {
+      await ensureStopped().catch(() => {});   // ok to set while running; just be polite
+      await maybeDetectKreloc();
+      const loc = String(args.location).trim();
+      let r;
+      if (/^0x[0-9a-fA-F]+$/i.test(loc)) {
+        const v = BigInt(loc);
+        const rt = v < 0x100000000n ? v + KRELOC : v;
+        r = await miCmd(`break-insert *0x${rt.toString(16)}`);
+      } else {
+        r = await miCmd(`break-insert ${loc}`);
+        if (r.ok) {
+          // If the symtab somehow still resolved to a link address (<4GiB),
+          // shift it: delete and re-insert at the runtime address.
+          const am = /addr="([^"]+)"/.exec(r.result);
+          if (am) {
+            const av = BigInt(am[1]);
+            if (av < 0x100000000n && KRELOC !== 0n) {
+              const nm = /number="(\d+)"/.exec(r.result);
+              if (nm) await miCmd(`break-delete ${nm[1]}`);
+              r = await miCmd(`break-insert *0x${(av + KRELOC).toString(16)}`);
+            }
+          }
+        }
+      }
+      if (!r.ok) {
+        // Fallback: search for the function by its last :: segment.
+        const shortName = loc.split('::').pop();
+        const f = await gdbConsole(`info functions ${shortName}`, 8000);
+        const fm = /0x([0-9a-fA-F]+)\s+(\S*.*?)/.exec((f.output || '').split('\n').find((l) => l.includes(shortName)) || '');
+        if (fm) {
+          r = await miCmd(`break-insert *0x${fm[1]}`);
+          if (r.ok) r.note = `resolved via info functions: ${shortName}`;
+        }
+      }
+      if (!r.ok) return errText(`break-insert failed: ${r.msg}${r.note ? ' (' + r.note + ')' : ''}`);
+      const ib = await gdbConsole('info breakpoints', 5000);
+      return text(`breakpoint set.\n${ib.ok ? ib.output.trim() : ''}${r.note ? '\n(' + r.note + ')' : ''}`);
+    }
+
+    case 'delete_breakpoint': {
+      const r = await miCmd(`break-delete ${args.number}`);
+      return r.ok ? text(`breakpoint ${args.number} deleted`) : errText(r.msg);
+    }
+
+    case 'continue_': {
+      await maybeDetectKreloc();
+      if (targetRunning) {
+        return text('target is already running (breakpoints stay armed). Use serial_read / qemu_status to watch; backtrace etc. will interrupt it.');
+      }
+      const waitMs = args.wait_ms != null ? Number(args.wait_ms) : 5000;
+      const stopP = waitMs > 0 ? waitStop(waitMs) : Promise.resolve(null);
+      const r = await miCmd('exec-continue');
+      if (!r.ok) return errText('continue failed: ' + r.msg);
+      if (waitMs <= 0) return text('resumed (fire-and-forget)');
+      const stop = await stopP;
+      if (!stop) return text(`resumed; no stop within ${waitMs}ms (still running)`);
+      const bt = await gdbConsole(`bt 8`, 5000);
+      const regs = await gdbConsole('info registers rip rsp', 5000);
+      return text(`STOPPED:\n${stop}\n\n${regs.output.trim()}\n\n${bt.output.trim()}`);
+    }
+
+    case 'step_instruction':
+    case 'next_instruction': {
+      await ensureStopped();
+      const mi = name === 'step_instruction' ? 'exec-step' : 'exec-next';
+      const n = Math.max(1, Number(args.count || 1));
+      for (let i = 0; i < n; i++) {
+        const r = await miCmd(mi, 8000);
+        if (!r.ok) return errText(`${mi} failed: ${r.msg}`);
+        const stop = await waitStop(8000);
+        if (!stop) return errText('guest did not stop after step');
+      }
+      const regs = await gdbConsole('info registers rip', 5000);
+      const dis = await gdbConsole('x/4i $rip', 5000);
+      return text(`${lastStop}\n${regs.output.trim()}\n${dis.output.trim()}`);
+    }
+
+    case 'finish': {
+      await ensureStopped();
+      const r = await miCmd('exec-finish', 15000);
+      if (!r.ok) return errText('finish failed: ' + r.msg);
+      const stop = await waitStop(15000);
+      if (!stop) return errText('finish did not stop in time');
+      const bt = await gdbConsole('bt 4', 5000);
+      return text(`${stop}\n${bt.output.trim()}`);
+    }
+
+    case 'read_registers': {
+      await ensureStopped();
+      const regs = (args.regs && args.regs.length) ? args.regs : ['rip', 'rsp', 'rbp', 'rax', 'rbx', 'rcx', 'rdx', 'rsi', 'rdi', 'r8', 'r9', 'r10', 'r11', 'r12', 'r13', 'r14', 'r15'];
+      const r = await gdbConsole(`info registers ${regs.join(' ')}`, 8000);
+      return r.ok ? text(r.output.trim() || r.result) : errText(r.msg);
+    }
+
+    case 'read_memory': {
+      await ensureStopped();
+      await maybeDetectKreloc();
+      const count = Math.max(1, Number(args.count || 8));
+      const unit = args.unit || 'g';
+      const format = args.format || 'x';
+      const r = await gdbConsole(`x/${count}${unit}${format} ${relocAddr(args.addr)}`, 10000);
+      return r.ok ? text(r.output.trim() || r.result) : errText(r.msg);
+    }
+
+    case 'write_memory': {
+      await ensureStopped();
+      await maybeDetectKreloc();
+      const hex = String(args.bytes_hex).replace(/[^0-9a-fA-F]/g, '');
+      if (hex.length % 2) return errText('bytes_hex must have an even number of hex digits');
+      const addr = relocAddr(args.addr);
+      const out = [];
+      for (let i = 0; i < hex.length; i += 2) {
+        const r = await gdbConsole(`set {unsigned char}(${addr}+${i / 2}) = 0x${hex.slice(i, i + 2)}`, 5000);
+        if (!r.ok) return errText(`write at +${i / 2} failed: ${r.msg}`);
+        out.push(`wrote 0x${hex.slice(i, i + 2)} to ${addr}+${i / 2}`);
+      }
+      return text(out.join('\n'));
+    }
+
+    case 'disassemble': {
+      await ensureStopped().catch(() => {});
+      await maybeDetectKreloc();
+      if (args.symbol) {
+        const r = await gdbConsole(`disassemble ${args.symbol}`, 10000);
+        return r.ok ? text(r.output.trim()) : errText(r.msg);
+      }
+      const count = Math.max(1, Number(args.count || 16));
+      const addr = relocAddr(args.start_addr || '$rip');
+      const r = await gdbConsole(`x/${count}i ${addr}`, 10000);
+      return r.ok ? text(r.output.trim()) : errText(r.msg);
+    }
+
+    case 'backtrace': {
+      await ensureStopped();
+      const depth = Math.max(1, Number(args.depth || 12));
+      const r = await gdbConsole(`bt ${depth}`, 10000);
+      return r.ok ? text(r.output.trim() || r.result) : errText(r.msg);
+    }
+
+    case 'jit_table': {
+      await ensureStopped();
+      await maybeDetectKreloc();
+      const max = Math.max(1, Number(args.max_entries || 32));
+      const py = `
+import gdb
+t = None
+for name in ("crate::jit::JIT_FN_TABLE", "kernel::jit::JIT_FN_TABLE"):
+    try:
+        t = gdb.parse_and_eval(name)
+        break
+    except Exception:
+        pass
+if t is None:
+    print("JIT_FN_TABLE not found")
+else:
+    n = min(len(t), ${max})
+    for i in range(n):
+        e = t[i]
+        try:
+            ptr = int(e["ptr"]) if e.type.code == gdb.TYPE_CODE_STRUCT else int(e)
+            length = int(e["length"]) if e.type.code == gdb.TYPE_CODE_STRUCT else 0
+        except Exception:
+            ptr = -1; length = 0
+        if ptr:
+            print("slot[%d] ptr=0x%x len=%d" % (i, ptr, length))
+`;
+      const r = await gdbConsole('python\n' + py, 15000);
+      const out = (r.output || '').trim();
+      return r.ok && out ? text(out) : errText('jit_table read failed: ' + (r.msg || out || 'no output'));
+    }
+
+    case 'jit_stats': {
+      await ensureStopped();
+      await maybeDetectKreloc();
+      const py = `
+import gdb
+names = ["crate::jit::JIT_FN_TABLE", "kernel::jit::JIT_FN_TABLE"]
+counters = ["JIT_OOB_COUNT", "JIT_CALL_INDIRECT_COUNT", "JIT_CI_NO_JIT_COUNT",
+            "JIT_MISS_COUNT", "JIT_MEM_LEN", "JIT_CURRENT_PAGES",
+            "crate::jit::compile::JIT_REJECT_MULTIRET"]
+for n in names + counters:
+    for cand in (n, n.split("::")[-1]):
+        try:
+            v = gdb.parse_and_eval(cand)
+            print("%s = %s" % (cand, v))
+            break
+        except Exception:
+            pass
+`;
+      const r = await gdbConsole('python\n' + py, 15000);
+      const out = (r.output || '').trim();
+      return r.ok && out ? text(out) : errText('jit_stats read failed: ' + (r.msg || out || 'no output'));
+    }
+
+    case 'set_variable': {
+      await ensureStopped();
+      const r = await gdbConsole(String(args.statement), 8000);
+      return r.ok ? text((r.output || r.result || 'ok').trim()) : errText(r.msg);
+    }
+
+    case 'print_symbol': {
+      await ensureStopped();
+      await maybeDetectKreloc();
+      const r = await gdbConsole(`p ${args.expression}`, 10000);
+      return r.ok ? text((r.output || r.result || '').trim()) : errText(r.msg);
+    }
+
+    case 'reloc': {
+      if (args.offset_hex) {
+        const v = BigInt(args.offset_hex);
+        KRELOC = v;
+        relocDetected = true;
+        const r = await loadSymtab();
+        return text(`reloc base set to 0x${KRELOC.toString(16)}; symtab reload: ${r.ok ? 'ok' : 'FAILED — ' + r.msg}`);
+      }
+      return text(`kernel reloc base: 0x${KRELOC.toString(16)}${relocDetected ? ' (detected from rip)' : ' (default)'}`);
+    }
+
+    case 'screenshot': {
+      if (!monitorClient || monitorClient.destroyed) {
+        return errText('QEMU monitor not connected — call qemu_start first');
+      }
+      const outPng = args.path
+        ? path.resolve(String(args.path))
+        : path.join(ROOT, 'target/x86_64-unknown-none/debug/screenshot.png');
+      fs.mkdirSync(path.dirname(outPng), { recursive: true });
+      // screendump always writes PPM; convert to PNG when ImageMagick exists.
+      const ppm = outPng.replace(/\.(png|ppm)$/i, '') + '-raw.ppm';
+      try { fs.unlinkSync(ppm); } catch {}
+      const echo = await monitorCmd(`screendump ${ppm}`, 4000);
+      // QEMU writes the file when it processes the command; poll briefly.
+      const t0 = Date.now();
+      while (!fs.existsSync(ppm) && Date.now() - t0 < 4000) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      if (!fs.existsSync(ppm)) {
+        const tail = String(echo).replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').trim();
+        return errText(`screendump produced no file (monitor: ${tail.slice(-120)})`);
+      }
+      let finalPath = ppm;
+      let convErr = null;
+      try {
+        execFileSync('convert', [ppm, outPng], { stdio: 'pipe' });
+        finalPath = outPng;
+      } catch (e) {
+        convErr = e.message;
+      }
+      const stat = fs.statSync(finalPath);
+      const lines = [`screenshot saved: ${finalPath} (${(stat.size / 1024).toFixed(0)} KiB)`];
+      if (convErr) lines.push(`note: PPM->PNG conversion failed (${convErr.split('\n')[0]}); kept raw PPM`);
+      const content = [{ type: 'text', text: lines.join('\n') }];
+      if (/\.png$/i.test(finalPath)) {
+        content.push({
+          type: 'image',
+          data: fs.readFileSync(finalPath).toString('base64'),
+          mimeType: 'image/png',
+        });
+      }
+      return { content };
+    }
+
+    default:
+      return errText(`unknown tool: ${name}`);
+  }
+}
+
+// ── Server wiring ──────────────────────────────────────────────────────────────
+
+const server = new Server(
+  { name: 'mcp-qemu', version: '2.0.0' },
+  { capabilities: { tools: {} } },
+);
+
+server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOLS }));
+
+server.setRequestHandler(CallToolRequestSchema, async (req) => {
+  const { name, arguments: args } = req.params;
+  try {
+    return await callTool(name, args || {});
+  } catch (e) {
+    return errText(e && e.message ? e.message : String(e));
+  }
+});
+
+async function main() {
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+  process.stderr.write('mcp-qemu v2.0.0 ready (persistent GDB/MI session)\n');
+}
+
+function cleanup() {
+  try { stopQemu(); } catch {}
+  process.exit(0);
+}
+process.on('SIGINT', cleanup);
+process.on('SIGTERM', cleanup);
+process.on('exit', () => {
+  try { if (gdbProc) gdbProc.kill('SIGKILL'); } catch {}
+  try { if (serialClient) serialClient.destroy(); } catch {}
+  try { if (monitorClient) monitorClient.destroy(); } catch {}
+  try { fs.unlinkSync(SERIAL_SOCK); } catch {}
+  try { fs.unlinkSync(MON_SOCK); } catch {}
+});
+
+main().catch((e) => {
+  process.stderr.write(`mcp-qemu fatal: ${e && e.stack ? e.stack : e}\n`);
+  process.exit(1);
+});

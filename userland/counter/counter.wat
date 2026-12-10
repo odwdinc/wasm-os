@@ -3,7 +3,7 @@
   (import "env" "print_int" (func $print_int (param i32)))
   (import "env" "sleep_ms"  (func $sleep_ms  (param i32)))
 
-  (memory 1)
+  (memory (export "memory") 1)
   (data (i32.const 0) "counter: ")  ;; 9 bytes at offset 0
 
   ;; Counts from 1 to 5, printing each value and sleeping 200 ms between

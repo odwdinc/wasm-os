@@ -28,7 +28,7 @@
 
 use super::emit::{CodeBuf, Cond, Reg};
 use crate::wasm::loader::read_u32_leb128;
-use crate::wasm::interp::{read_i32_leb128, read_i64_leb128, HostFn, InterpError, MAX_LOCALS, MAX_TABLE};
+use crate::wasm::interp::{read_i32_leb128, read_i64_leb128, HostFn, InterpError, MAX_FUNCS, MAX_LOCALS, MAX_TABLE, MAX_TYPES};
 use crate::wasm::opcode;
 use core::ptr::addr_of_mut;
 
@@ -43,6 +43,8 @@ pub static mut JIT_HOST_VSP: usize = 0;
 pub static mut JIT_HOST_STATUS: i32 = 0;
 /// Set to true when a host call returns Yielded; propagated up JIT call chain.
 pub static mut JIT_YIELDED: bool = false;
+/// Set to true when a host call returns Exited (env.exit); checked by interpreter after JIT_YIELDED.
+pub static mut JIT_EXITED: bool = false;
 
 /// Per-opcode rejection counts: incremented when jit_compile_body hits `_ => return false`.
 /// Index = opcode byte value. Printed by compile_jit after compilation.
@@ -53,6 +55,11 @@ pub static mut JIT_REJECT_MULTIRET: u32 = 0;
 pub static mut JIT_REJECT_CALL_INDIRECT: u32 = 0;
 /// Functions rejected because a direct callee was not yet JIT-compiled.
 pub static mut JIT_REJECT_FWD_CALL: u32 = 0;
+/// Functions rejected because n_params + n_declared_locals > MAX_LOCALS.
+/// Caller-side locals area is fixed at MAX_LOCALS slots; exceeding it would
+/// have caused the prologue's zero-init loop to scribble over the caller's
+/// saved-regs / return-address slots.
+pub static mut JIT_REJECT_TOO_MANY_LOCALS: u32 = 0;
 
 /// Active WASM linear memory byte length — updated by compile_jit and jit_memory_grow.
 pub static mut JIT_MEM_LEN: usize = 0;
@@ -67,8 +74,37 @@ pub static mut JIT_WASM_TABLE: [u32; MAX_TABLE] = [u32::MAX; MAX_TABLE];
 /// Number of valid entries in JIT_WASM_TABLE.
 pub static mut JIT_WASM_TABLE_SIZE: u32 = 0;
 
+/// Signature index for every function, indexed by absolute function index
+/// (imports first, then defined).  Mirrors the interpreter's `all_func_types`.
+/// Published so `jit_call_indirect_dispatch` can perform the runtime type
+/// check that the interpreter does (`IndirectCallTypeMismatch`) — without it
+/// the JIT silently calls a table entry whose signature does not match the
+/// call site, marshalling arguments for the wrong layout.
+pub static mut JIT_ALL_FUNC_TYPES: [u32; MAX_FUNCS] = [u32::MAX; MAX_FUNCS];
+/// Parameter count per signature index.  Mirrors the interpreter's
+/// `type_param_counts`.
+pub static mut JIT_TYPE_PARAM_COUNTS: [u32; MAX_TYPES] = [0u32; MAX_TYPES];
+/// Result count per signature index.  Mirrors the interpreter's
+/// `type_result_counts`.
+pub static mut JIT_TYPE_RESULT_COUNTS: [u32; MAX_TYPES] = [0u32; MAX_TYPES];
+/// Number of `call_indirect` dispatches rejected for a signature mismatch.
+pub static mut JIT_REJECT_TYPE_MISMATCH: u32 = 0;
+
 /// Number of times a defined WASM function was dispatched via the interpreter instead of JIT.
 pub static mut JIT_MISS_COUNT: u64 = 0;
+
+/// Number of JIT OOB memory-access traps fired (bounds check failed → early return 0).
+pub static mut JIT_OOB_COUNT: u64 = 0;
+
+/// When true, the JIT's out-of-bounds trap path calls `jit_oob_dbg` to report
+/// the failing effective address.  Costs ~35 bytes per memory access, so turn
+/// it off once the trap is understood.
+const JIT_OOB_TRACE: bool = false;
+
+/// call_indirect dispatch counter — incremented each time the runtime dispatcher fires.
+pub static mut JIT_CALL_INDIRECT_COUNT: u64 = 0;
+/// call_indirect no-jit counter — target not compiled, call skipped.
+pub static mut JIT_CI_NO_JIT_COUNT: u64 = 0;
 
 /// Trampoline called from JIT code when invoking a host function.
 ///
@@ -80,19 +116,165 @@ pub unsafe extern "C" fn jit_call_host(fn_ptr: usize, mem_ptr: *mut u8, mem_len:
     let host_fn: HostFn = core::mem::transmute(fn_ptr);
     let mem = core::slice::from_raw_parts_mut(mem_ptr, mem_len);
     JIT_HOST_STATUS = 0;
-    match host_fn(&mut JIT_HOST_VSTACK, &mut JIT_HOST_VSP, mem) {
+    
+    // Create raw pointers to the statics
+    let stack_ptr = &raw mut JIT_HOST_VSTACK;
+    let sp_ptr = &raw mut JIT_HOST_VSP;
+    
+    // Convert raw pointers back to references for the host_fn call
+    // SAFETY: We have exclusive access to these statics during this function call
+    match host_fn(&mut *stack_ptr, &mut *sp_ptr, mem) {
         Ok(()) => {
-            if JIT_HOST_VSP > 0 { JIT_HOST_VSTACK[JIT_HOST_VSP - 1] } else { 0 }
+            if *sp_ptr > 0 {
+                (*stack_ptr)[*sp_ptr - 1]
+            } else {
+                0
+            }
         }
         Err(InterpError::Yielded) => {
             JIT_YIELDED = true;
             JIT_HOST_STATUS = 1;
             0
         }
+        Err(InterpError::Exited) => {
+            JIT_EXITED = true;
+            JIT_HOST_STATUS = 2;
+            0
+        }
         Err(_) => {
             JIT_HOST_STATUS = 2;
             0
         }
+    }
+}
+
+/// Trampoline called from JIT code for every `call_indirect`.
+///
+/// Performs the runtime table lookup and dispatches to either:
+///   - the JIT-compiled function (if `JIT_FN_TABLE[abs_fn_idx] != 0`), or
+///   - the host import (if `JIT_HOST_FN_TABLE[abs_fn_idx] != 0`), or
+///   - traps via JIT_YIELDED if neither is available.
+///
+/// `locals_ptr` is the pre-filled locals area on the caller's x86 stack
+/// (params occupy slots `[0, n_params)`; declared locals beyond that are
+/// already zeroed by the caller).
+///
+/// # Safety
+/// Called from emitted machine code.  All pointers must be valid for the
+/// duration of the call; the static tables must be initialised.
+#[no_mangle]
+pub unsafe extern "C" fn jit_call_indirect_dispatch(
+    table_idx:     u32,
+    expected_type: u32,
+    n_results:     u32,
+    locals_ptr:    *mut i64,
+    mem_ptr:       *mut u8,
+    globals_ptr:   *mut i64,
+) -> i64 {
+    JIT_CALL_INDIRECT_COUNT += 1;
+
+    // Arity is derived from the call site's signature index rather than passed
+    // separately, so the second argument slot carries `expected_type` and the
+    // type check below can compare type indices directly.
+    let n_params: u32 = if (expected_type as usize) < MAX_TYPES {
+        JIT_TYPE_PARAM_COUNTS[expected_type as usize]
+    } else {
+        0
+    };
+
+    let tbl_size = JIT_WASM_TABLE_SIZE;
+    if table_idx >= tbl_size {
+        crate::println!("[jit] indirect call OOB: idx={} >= size={}", table_idx, tbl_size);
+        JIT_YIELDED = true;
+        return 0;
+    }
+
+    let table_ptr = &raw const JIT_WASM_TABLE;
+    let abs_fn_idx = (*table_ptr)[table_idx as usize];
+    if abs_fn_idx == u32::MAX {
+        crate::println!("[jit] indirect call to null entry, idx={}", table_idx);
+        JIT_YIELDED = true;
+        return 0;
+    }
+    let abs = abs_fn_idx as usize;
+    if abs >= crate::jit::JIT_TABLE_SIZE {
+        crate::println!("[jit] indirect call: abs_idx={} out of range", abs);
+        JIT_YIELDED = true;
+        return 0;
+    }
+
+    // Runtime signature check — mirrors the interpreter's
+    // `IndirectCallTypeMismatch`, which compares type *indices*, not arity.
+    // The emitted code marshals arguments according to the call site's
+    // signature; a table entry with a different (even structurally identical)
+    // type index means the callee would read its params from the wrong slots.
+    // Comparing indices directly is the spec-correct check and is strictly
+    // stronger than comparing param/result counts.
+    let sig = JIT_ALL_FUNC_TYPES[abs];
+    if sig != expected_type {
+        crate::println!(
+            "[jit] indirect call type mismatch: idx={} abs={} expected_type={} actual_type={}",
+            table_idx, abs, expected_type, sig
+        );
+        JIT_REJECT_TYPE_MISMATCH += 1;
+        JIT_YIELDED = true;
+        return 0;
+    }
+
+    // Try JIT path first.
+    let jit_tbl = &raw const crate::jit::JIT_FN_TABLE;
+    let jit_ptr = (*jit_tbl)[abs];
+    if jit_ptr != 0 {
+        let fn_ptr: crate::jit::emit::JitFn = core::mem::transmute(jit_ptr);
+        return fn_ptr(mem_ptr, globals_ptr, locals_ptr);
+    }
+
+    // Try host path.
+    let host_tbl = &raw const crate::jit::JIT_HOST_FN_TABLE;
+    let host_ptr = (*host_tbl)[abs];
+    if host_ptr != 0 {
+        let np = n_params as usize;
+        let stack_ptr = &raw mut JIT_HOST_VSTACK;
+        let sp_ptr    = &raw mut JIT_HOST_VSP;
+        // Marshal params from locals[0..n_params] → JIT_HOST_VSTACK[0..n_params].
+        for i in 0..np {
+            (*stack_ptr)[i] = *locals_ptr.add(i);
+        }
+        *sp_ptr = np;
+
+        let host_fn: HostFn = core::mem::transmute(host_ptr);
+        let mem = core::slice::from_raw_parts_mut(mem_ptr, JIT_MEM_LEN);
+        JIT_HOST_STATUS = 0;
+        match host_fn(&mut *stack_ptr, &mut *sp_ptr, mem) {
+            Ok(()) => {
+                if n_results > 0 && *sp_ptr > 0 {
+                    (*stack_ptr)[*sp_ptr - 1]
+                } else {
+                    0
+                }
+            }
+            Err(InterpError::Yielded) => {
+                JIT_YIELDED     = true;
+                JIT_HOST_STATUS = 1;
+                0
+            }
+            Err(InterpError::Exited) => {
+                JIT_EXITED      = true;
+                JIT_HOST_STATUS = 2;
+                JIT_YIELDED     = true;
+                0
+            }
+            Err(_) => {
+                JIT_HOST_STATUS = 2;
+                JIT_YIELDED     = true;
+                0
+            }
+        }
+    } else {
+        JIT_CI_NO_JIT_COUNT += 1;
+        crate::println!("[jit] indirect call: abs={} not dispatchable (jit=0, host=0)", abs);
+        JIT_YIELDED = true;
+        0
     }
 }
 
@@ -105,6 +287,7 @@ pub unsafe extern "C" fn jit_call_host(fn_ptr: usize, mem_ptr: *mut u8, mem_len:
 pub unsafe extern "C" fn jit_memory_grow(delta: u64, mem_ptr: *mut u8) -> i64 {
     let delta = delta as u32;
     let old   = JIT_CURRENT_PAGES as u32;
+    // crate::println!("[jit_memory_grow] delta={} old={} max={}", delta, old, JIT_MAX_PAGES);
     if (old as u64).saturating_add(delta as u64) <= JIT_MAX_PAGES {
         let old_bytes = old as usize * 65536;
         let new_bytes = (old + delta) as usize * 65536;
@@ -112,8 +295,10 @@ pub unsafe extern "C" fn jit_memory_grow(delta: u64, mem_ptr: *mut u8) -> i64 {
         core::slice::from_raw_parts_mut(mem_ptr.add(old_bytes), new_bytes - old_bytes).fill(0);
         JIT_CURRENT_PAGES = (old + delta) as u64;
         JIT_MEM_LEN       = new_bytes;
+        // crate::println!("[jit_memory_grow] grew to {} pages ({}B)", JIT_CURRENT_PAGES, JIT_MEM_LEN);
         old as i64
     } else {
+        crate::println!("[jit_memory_grow] FAIL: {} + {} > max {}", old, delta, JIT_MAX_PAGES);
         -1
     }
 }
@@ -140,6 +325,19 @@ pub unsafe extern "C" fn jit_memory_fill(dst: u64, val: u64, count: u64, mem_ptr
     let d = dst as usize;
     if d.saturating_add(n) <= JIT_MEM_LEN {
         core::ptr::write_bytes(mem_ptr.add(d), val as u8, n);
+    }
+}
+
+
+pub fn print_jit_reject_stats() {
+    #[allow(static_mut_refs)]
+    unsafe {
+        crate::println!("[jit] reject stats:");
+        for (op, &count) in JIT_REJECT_OPS.iter().enumerate() {
+            if count > 0 {
+                crate::println!("  op 0x{:02X}: {}", op, count);
+            }
+        }
     }
 }
 
@@ -182,9 +380,11 @@ pub struct CallTarget {
     pub n_results: usize,
     pub is_host:   bool,
     /// Host function may return Yielded (sleep_ms, yield).
+    #[allow(dead_code)]
     pub may_yield: bool,
 }
 
+#[allow(dead_code)]
 const BLANK_TARGET: CallTarget = CallTarget {
     fn_ptr: 0, n_params: 0, n_results: 0, is_host: false, may_yield: false,
 };
@@ -212,12 +412,127 @@ fn jit_fn_table_addr() -> u64 {
     addr_of_mut!(crate::jit::JIT_FN_TABLE) as u64
 }
 #[inline(always)]
+fn jit_null_slot_dbg_addr() -> u64 {
+    jit_null_slot_dbg as *const () as usize as u64
+}
+
+/// Diagnostic: a direct JIT call resolved `JIT_FN_TABLE[callee_idx]` to NULL,
+/// so the callee was skipped and 0 was returned in its place.  This is
+/// indistinguishable from a callee that legitimately returns 0, so report it
+/// rather than letting it masquerade as a real result.
+#[no_mangle]
+pub extern "C" fn jit_null_slot_dbg(callee_idx: u64) {
+    unsafe { JIT_NULL_SLOT_COUNT += 1; }
+    if unsafe { JIT_NULL_SLOT_COUNT } <= 20 {
+        crate::println!("[jit] NULL SLOT: direct call to uncompiled fn idx={}", callee_idx);
+    }
+}
+
+/// Count of direct JIT calls that hit an empty `JIT_FN_TABLE` slot.
+pub static mut JIT_NULL_SLOT_COUNT: u64 = 0;
+
+/// When this holds a function's absolute index, the JIT emits entry/exit
+/// tracing for that function alone.  `u32::MAX` disables tracing.
+///
+/// Used to answer "does this function return early, or return a wrong value?"
+/// without guessing — the trace prints RSP at entry and RAX/RSP at exit.
+pub static mut JIT_TRACE_FN: u32 = u32::MAX; // disabled — br_table fix confirmed
+
+/// When this holds a function's absolute index, `interp.rs` prints that
+/// function's WASM body bytes and signature before compiling it.  `u32::MAX`
+/// disables the dump.  Pair with `JIT_TRACE_FN` to relate emitted behaviour
+/// back to the source bytecode.
+pub static mut JIT_DUMP_FN: u32 = u32::MAX; // disabled — fn 58/84 verified; fn 53 dumped, see docs §4f
+
+/// Cap on trace lines.  The traced function is usually called in the inner
+/// loop, so uncapped printing would bury the run in serial output.
+const JIT_TRACE_LIMIT: u64 = 60;
+static mut JIT_TRACE_COUNT: u64 = 0;
+
+/// Print on entry to a traced JIT function.  RSP here is the WASM operand-stack
+/// depth at the top of the function frame; `l0`/`l1` are the first two entries
+/// of the caller-provided locals area, i.e. param[0] and param[1].
+#[no_mangle]
+pub extern "C" fn jit_trace_entry(fn_idx: u64, rsp: u64, l0: u64, l1: u64) {
+    unsafe { JIT_TRACE_COUNT += 1; }
+    if unsafe { JIT_TRACE_COUNT } <= JIT_TRACE_LIMIT {
+        crate::println!(
+            "[jit-trace] fn={} ENTER rsp={:#x} p0={:#x} p1={:#x}",
+            fn_idx, rsp, l0, l1
+        );
+    }
+}
+
+/// Print on exit from a traced JIT function.  `rax` is the value that will be
+/// returned to the caller.
+#[no_mangle]
+pub extern "C" fn jit_trace_ret(fn_idx: u64, rsp: u64, rax: u64) {
+    unsafe { JIT_TRACE_COUNT += 1; }
+    if unsafe { JIT_TRACE_COUNT } <= JIT_TRACE_LIMIT {
+        crate::println!(
+            "[jit-trace] fn={} EXIT  rsp={:#x} rax={:#x} yielded={} exited={} oob={} nullslot={}",
+            fn_idx, rsp, rax,
+            unsafe { JIT_YIELDED }, unsafe { JIT_EXITED },
+            unsafe { JIT_OOB_COUNT }, unsafe { JIT_NULL_SLOT_COUNT },
+        );
+    }
+}
+
+/// Diagnostic: called from the JIT's out-of-bounds memory-access trap path.
+///
+/// The trap path returns 0 without printing anything, which is
+/// indistinguishable from a callee that legitimately returns 0 — exactly the
+/// symptom under investigation.  This reports the failing effective address
+/// and the current linear-memory length so a spuriously-trapping load can be
+/// told apart from a genuinely out-of-range one.
+static mut JIT_OOB_TRACE_COUNT: u64 = 0;
+
+#[no_mangle]
+pub extern "C" fn jit_oob_dbg(ea: u64, mem_len: u64) {
+    unsafe { JIT_OOB_TRACE_COUNT += 1; }
+    if unsafe { JIT_OOB_TRACE_COUNT } <= 20 {
+        crate::println!(
+            "[jit-oob] #{} ea={:#x} mem_len={:#x} oob_count={}",
+            unsafe { JIT_OOB_TRACE_COUNT }, ea, mem_len, unsafe { JIT_OOB_COUNT }
+        );
+    }
+}
+
+#[inline(always)]
+fn jit_oob_dbg_addr() -> u64 {
+    jit_oob_dbg as *const () as usize as u64
+}
+
+#[inline(always)]
+fn jit_trace_entry_addr() -> u64 {
+    jit_trace_entry as *const () as usize as u64
+}
+
+#[inline(always)]
+fn jit_trace_ret_addr() -> u64 {
+    jit_trace_ret as *const () as usize as u64
+}
+#[inline(always)]
 fn jit_call_host_addr() -> u64 {
-    jit_call_host as usize as u64
+    jit_call_host as *const () as usize as u64
 }
 #[inline(always)]
 fn jit_mem_len_addr() -> u64 {
     addr_of_mut!(JIT_MEM_LEN) as u64
+}
+#[inline(always)]
+fn jit_oob_count_addr() -> u64 {
+    addr_of_mut!(JIT_OOB_COUNT) as u64
+}
+#[inline(always)]
+#[allow(dead_code)]
+fn jit_call_indirect_count_addr() -> u64 {
+    addr_of_mut!(JIT_CALL_INDIRECT_COUNT) as u64
+}
+#[inline(always)]
+#[allow(dead_code)]
+fn jit_ci_no_jit_count_addr() -> u64 {
+    addr_of_mut!(JIT_CI_NO_JIT_COUNT) as u64
 }
 #[inline(always)]
 fn jit_current_pages_addr() -> u64 {
@@ -225,23 +540,29 @@ fn jit_current_pages_addr() -> u64 {
 }
 #[inline(always)]
 fn jit_memory_grow_fn_addr() -> u64 {
-    jit_memory_grow as usize as u64
+    jit_memory_grow as *const () as usize as u64
 }
 #[inline(always)]
+fn jit_call_indirect_dispatch_addr() -> u64 {
+    jit_call_indirect_dispatch as *const () as usize as u64
+}
+#[inline(always)]
+#[allow(dead_code)]
 fn jit_wasm_table_addr() -> u64 {
     addr_of_mut!(JIT_WASM_TABLE) as u64
 }
 #[inline(always)]
+#[allow(dead_code)]
 fn jit_wasm_table_size_addr() -> u64 {
     addr_of_mut!(JIT_WASM_TABLE_SIZE) as u64
 }
 #[inline(always)]
 fn jit_memory_copy_fn_addr() -> u64 {
-    jit_memory_copy as usize as u64
+    jit_memory_copy as *const () as usize as u64
 }
 #[inline(always)]
 fn jit_memory_fill_fn_addr() -> u64 {
-    jit_memory_fill as usize as u64
+    jit_memory_fill as *const () as usize as u64
 }
 
 // ── Main compile function ─────────────────────────────────────────────────────
@@ -274,12 +595,56 @@ pub fn jit_compile_body(
 ) -> bool {
     if result_count > 1 { unsafe { JIT_REJECT_MULTIRET += 1; } return false; }
 
+    // Callers (emit_jit_call / emit_call_indirect) allocate exactly
+    // MAX_LOCALS*8 bytes for the locals area before invoking us.  Our prologue
+    // zero-writes [r13 + i*8] for i in [n_params, n_params+n_declared_locals).
+    // If that range exceeds MAX_LOCALS we'd write past the locals area into
+    // the caller's stack — eventually corrupting saved-regs / return addresses
+    // for ancestor frames and producing the classic "ret to 0" crash.
+    if n_params + n_declared_locals > MAX_LOCALS {
+        unsafe { JIT_REJECT_TOO_MANY_LOCALS += 1; }
+        crate::println!(
+            "[jit] fn abs={} REJECT too_many_locals: {}+{}>{}",
+            func_abs_idx, n_params, n_declared_locals, MAX_LOCALS
+        );
+        return false;
+    }
+
     // ── Prologue ─────────────────────────────────────────────────────────────
     buf.emit_prologue();
     buf.emit_mov_rr(Reg::R15, Reg::Rdi); // mem base
     buf.emit_mov_rr(Reg::R14, Reg::Rsi); // globals base
     buf.emit_mov_rr(Reg::R13, Reg::Rdx); // locals base (caller-provided)
     buf.emit_mov_rr(Reg::R12, Reg::Rsp); // WASM stack base (for unwind on return)
+
+    // Reserve the control-frame RSP save area directly below R12.
+    //
+    // The JIT uses RSP as the WASM operand stack, so a `br`/`br_if`/`br_table`
+    // out of a block/loop/if must restore RSP to that frame's entry depth —
+    // otherwise every subsequent load reads the wrong slot.  Each control frame
+    // records its entry RSP at [r12 - 8*(idx+1)] and branches restore it.
+    //
+    // Reserving here, before any WASM operand pushes, keeps the area clear of
+    // operand-stack traffic.  R12 itself still names the WASM stack base, so
+    // the return path's `mov rsp, r12` is unaffected.
+    buf.emit_sub_rsp_i32((MAX_JIT_CTRL * 8) as u32);
+
+    // Entry trace (opt-in via JIT_TRACE_FN).  RSP is 16-byte aligned here: the
+    // prologue is 6 pushes (48) + `sub rsp, 8` = 56, turning the SysV entry
+    // value of ≡8 (mod 16) into ≡0, and the 512-byte control-frame reservation
+    // above keeps it ≡0 — so the `call` below is correctly aligned.
+    if unsafe { JIT_TRACE_FN } == func_abs_idx as u32 {
+        buf.emit_mov_ri64(Reg::Rdi, func_abs_idx as u64);
+        buf.emit_mov_rr(Reg::Rsi, Reg::Rsp);
+        // Params live in the caller-provided locals area, which R13 now names
+        // (RDX was moved into it just above).  Printing them distinguishes a
+        // miscompiled body from a caller that marshalled the wrong arguments —
+        // the two look identical from the return value alone.
+        buf.emit_load_mem(Reg::Rdx, Reg::R13, 0);
+        buf.emit_load_mem(Reg::Rcx, Reg::R13, 8);
+        buf.emit_mov_ri64(Reg::Rax, jit_trace_entry_addr());
+        buf.emit_call_r(Reg::Rax);
+    }
 
     // Zero declared locals (params already filled by caller).
     if n_declared_locals > 0 {
@@ -297,6 +662,9 @@ pub fn jit_compile_body(
     macro_rules! ctrl_push {
         ($frame:expr) => {{
             if ctrl_depth >= MAX_JIT_CTRL { return false; }
+            // Record this frame's entry RSP so a branch to it can restore the
+            // WASM operand stack.  Slot: [r12 - 8*(idx+1)].
+            buf.emit_save_rsp_r12(-(((ctrl_depth as i32) + 1) * 8));
             ctrl[ctrl_depth] = $frame;
             ctrl_depth += 1;
         }};
@@ -325,41 +693,11 @@ pub fn jit_compile_body(
         }};
     }
 
-    macro_rules! emit_fwd_jnz {
-        ($buf:expr) => {{
-            $buf.emit_u8(0x0F); $buf.emit_u8(0x85); // JNZ rel32
-            let p = $buf.pos();
-            $buf.emit_u32(0);
-            p
-        }};
-    }
-
-    // Add a patch site to a ctrl frame's patch list.
-    macro_rules! add_patch {
-        ($frame:expr, $patch_pos:expr) => {{
-            if $frame.patch_count >= MAX_PATCHES { return false; }
-            $frame.patches[$frame.patch_count] = $patch_pos;
-            $frame.patch_count += 1;
-        }};
-    }
-
-    // Resolve all patches in a ctrl frame to the current buf position.
-    macro_rules! resolve_patches {
-        ($buf:expr, $frame:expr) => {{
-            let target = $buf.pos();
-            for pi in 0..$frame.patch_count {
-                let pp = $frame.patches[pi];
-                $buf.patch_rel32(pp, pp + 4, target);
-            }
-        }};
-    }
-
-    // Emit early return (used when yield/trap is detected mid-function).
-    // Unwinds WASM stack via R12, emits epilogue.
     macro_rules! emit_early_return {
         ($buf:expr) => {{
             $buf.emit_mov_rr(Reg::Rsp, Reg::R12);
-            $buf.emit_mov_ri32(Reg::Rax, 0);
+            $buf.emit_xor_rr(Reg::Rax, Reg::Rax); // Return 0
+            emit_trace_ret($buf, func_abs_idx);
             $buf.emit_epilogue();
         }};
     }
@@ -444,9 +782,10 @@ pub fn jit_compile_body(
             opcode::OP_IF => {
                 if ip >= body.len() { return false; }
                 ip += 1; // blocktype
-                // Pop condition: test rax, rax; jz else_or_end
+                // Pop condition: test eax, eax; jz else_or_end
+                // 32-bit `test` — the condition is a WASM i32, see `emit_test32`.
                 buf.emit_pop(Reg::Rax);
-                buf.emit_test_rr(Reg::Rax);
+                emit_test32(buf, Reg::Rax);
                 let else_patch = emit_fwd_jz!(buf);
                 ctrl_push!(JitCtrl {
                     kind: JitBlockKind::If,
@@ -475,7 +814,7 @@ pub fn jit_compile_body(
             opcode::OP_END => {
                 if ctrl_depth == 0 {
                     // Function end: implicit return.
-                    emit_fn_return(buf, result_count);
+                    emit_fn_return(buf, result_count, func_abs_idx);
                     return true;
                 }
                 // End of block/loop/if.
@@ -503,9 +842,9 @@ pub fn jit_compile_body(
             opcode::OP_BR_IF => {
                 let Some((n, sz)) = read_u32_leb128(&body[ip..]) else { return false; };
                 ip += sz;
-                // Pop condition.
+                // Pop condition (a WASM i32) — 32-bit `test`, see `emit_test32`.
                 buf.emit_pop(Reg::Rax);
-                buf.emit_test_rr(Reg::Rax);
+                emit_test32(buf, Reg::Rax);
                 if !emit_br_if(buf, &mut ctrl, ctrl_depth, n as usize) { return false; }
             }
 
@@ -551,7 +890,7 @@ pub fn jit_compile_body(
             }
 
             opcode::OP_RETURN => {
-                emit_fn_return(buf, result_count);
+                emit_fn_return(buf, result_count, func_abs_idx);
                 // Continue parsing — do NOT stop here.  Code after a mid-block
                 // `return` is unreachable but we still need to process the
                 // remaining opcodes (especially OP_END) so that pending jz/jmp
@@ -568,16 +907,18 @@ pub fn jit_compile_body(
                 let callee = callee as usize;
                 if callee >= targets.len() { return false; }
                 let tgt = targets[callee];
-                if tgt.fn_ptr == 0 && !tgt.is_host {
-                    // Not yet JIT'd: allow if it's a self-recursive call (this
-                    // function's own slot — JIT_FN_TABLE is populated after
-                    // compilation completes so the runtime call will resolve).
-                    // Reject anything else (callee not yet JIT compiled).
-                    if callee != func_abs_idx {
-                        unsafe { JIT_REJECT_FWD_CALL += 1; }
-                        return false;
-                    }
-                }
+                // if tgt.fn_ptr == 0 && !tgt.is_host {
+                //     // Not yet JIT'd: allow if it's a self-recursive call (this
+                //     // function's own slot — JIT_FN_TABLE is populated after
+                //     // compilation completes so the runtime call will resolve).
+                //     // Reject anything else (callee not yet JIT compiled).
+                //     if callee != func_abs_idx {
+                //         unsafe { JIT_REJECT_FWD_CALL += 1; }
+                //         return false;
+                //     }
+                // }
+
+                // Just emit the call - it will load from JIT_FN_TABLE at runtime
                 if tgt.is_host {
                     emit_host_call(buf, callee, tgt.n_params, tgt.n_results, tgt.fn_ptr);
                     // Check for yield/trap after host call.
@@ -599,15 +940,16 @@ pub fn jit_compile_body(
                 }
             }
 
-            // call_indirect: runtime table lookup + JIT dispatch.
+            // call_indirect: runtime table lookup via Rust trampoline.
             opcode::OP_CALL_INDIRECT => {
                 let Some((type_idx, n1)) = read_u32_leb128(&body[ip..]) else { return false; };
                 let Some((_, n2))       = read_u32_leb128(&body[ip + n1..]) else { return false; };
-                ip += n1 + n2; // skip type_idx and table_idx (always 0)
+                ip += n1 + n2; // skip type_idx and table_idx
                 let type_idx = type_idx as usize;
                 let ci_params  = if type_idx < type_count { type_param_counts[type_idx]  } else { 0 };
                 let ci_results = if type_idx < type_count { type_result_counts[type_idx] } else { 0 };
-                emit_call_indirect(buf, ci_params, ci_results);
+                if ci_params > MAX_LOCALS { return false; }
+                emit_call_indirect(buf, ci_params, ci_results, type_idx);
                 emit_yield_check!(buf);
             }
 
@@ -618,7 +960,8 @@ pub fn jit_compile_body(
                 buf.emit_pop(Reg::Rcx); // cond
                 buf.emit_pop(Reg::Rdx); // b
                 buf.emit_pop(Reg::Rax); // a
-                buf.emit_test_rr(Reg::Rcx);
+                // cond is a WASM i32 — 32-bit `test`, see `emit_test32`.
+                emit_test32(buf, Reg::Rcx);
                 // cmovz rax, rdx  (if cond==0, rax = b)
                 // REX.W + 0F 44 /r  (CMOVZ r64, r/m64)
                 buf.emit_rex_rr(Reg::Rax, Reg::Rdx);
@@ -694,24 +1037,51 @@ pub fn jit_compile_body(
                 buf.emit_push(Reg::Rax);
             }
 
+            opcode::OP_F32_CONST => {
+                // 4 raw bytes (IEEE 754 single), zero-extended to i64
+                if ip + 4 > body.len() { return false; }
+                let bits = u32::from_le_bytes([body[ip], body[ip+1], body[ip+2], body[ip+3]]);
+                ip += 4;
+                buf.emit_mov_ri64(Reg::Rax, bits as u64);
+                buf.emit_push(Reg::Rax);
+            }
+
+            opcode::OP_F64_CONST => {
+                // 8 raw bytes (IEEE 754 double), carried as i64 bit pattern
+                if ip + 8 > body.len() { return false; }
+                let bits = u64::from_le_bytes([
+                    body[ip],   body[ip+1], body[ip+2], body[ip+3],
+                    body[ip+4], body[ip+5], body[ip+6], body[ip+7],
+                ]);
+                ip += 8;
+                buf.emit_mov_ri64(Reg::Rax, bits);
+                buf.emit_push(Reg::Rax);
+            }
+
             // ── i32 comparisons ───────────────────────────────────────────────
             // Pattern: pop rcx (rhs), pop rax (lhs), cmp rax,rcx, setcc al, movzx rax,al, push rax
 
             opcode::OP_I32_EQZ => {
+                // 32-bit `test eax, eax`, not the 64-bit form — see `emit_test32`
+                // and `emit_icmp32`.
                 buf.emit_pop(Reg::Rax);
-                buf.emit_test_rr(Reg::Rax);
+                emit_test32(buf, Reg::Rax);
                 emit_setcc_push(buf, Cond::E);
             }
-            opcode::OP_I32_EQ => { emit_icmp(buf, Cond::E);  }
-            opcode::OP_I32_NE => { emit_icmp(buf, Cond::NE); }
-            opcode::OP_I32_LT_S => { emit_icmp(buf, Cond::L);  }
-            opcode::OP_I32_LT_U => { emit_icmp(buf, Cond::B);  }
-            opcode::OP_I32_GT_S => { emit_icmp(buf, Cond::G);  }
-            opcode::OP_I32_GT_U => { emit_icmp(buf, Cond::A);  }
-            opcode::OP_I32_LE_S => { emit_icmp(buf, Cond::LE); }
-            opcode::OP_I32_LE_U => { emit_icmp(buf, Cond::BE); }
-            opcode::OP_I32_GE_S => { emit_icmp(buf, Cond::GE); }
-            opcode::OP_I32_GE_U => { emit_icmp(buf, Cond::AE); }
+            // All i32 comparisons go through `emit_icmp32` (32-bit `cmp`), not
+            // the 64-bit `emit_icmp` used for i64 — see its doc comment.  The
+            // unsigned codes happen to agree under zero-extension, but the
+            // signed ones are outright wrong without it.
+            opcode::OP_I32_EQ => { emit_icmp32(buf, Cond::E);  }
+            opcode::OP_I32_NE => { emit_icmp32(buf, Cond::NE); }
+            opcode::OP_I32_LT_S => { emit_icmp32(buf, Cond::L);  }
+            opcode::OP_I32_LT_U => { emit_icmp32(buf, Cond::B);  }
+            opcode::OP_I32_GT_S => { emit_icmp32(buf, Cond::G);  }
+            opcode::OP_I32_GT_U => { emit_icmp32(buf, Cond::A);  }
+            opcode::OP_I32_LE_S => { emit_icmp32(buf, Cond::LE); }
+            opcode::OP_I32_LE_U => { emit_icmp32(buf, Cond::BE); }
+            opcode::OP_I32_GE_S => { emit_icmp32(buf, Cond::GE); }
+            opcode::OP_I32_GE_U => { emit_icmp32(buf, Cond::AE); }
 
             // ── i64 comparisons ───────────────────────────────────────────────
             opcode::OP_I64_EQZ => {
@@ -742,19 +1112,19 @@ pub fn jit_compile_body(
             opcode::OP_I32_SHL => {
                 buf.emit_pop(Reg::Rcx); // shift count
                 buf.emit_pop(Reg::Rax);
-                buf.emit_shl_rcx(Reg::Rax);
+                buf.emit_shl32_rcx(Reg::Rax);
                 buf.emit_push(Reg::Rax);
             }
             opcode::OP_I32_SHR_U => {
                 buf.emit_pop(Reg::Rcx);
                 buf.emit_pop(Reg::Rax);
-                buf.emit_shr_rcx(Reg::Rax);
+                buf.emit_shr32_rcx(Reg::Rax);
                 buf.emit_push(Reg::Rax);
             }
             opcode::OP_I32_SHR_S => {
                 buf.emit_pop(Reg::Rcx);
                 buf.emit_pop(Reg::Rax);
-                buf.emit_sar_rcx(Reg::Rax);
+                buf.emit_sar32_rcx(Reg::Rax);
                 buf.emit_push(Reg::Rax);
             }
 
@@ -1005,6 +1375,258 @@ pub fn jit_compile_body(
                 buf.emit_push(Reg::Rax);
             }
 
+            // ── f64 comparisons (SSE2) ───────────────────────────────────────
+            // WASM spec: all comparisons return 0 if either operand is NaN.
+            // After `ucomisd xmm0(lhs), xmm1(rhs)`:
+            //   lhs > rhs  → CF=0 ZF=0 PF=0
+            //   lhs = rhs  → CF=0 ZF=1 PF=0
+            //   lhs < rhs  → CF=1 ZF=0 PF=0
+            //   unordered  → CF=1 ZF=1 PF=1
+            // ge/gt can use a single setcc because NaN forces CF=1 (setae→0, seta→0).
+            // eq/ne/lt/le need setnp masking to zero-out the NaN case.
+
+            opcode::OP_F64_EQ | opcode::OP_F64_NE
+            | opcode::OP_F64_LT | opcode::OP_F64_GT
+            | opcode::OP_F64_LE | opcode::OP_F64_GE => {
+                buf.emit_pop(Reg::Rcx);  // rhs
+                buf.emit_pop(Reg::Rax);  // lhs
+                // movq xmm0, rax
+                buf.emit_u8(0x66); buf.emit_u8(0x48); buf.emit_u8(0x0F);
+                buf.emit_u8(0x6E); buf.emit_u8(0xC0);
+                // movq xmm1, rcx
+                buf.emit_u8(0x66); buf.emit_u8(0x48); buf.emit_u8(0x0F);
+                buf.emit_u8(0x6E); buf.emit_u8(0xC9);
+                // ucomisd xmm0, xmm1  (66 0F 2E C1)
+                buf.emit_u8(0x66); buf.emit_u8(0x0F); buf.emit_u8(0x2E);
+                buf.emit_u8(0xC1);
+                // set primary condition into al; for ge/gt one setcc suffices
+                let setcc_byte: u8 = match op {
+                    opcode::OP_F64_EQ => 0x94, // sete  (ZF=1)
+                    opcode::OP_F64_NE => 0x95, // setne (ZF=0)
+                    opcode::OP_F64_LT => 0x92, // setb  (CF=1)
+                    opcode::OP_F64_GT => 0x97, // seta  (CF=0 & ZF=0)
+                    opcode::OP_F64_LE => 0x96, // setbe (CF=1 | ZF=1)
+                    _                  => 0x93, // setae (CF=0)  — OP_F64_GE
+                };
+                buf.emit_u8(0x0F); buf.emit_u8(setcc_byte); buf.emit_u8(0xC0); // set* al
+                match op {
+                    opcode::OP_F64_EQ | opcode::OP_F64_NE
+                    | opcode::OP_F64_LT | opcode::OP_F64_LE => {
+                        // AND with setnp cl to clear result when PF=1 (NaN)
+                        buf.emit_u8(0x0F); buf.emit_u8(0x9B); buf.emit_u8(0xC1); // setnp cl
+                        buf.emit_u8(0x20); buf.emit_u8(0xC8); // and al, cl
+                    }
+                    _ => {} // gt/ge: NaN already forces setcc=0 via CF
+                }
+                // movzx rax, al
+                buf.emit_u8(0x0F); buf.emit_u8(0xB6); buf.emit_u8(0xC0);
+                buf.emit_push(Reg::Rax);
+            }
+
+            // ── f64 unary ops ────────────────────────────────────────────────
+            // abs/neg: pure bit manipulation on the sign bit — no XMM needed.
+            // ceil/floor/trunc/nearest: SSE4.1 roundsd (imm: ceil=2,floor=1,trunc=3,near=0).
+            // sqrt: sqrtsd.
+
+            opcode::OP_F64_ABS => {
+                buf.emit_pop(Reg::Rax);
+                // btr rax, 63 — clear sign bit  (48 0F BA F0 3F)
+                buf.emit_rex_w(); buf.emit_u8(0x0F); buf.emit_u8(0xBA);
+                buf.emit_u8(0xF0); buf.emit_u8(63);
+                buf.emit_push(Reg::Rax);
+            }
+
+            opcode::OP_F64_NEG => {
+                buf.emit_pop(Reg::Rax);
+                // btc rax, 63 — flip sign bit  (48 0F BA F8 3F)
+                buf.emit_rex_w(); buf.emit_u8(0x0F); buf.emit_u8(0xBA);
+                buf.emit_u8(0xF8); buf.emit_u8(63);
+                buf.emit_push(Reg::Rax);
+            }
+
+            opcode::OP_F64_SQRT => {
+                buf.emit_pop(Reg::Rax);
+                // movq xmm0, rax
+                buf.emit_u8(0x66); buf.emit_u8(0x48); buf.emit_u8(0x0F);
+                buf.emit_u8(0x6E); buf.emit_u8(0xC0);
+                // sqrtsd xmm0, xmm0  (F2 0F 51 C0)
+                buf.emit_u8(0xF2); buf.emit_u8(0x0F); buf.emit_u8(0x51);
+                buf.emit_u8(0xC0);
+                // movq rax, xmm0
+                buf.emit_u8(0x66); buf.emit_u8(0x48); buf.emit_u8(0x0F);
+                buf.emit_u8(0x7E); buf.emit_u8(0xC0);
+                buf.emit_push(Reg::Rax);
+            }
+
+            opcode::OP_F64_CEIL | opcode::OP_F64_FLOOR
+            | opcode::OP_F64_TRUNC | opcode::OP_F64_NEAREST => {
+                // roundsd xmm0, xmm0, imm  (SSE4.1: 66 0F 3A 0B C0 imm)
+                let imm: u8 = match op {
+                    opcode::OP_F64_NEAREST => 0,
+                    opcode::OP_F64_FLOOR   => 1,
+                    opcode::OP_F64_CEIL    => 2,
+                    _                      => 3, // OP_F64_TRUNC
+                };
+                buf.emit_pop(Reg::Rax);
+                // movq xmm0, rax
+                buf.emit_u8(0x66); buf.emit_u8(0x48); buf.emit_u8(0x0F);
+                buf.emit_u8(0x6E); buf.emit_u8(0xC0);
+                // roundsd xmm0, xmm0, imm
+                buf.emit_u8(0x66); buf.emit_u8(0x0F); buf.emit_u8(0x3A);
+                buf.emit_u8(0x0B); buf.emit_u8(0xC0); buf.emit_u8(imm);
+                // movq rax, xmm0
+                buf.emit_u8(0x66); buf.emit_u8(0x48); buf.emit_u8(0x0F);
+                buf.emit_u8(0x7E); buf.emit_u8(0xC0);
+                buf.emit_push(Reg::Rax);
+            }
+
+            // ── f64 arithmetic (SSE2, values carried as i64 bit patterns) ────
+
+            opcode::OP_F64_ADD | opcode::OP_F64_SUB
+            | opcode::OP_F64_MUL | opcode::OP_F64_DIV => {
+                buf.emit_pop(Reg::Rcx);  // rhs
+                buf.emit_pop(Reg::Rax);  // lhs
+                // movq xmm0, rax  (66 REX.W 0F 6E /r)
+                buf.emit_u8(0x66); buf.emit_u8(0x48); buf.emit_u8(0x0F);
+                buf.emit_u8(0x6E); buf.emit_u8(0xC0);
+                // movq xmm1, rcx
+                buf.emit_u8(0x66); buf.emit_u8(0x48); buf.emit_u8(0x0F);
+                buf.emit_u8(0x6E); buf.emit_u8(0xC9);
+                // scalar double op xmm0, xmm1  (F2 0F <op> C1)
+                let sse_op: u8 = match op {
+                    opcode::OP_F64_ADD => 0x58,
+                    opcode::OP_F64_SUB => 0x5C,
+                    opcode::OP_F64_MUL => 0x59,
+                    _                  => 0x5E, // OP_F64_DIV
+                };
+                buf.emit_u8(0xF2); buf.emit_u8(0x0F); buf.emit_u8(sse_op);
+                buf.emit_u8(0xC1);
+                // movq rax, xmm0
+                buf.emit_u8(0x66); buf.emit_u8(0x48); buf.emit_u8(0x0F);
+                buf.emit_u8(0x7E); buf.emit_u8(0xC0);
+                buf.emit_push(Reg::Rax);
+            }
+
+            // ── Float truncation conversions (float → int) ───────────────────
+            // i32.trunc_f64_s (0xAA): cvttsd2si eax, xmm0  (F2 0F 2C C0)
+            // i32.trunc_f64_u (0xAB): two-step via 64-bit cvttsd2si
+            // i32.trunc_f32_s (0xA8): cvttss2si eax, xmm0  (F3 0F 2C C0)
+            // i32.trunc_f32_u (0xA9): same two-step
+
+            opcode::OP_I32_TRUNC_F64_S => {
+                buf.emit_pop(Reg::Rax);
+                // movq xmm0, rax
+                buf.emit_u8(0x66); buf.emit_u8(0x48); buf.emit_u8(0x0F);
+                buf.emit_u8(0x6E); buf.emit_u8(0xC0);
+                // cvttsd2si eax, xmm0  (32-bit result, zero-extends to rax)
+                buf.emit_u8(0xF2); buf.emit_u8(0x0F); buf.emit_u8(0x2C);
+                buf.emit_u8(0xC0);
+                buf.emit_push(Reg::Rax);
+            }
+
+            opcode::OP_I32_TRUNC_F64_U => {
+                buf.emit_pop(Reg::Rax);
+                // movq xmm0, rax
+                buf.emit_u8(0x66); buf.emit_u8(0x48); buf.emit_u8(0x0F);
+                buf.emit_u8(0x6E); buf.emit_u8(0xC0);
+                // cvttsd2si rax, xmm0  (64-bit, then mask to u32)
+                buf.emit_u8(0xF2); buf.emit_u8(0x48); buf.emit_u8(0x0F);
+                buf.emit_u8(0x2C); buf.emit_u8(0xC0);
+                // mov eax, eax  (zero-extend to u32 range)
+                buf.emit_u8(0x89); buf.emit_modrm_rr(Reg::Rax, Reg::Rax);
+                buf.emit_push(Reg::Rax);
+            }
+
+            opcode::OP_I32_TRUNC_F32_S => {
+                buf.emit_pop(Reg::Rax);
+                // movd xmm0, eax  (32-bit movd: 66 0F 6E C0, no REX.W)
+                buf.emit_u8(0x66); buf.emit_u8(0x0F); buf.emit_u8(0x6E);
+                buf.emit_u8(0xC0);
+                // cvttss2si eax, xmm0  (F3 0F 2C C0)
+                buf.emit_u8(0xF3); buf.emit_u8(0x0F); buf.emit_u8(0x2C);
+                buf.emit_u8(0xC0);
+                buf.emit_push(Reg::Rax);
+            }
+
+            opcode::OP_I32_TRUNC_F32_U => {
+                buf.emit_pop(Reg::Rax);
+                // movd xmm0, eax
+                buf.emit_u8(0x66); buf.emit_u8(0x0F); buf.emit_u8(0x6E);
+                buf.emit_u8(0xC0);
+                // cvttss2si rax, xmm0  (F3 REX.W 0F 2C C0 — 64-bit result)
+                buf.emit_u8(0xF3); buf.emit_u8(0x48); buf.emit_u8(0x0F);
+                buf.emit_u8(0x2C); buf.emit_u8(0xC0);
+                buf.emit_u8(0x89); buf.emit_modrm_rr(Reg::Rax, Reg::Rax); // zero-extend
+                buf.emit_push(Reg::Rax);
+            }
+
+            // ── Float conversions (SSE2) ──────────────────────────────────────
+
+            opcode::OP_F64_CONVERT_I32_S => {
+                // f64.convert_i32_s: signed i32 → f64 bits
+                buf.emit_pop(Reg::Rax);
+                // cvtsi2sd xmm0, eax  (F2 0F 2A C0)
+                buf.emit_u8(0xF2); buf.emit_u8(0x0F); buf.emit_u8(0x2A);
+                buf.emit_u8(0xC0); // ModRM: xmm0, eax
+                // movq rax, xmm0  (66 48 0F 7E C0)
+                buf.emit_u8(0x66); buf.emit_u8(0x48); buf.emit_u8(0x0F);
+                buf.emit_u8(0x7E); buf.emit_u8(0xC0);
+                buf.emit_push(Reg::Rax);
+            }
+            opcode::OP_F64_CONVERT_I32_U => {
+                // f64.convert_i32_u: unsigned i32 → f64 bits
+                buf.emit_pop(Reg::Rax);
+                // mov eax, eax — zero-extend to u64 so cvtsi2sd treats it unsigned
+                buf.emit_u8(0x89); buf.emit_modrm_rr(Reg::Rax, Reg::Rax);
+                // cvtsi2sd xmm0, rax  (F2 48 0F 2A C0) — 64-bit source, value fits in u32
+                buf.emit_u8(0xF2); buf.emit_u8(0x48); buf.emit_u8(0x0F); buf.emit_u8(0x2A);
+                buf.emit_u8(0xC0);
+                // movq rax, xmm0
+                buf.emit_u8(0x66); buf.emit_u8(0x48); buf.emit_u8(0x0F);
+                buf.emit_u8(0x7E); buf.emit_u8(0xC0);
+                buf.emit_push(Reg::Rax);
+            }
+            opcode::OP_F64_CONVERT_I64_S => {
+                // f64.convert_i64_s: signed i64 → f64 bits
+                buf.emit_pop(Reg::Rax);
+                // cvtsi2sd xmm0, rax  (F2 48 0F 2A C0)
+                buf.emit_u8(0xF2); buf.emit_u8(0x48); buf.emit_u8(0x0F); buf.emit_u8(0x2A);
+                buf.emit_u8(0xC0);
+                buf.emit_u8(0x66); buf.emit_u8(0x48); buf.emit_u8(0x0F);
+                buf.emit_u8(0x7E); buf.emit_u8(0xC0);
+                buf.emit_push(Reg::Rax);
+            }
+            opcode::OP_F64_CONVERT_I64_U => {
+                // f64.convert_i64_u: unsigned i64 → f64 bits (two-step for values >= 2^63)
+                buf.emit_pop(Reg::Rax);
+                // test rax, rax; js .negative_path (bit 63 set means treat as unsigned large)
+                buf.emit_u8(0x48); buf.emit_u8(0x85); buf.emit_u8(0xC0); // test rax, rax
+                buf.emit_u8(0x78); // js rel8
+                let patch = buf.pos(); buf.emit_u8(0);
+                // fast path: fits in i64, direct convert
+                buf.emit_u8(0xF2); buf.emit_u8(0x48); buf.emit_u8(0x0F); buf.emit_u8(0x2A);
+                buf.emit_u8(0xC0); // cvtsi2sd xmm0, rax
+                buf.emit_u8(0x66); buf.emit_u8(0x48); buf.emit_u8(0x0F);
+                buf.emit_u8(0x7E); buf.emit_u8(0xC0); // movq rax, xmm0
+                buf.emit_u8(0xEB); // jmp rel8 to end
+                let patch2 = buf.pos(); buf.emit_u8(0);
+                let neg_start = buf.pos();
+                buf.patch_byte(patch, (neg_start - patch - 1) as u8);
+                // slow path: sar rax,1; mov rcx,rax; and rax,1; or rcx,rax; cvtsi2sd xmm0,rcx; addsd xmm0,xmm0
+                buf.emit_u8(0x48); buf.emit_u8(0x89); buf.emit_u8(0xC1); // mov rcx, rax
+                buf.emit_u8(0x48); buf.emit_u8(0xD1); buf.emit_u8(0xE8); // shr rax, 1
+                buf.emit_u8(0x48); buf.emit_u8(0x83); buf.emit_u8(0xE1); buf.emit_u8(0x01); // and rcx,1
+                buf.emit_u8(0x48); buf.emit_u8(0x09); buf.emit_u8(0xC8); // or rax, rcx
+                buf.emit_u8(0xF2); buf.emit_u8(0x48); buf.emit_u8(0x0F); buf.emit_u8(0x2A);
+                buf.emit_u8(0xC0); // cvtsi2sd xmm0, rax
+                buf.emit_u8(0xF2); buf.emit_u8(0x0F); buf.emit_u8(0x58); buf.emit_u8(0xC0); // addsd xmm0,xmm0
+                buf.emit_u8(0x66); buf.emit_u8(0x48); buf.emit_u8(0x0F);
+                buf.emit_u8(0x7E); buf.emit_u8(0xC0); // movq rax, xmm0
+                let neg_end = buf.pos();
+                buf.patch_byte(patch2, (neg_end - patch2 - 1) as u8);
+                buf.emit_push(Reg::Rax);
+            }
+
             // ── Sign-extension opcodes ────────────────────────────────────────
 
             opcode::OP_I32_EXTEND8_S => {
@@ -1038,17 +1660,40 @@ pub fn jit_compile_body(
             // ── Memory loads ──────────────────────────────────────────────
 
             // i32.load / f32.load — 4 bytes, zero-extends to i64
+            // opcode::OP_I32_LOAD | opcode::OP_F32_LOAD => {
+            //     let offset = read_memarg!(body, ip);
+            //     buf.emit_pop(Reg::Rax);
+            //     emit_mem_bounds_and_ea(buf, offset, 4);
+            //     buf.emit_u8(0x8B); buf.emit_u8(0x00); // MOV EAX, [RAX]
+            //     buf.emit_push(Reg::Rax);
+            // }
+
             opcode::OP_I32_LOAD | opcode::OP_F32_LOAD => {
                 let offset = read_memarg!(body, ip);
                 buf.emit_pop(Reg::Rax);
+                
+                // AND RAX, 0xFFFFFFFF
+                buf.emit_rex_w(); // 0x48
+                buf.emit_u8(0x81); // AND r/m64, imm32
+                buf.emit_u8(0xE0); // ModRM: /4, rm=RAX
+                buf.emit_u32(0xFFFFFFFFu32);
+                
                 emit_mem_bounds_and_ea(buf, offset, 4);
-                buf.emit_u8(0x8B); buf.emit_u8(0x00); // MOV EAX, [RAX]
+                buf.emit_u8(0x8B); buf.emit_u8(0x00);
                 buf.emit_push(Reg::Rax);
             }
             // i64.load / f64.load — 8 bytes
             opcode::OP_I64_LOAD | opcode::OP_F64_LOAD => {
                 let offset = read_memarg!(body, ip);
                 buf.emit_pop(Reg::Rax);
+                
+                // AND RAX, 0xFFFFFFFF
+                buf.emit_rex_w(); // 0x48
+                buf.emit_u8(0x81); // AND r/m64, imm32
+                buf.emit_u8(0xE0); // ModRM: /4, rm=RAX
+                buf.emit_u32(0xFFFFFFFFu32);
+                
+                
                 emit_mem_bounds_and_ea(buf, offset, 8);
                 buf.emit_rex_w(); buf.emit_u8(0x8B); buf.emit_u8(0x00); // MOV RAX, [RAX]
                 buf.emit_push(Reg::Rax);
@@ -1057,6 +1702,14 @@ pub fn jit_compile_body(
             opcode::OP_I32_LOAD8_U | opcode::OP_I64_LOAD8_U => {
                 let offset = read_memarg!(body, ip);
                 buf.emit_pop(Reg::Rax);
+                
+                // AND RAX, 0xFFFFFFFF
+                buf.emit_rex_w(); // 0x48
+                buf.emit_u8(0x81); // AND r/m64, imm32
+                buf.emit_u8(0xE0); // ModRM: /4, rm=RAX
+                buf.emit_u32(0xFFFFFFFFu32);
+                
+                
                 emit_mem_bounds_and_ea(buf, offset, 1);
                 buf.emit_u8(0x0F); buf.emit_u8(0xB6); buf.emit_u8(0x00); // MOVZX EAX, BYTE [RAX]
                 buf.emit_push(Reg::Rax);
@@ -1065,6 +1718,14 @@ pub fn jit_compile_body(
             opcode::OP_I32_LOAD8_S => {
                 let offset = read_memarg!(body, ip);
                 buf.emit_pop(Reg::Rax);
+                
+                // AND RAX, 0xFFFFFFFF
+                buf.emit_rex_w(); // 0x48
+                buf.emit_u8(0x81); // AND r/m64, imm32
+                buf.emit_u8(0xE0); // ModRM: /4, rm=RAX
+                buf.emit_u32(0xFFFFFFFFu32);
+                
+                
                 emit_mem_bounds_and_ea(buf, offset, 1);
                 buf.emit_u8(0x0F); buf.emit_u8(0xBE); buf.emit_u8(0x00); // MOVSX EAX, BYTE [RAX]
                 buf.emit_push(Reg::Rax);
@@ -1073,6 +1734,14 @@ pub fn jit_compile_body(
             opcode::OP_I64_LOAD8_S => {
                 let offset = read_memarg!(body, ip);
                 buf.emit_pop(Reg::Rax);
+                
+                // AND RAX, 0xFFFFFFFF
+                buf.emit_rex_w(); // 0x48
+                buf.emit_u8(0x81); // AND r/m64, imm32
+                buf.emit_u8(0xE0); // ModRM: /4, rm=RAX
+                buf.emit_u32(0xFFFFFFFFu32);
+                
+                
                 emit_mem_bounds_and_ea(buf, offset, 1);
                 // REX.W 0F BE /r  (MOVSX r64, r/m8)
                 buf.emit_u8(0x48); buf.emit_u8(0x0F); buf.emit_u8(0xBE); buf.emit_u8(0x00);
@@ -1082,6 +1751,14 @@ pub fn jit_compile_body(
             opcode::OP_I32_LOAD16_U | opcode::OP_I64_LOAD16_U => {
                 let offset = read_memarg!(body, ip);
                 buf.emit_pop(Reg::Rax);
+                
+                // AND RAX, 0xFFFFFFFF
+                buf.emit_rex_w(); // 0x48
+                buf.emit_u8(0x81); // AND r/m64, imm32
+                buf.emit_u8(0xE0); // ModRM: /4, rm=RAX
+                buf.emit_u32(0xFFFFFFFFu32);
+                
+                
                 emit_mem_bounds_and_ea(buf, offset, 2);
                 buf.emit_u8(0x0F); buf.emit_u8(0xB7); buf.emit_u8(0x00); // MOVZX EAX, WORD [RAX]
                 buf.emit_push(Reg::Rax);
@@ -1090,6 +1767,14 @@ pub fn jit_compile_body(
             opcode::OP_I32_LOAD16_S => {
                 let offset = read_memarg!(body, ip);
                 buf.emit_pop(Reg::Rax);
+                
+                // AND RAX, 0xFFFFFFFF
+                buf.emit_rex_w(); // 0x48
+                buf.emit_u8(0x81); // AND r/m64, imm32
+                buf.emit_u8(0xE0); // ModRM: /4, rm=RAX
+                buf.emit_u32(0xFFFFFFFFu32);
+                
+                
                 emit_mem_bounds_and_ea(buf, offset, 2);
                 buf.emit_u8(0x0F); buf.emit_u8(0xBF); buf.emit_u8(0x00); // MOVSX EAX, WORD [RAX]
                 buf.emit_push(Reg::Rax);
@@ -1098,6 +1783,14 @@ pub fn jit_compile_body(
             opcode::OP_I64_LOAD16_S => {
                 let offset = read_memarg!(body, ip);
                 buf.emit_pop(Reg::Rax);
+                
+                // AND RAX, 0xFFFFFFFF
+                buf.emit_rex_w(); // 0x48
+                buf.emit_u8(0x81); // AND r/m64, imm32
+                buf.emit_u8(0xE0); // ModRM: /4, rm=RAX
+                buf.emit_u32(0xFFFFFFFFu32);
+                
+                
                 emit_mem_bounds_and_ea(buf, offset, 2);
                 buf.emit_u8(0x48); buf.emit_u8(0x0F); buf.emit_u8(0xBF); buf.emit_u8(0x00);
                 buf.emit_push(Reg::Rax);
@@ -1106,6 +1799,14 @@ pub fn jit_compile_body(
             opcode::OP_I64_LOAD32_U => {
                 let offset = read_memarg!(body, ip);
                 buf.emit_pop(Reg::Rax);
+                
+                // AND RAX, 0xFFFFFFFF
+                buf.emit_rex_w(); // 0x48
+                buf.emit_u8(0x81); // AND r/m64, imm32
+                buf.emit_u8(0xE0); // ModRM: /4, rm=RAX
+                buf.emit_u32(0xFFFFFFFFu32);
+                
+                
                 emit_mem_bounds_and_ea(buf, offset, 4);
                 buf.emit_u8(0x8B); buf.emit_u8(0x00); // MOV EAX, [RAX]
                 buf.emit_push(Reg::Rax);
@@ -1114,6 +1815,13 @@ pub fn jit_compile_body(
             opcode::OP_I64_LOAD32_S => {
                 let offset = read_memarg!(body, ip);
                 buf.emit_pop(Reg::Rax);
+                
+                // AND RAX, 0xFFFFFFFF
+                buf.emit_rex_w(); // 0x48
+                buf.emit_u8(0x81); // AND r/m64, imm32
+                buf.emit_u8(0xE0); // ModRM: /4, rm=RAX
+                buf.emit_u32(0xFFFFFFFFu32);
+                
                 emit_mem_bounds_and_ea(buf, offset, 4);
                 buf.emit_u8(0x48); buf.emit_u8(0x63); buf.emit_u8(0x00); // MOVSXD RAX, [RAX]
                 buf.emit_push(Reg::Rax);
@@ -1128,6 +1836,13 @@ pub fn jit_compile_body(
                 let offset = read_memarg!(body, ip);
                 buf.emit_pop(Reg::Rdx); // value
                 buf.emit_pop(Reg::Rax); // addr
+                
+                // AND RAX, 0xFFFFFFFF
+                buf.emit_rex_w(); // 0x48
+                buf.emit_u8(0x81); // AND r/m64, imm32
+                buf.emit_u8(0xE0); // ModRM: /4, rm=RAX
+                buf.emit_u32(0xFFFFFFFFu32);
+                
                 emit_mem_bounds_and_ea(buf, offset, 4);
                 buf.emit_u8(0x89); buf.emit_u8(0x10); // MOV DWORD [RAX], EDX
             }
@@ -1136,6 +1851,13 @@ pub fn jit_compile_body(
                 let offset = read_memarg!(body, ip);
                 buf.emit_pop(Reg::Rdx);
                 buf.emit_pop(Reg::Rax);
+                
+                // AND RAX, 0xFFFFFFFF
+                buf.emit_rex_w(); // 0x48
+                buf.emit_u8(0x81); // AND r/m64, imm32
+                buf.emit_u8(0xE0); // ModRM: /4, rm=RAX
+                buf.emit_u32(0xFFFFFFFFu32);
+                
                 emit_mem_bounds_and_ea(buf, offset, 8);
                 buf.emit_u8(0x48); buf.emit_u8(0x89); buf.emit_u8(0x10); // MOV QWORD [RAX], RDX
             }
@@ -1144,6 +1866,13 @@ pub fn jit_compile_body(
                 let offset = read_memarg!(body, ip);
                 buf.emit_pop(Reg::Rdx);
                 buf.emit_pop(Reg::Rax);
+                
+                // AND RAX, 0xFFFFFFFF
+                buf.emit_rex_w(); // 0x48
+                buf.emit_u8(0x81); // AND r/m64, imm32
+                buf.emit_u8(0xE0); // ModRM: /4, rm=RAX
+                buf.emit_u32(0xFFFFFFFFu32);
+                
                 emit_mem_bounds_and_ea(buf, offset, 1);
                 buf.emit_u8(0x88); buf.emit_u8(0x10); // MOV BYTE [RAX], DL
             }
@@ -1152,6 +1881,13 @@ pub fn jit_compile_body(
                 let offset = read_memarg!(body, ip);
                 buf.emit_pop(Reg::Rdx);
                 buf.emit_pop(Reg::Rax);
+                
+                // AND RAX, 0xFFFFFFFF
+                buf.emit_rex_w(); // 0x48
+                buf.emit_u8(0x81); // AND r/m64, imm32
+                buf.emit_u8(0xE0); // ModRM: /4, rm=RAX
+                buf.emit_u32(0xFFFFFFFFu32);
+                
                 emit_mem_bounds_and_ea(buf, offset, 2);
                 buf.emit_u8(0x66); buf.emit_u8(0x89); buf.emit_u8(0x10); // MOV WORD [RAX], DX
             }
@@ -1232,7 +1968,7 @@ pub fn jit_compile_body(
     }
 
     // Fell off end of body without OP_END (shouldn't happen in valid WASM).
-    emit_fn_return(buf, result_count);
+    emit_fn_return(buf, result_count, func_abs_idx);
     true
 }
 
@@ -1246,48 +1982,133 @@ pub fn jit_compile_body(
 ///
 /// `offset`      — static WASM memarg immediate (added to base addr).
 /// `access_size` — bytes accessed (1, 2, 4, or 8); must be ≤ 8.
-fn emit_mem_bounds_and_ea(buf: &mut CodeBuf, offset: u32, access_size: u32) {
-    // 1. Zero-extend to 64 bits (WASM addresses are u32).
-    buf.emit_u8(0x89); buf.emit_u8(0xC0); // MOV EAX, EAX  (clears upper 32 bits)
+// fn emit_mem_bounds_and_ea(buf: &mut CodeBuf, offset: u32, access_size: u32) {
+//     // 1. Zero-extend to 64 bits (WASM addresses are u32).
+//     buf.emit_u8(0x89); buf.emit_u8(0xC0); // MOV EAX, EAX  (clears upper 32 bits)
 
-    // 2. Add static offset (if any).
+//     // 2. Add static offset (if any).
+//     if offset != 0 {
+//         if offset <= 127 {
+//             buf.emit_rex_w(); buf.emit_u8(0x83); buf.emit_u8(0xC0); buf.emit_u8(offset as u8);
+//         } else {
+//             buf.emit_rex_w(); buf.emit_u8(0x05); buf.emit_u32(offset); // ADD RAX, imm32
+//         }
+//     }
+
+//     // 3. rcx = JIT_MEM_LEN - access_size  (highest valid ea for this width)
+//     buf.emit_load_abs64_via_r11(Reg::Rcx, jit_mem_len_addr());
+//     buf.emit_rex_w(); buf.emit_u8(0x83); buf.emit_u8(0xE9); buf.emit_u8(access_size as u8); // SUB rcx, imm8
+
+//     // 4. cmp rax, rcx; jbe .ok  (unsigned: ea in range iff ea ≤ mem_len - size)
+//     buf.emit_cmp_rr(Reg::Rax, Reg::Rcx);
+//     buf.emit_u8(0x76); // JBE rel8  (jump over trap if in-bounds)
+//     let ok_skip = buf.pos(); buf.emit_u8(0); // placeholder
+//     let trap_start = buf.pos();
+//     // 5. Out-of-bounds trap: increment JIT_OOB_COUNT, unwind WASM stack, return 0.
+//     // ADD QWORD PTR [R11], 1  (R11 = &JIT_OOB_COUNT)
+//     buf.emit_mov_ri64(Reg::R11, jit_oob_count_addr());
+//     buf.emit_u8(0x49); buf.emit_u8(0x83); buf.emit_u8(0x03); buf.emit_u8(0x01); // ADD QWORD [R11], 1
+//     buf.emit_mov_rr(Reg::Rsp, Reg::R12);
+//     buf.emit_mov_ri32(Reg::Rax, 0);
+//     buf.emit_epilogue();
+//     let trap_end = buf.pos();
+//     buf.patch_byte(ok_skip, (trap_end - trap_start) as u8);
+
+//     // 6. Compute absolute pointer: rax += R15 (mem base).
+//     buf.emit_add_rr(Reg::Rax, Reg::R15);
+// }
+
+fn emit_mem_bounds_and_ea(buf: &mut CodeBuf, offset: u32, access_size: u32) {
+    // 1. Zero-extend to 64 bits (already done by caller now)
+    // 2. Add static offset
     if offset != 0 {
         if offset <= 127 {
-            buf.emit_rex_w(); buf.emit_u8(0x83); buf.emit_u8(0xC0); buf.emit_u8(offset as u8);
+            buf.emit_rex_w(); 
+            buf.emit_u8(0x83); 
+            buf.emit_u8(0xC0); 
+            buf.emit_u8(offset as u8);
         } else {
-            buf.emit_rex_w(); buf.emit_u8(0x05); buf.emit_u32(offset); // ADD RAX, imm32
+            buf.emit_rex_w(); 
+            buf.emit_u8(0x05); 
+            buf.emit_u32(offset);
         }
     }
 
-    // 3. rcx = JIT_MEM_LEN - access_size  (highest valid ea for this width)
+    // 3. Bounds check: ensure RAX <= JIT_MEM_LEN - access_size
     buf.emit_load_abs64_via_r11(Reg::Rcx, jit_mem_len_addr());
-    buf.emit_rex_w(); buf.emit_u8(0x83); buf.emit_u8(0xE9); buf.emit_u8(access_size as u8); // SUB rcx, imm8
+    buf.emit_rex_w(); 
+    buf.emit_u8(0x83); 
+    buf.emit_u8(0xE9); 
+    buf.emit_u8(access_size as u8); // SUB rcx, imm8
 
-    // 4. cmp rax, rcx; jbe .ok  (unsigned: ea in range iff ea ≤ mem_len - size)
+    // cmp rax, rcx
     buf.emit_cmp_rr(Reg::Rax, Reg::Rcx);
-    buf.emit_u8(0x76); // JBE rel8  (jump over trap if in-bounds)
-    let ok_skip = buf.pos(); buf.emit_u8(0); // placeholder
+    buf.emit_u8(0x76); // JBE rel8 (jump if in-bounds)
+    let ok_skip = buf.pos(); 
+    buf.emit_u8(0);
+    
+    // Out-of-bounds trap
     let trap_start = buf.pos();
-    // 5. Out-of-bounds trap: unwind WASM stack, return 0.
+
+    // Diagnostic: report the failing effective address and memory length.
+    // RSP is the WASM operand stack here and is not guaranteed aligned, so
+    // align before the call; the `mov rsp, r12` below restores it regardless.
+    // R11 is clobbered, but the counter increment re-loads it immediately after.
+    if JIT_OOB_TRACE {
+        buf.emit_mov_rr(Reg::Rdi, Reg::Rax);                                  // ea
+        buf.emit_load_abs64_via_r11(Reg::Rsi, jit_mem_len_addr());            // mem_len
+        buf.emit_and_rsp_align16();
+        buf.emit_mov_ri64(Reg::Rax, jit_oob_dbg_addr());
+        buf.emit_call_r(Reg::Rax);
+    }
+
+    buf.emit_mov_ri64(Reg::R11, jit_oob_count_addr());
+    buf.emit_u8(0x49); 
+    buf.emit_u8(0x83); 
+    buf.emit_u8(0x03); 
+    buf.emit_u8(0x01); // ADD QWORD [R11], 1
     buf.emit_mov_rr(Reg::Rsp, Reg::R12);
-    buf.emit_mov_ri32(Reg::Rax, 0);
+    buf.emit_xor_rr(Reg::Rax, Reg::Rax);
     buf.emit_epilogue();
+    
     let trap_end = buf.pos();
     buf.patch_byte(ok_skip, (trap_end - trap_start) as u8);
 
-    // 6. Compute absolute pointer: rax += R15 (mem base).
+    // 4. Compute absolute pointer: rax += R15 (mem base).
     buf.emit_add_rr(Reg::Rax, Reg::R15);
 }
 
-/// Emit the function return sequence.
-fn emit_fn_return(buf: &mut CodeBuf, result_count: usize) {
+/// Emit a call to `jit_trace_ret` for the function being traced, if it is the
+/// one selected by `JIT_TRACE_FN`.
+///
+/// Call this **after** RSP has been unwound to R12: RSP is then 16-byte
+/// aligned (see the prologue note), and the WASM operand stack is gone, so the
+/// helper's own frame cannot collide with live operands.  RAX holds the return
+/// value and must survive — it is parked in RBX, which the epilogue pops back,
+/// so the caller's RBX is restored regardless.
+fn emit_trace_ret(buf: &mut CodeBuf, func_abs_idx: usize) {
+    if unsafe { JIT_TRACE_FN } != func_abs_idx as u32 {
+        return;
+    }
+    buf.emit_mov_ri64(Reg::Rdi, func_abs_idx as u64);
+    buf.emit_mov_rr(Reg::Rsi, Reg::Rsp);   // unwound WASM stack depth
+    buf.emit_mov_rr(Reg::Rbx, Reg::Rax);   // park return value
+    // Third SysV argument slot.  Without this the helper prints a stale RDX,
+    // which made the trace report stack pointers as return values.
+    buf.emit_mov_rr(Reg::Rdx, Reg::Rbx);
+    buf.emit_mov_ri64(Reg::Rax, jit_trace_ret_addr());
+    buf.emit_call_r(Reg::Rax);
+    buf.emit_mov_rr(Reg::Rax, Reg::Rbx);   // restore return value
+}
+
+fn emit_fn_return(buf: &mut CodeBuf, result_count: usize, func_abs_idx: usize) {
     if result_count > 0 {
         buf.emit_pop(Reg::Rax);  // pop WASM TOS into return register
+    } else {
+        buf.emit_xor_rr(Reg::Rax, Reg::Rax); // EXPLICITLY RETURN 0
     }
     buf.emit_mov_rr(Reg::Rsp, Reg::R12); // unwind WASM operand stack
-    if result_count == 0 {
-        buf.emit_mov_ri32(Reg::Rax, 0);
-    }
+    emit_trace_ret(buf, func_abs_idx);
     buf.emit_epilogue();
 }
 
@@ -1297,6 +2118,51 @@ fn emit_icmp(buf: &mut CodeBuf, cond: Cond) {
     buf.emit_pop(Reg::Rax); // lhs
     buf.emit_cmp_rr(Reg::Rax, Reg::Rcx);
     emit_setcc_push(buf, cond);
+}
+
+/// i32 variant of [`emit_icmp`]: identical, except the `cmp` uses 32-bit
+/// operand size (no REX.W).
+///
+/// This is not a micro-optimisation — it is a correctness fix.  The JIT keeps
+/// i32 values *zero-extended* into 64-bit registers; `OP_I32_LOAD8_S` states it
+/// outright ("sign-extend to 32, zero-extends to 64"), so a `u8` field holding
+/// `0x80` is materialised as `0x0000_0000_FFFF_FFF80`.  Comparing that against 0
+/// with a 64-bit *signed* `cmp` yields "greater than", but true i32 semantics
+/// say `0xFFFF_FFF80` is `-128`, i.e. less than zero.
+///
+/// The NES emulator hit exactly this.  LLVM compiles
+/// `PPU::try_nmi() = get_flag_vblank() && get_flag_nmi()` — both of which test
+/// bit 7 — by sign-extending the two registers with `i32.load8_s` and then
+/// emitting `(ppuctl & ppustatus) < 0` as a *signed* `i32.lt_s`.  Under the
+/// 64-bit `cmp` the AND of `0x80` and `0xa8` looked positive, so `try_nmi()`
+/// returned false every frame even with vblank set and NMI enabled.  No NMI was
+/// ever delivered, the 6502 wedged in its `$A81E` wait loop, and the framebuffer
+/// stayed black.  The interpreter (which wraps to 32 bits) was unaffected.
+///
+/// Using 32-bit operands is correct regardless of how the upper half is
+/// populated, because the comparison only ever reads the low 32 bits.
+fn emit_icmp32(buf: &mut CodeBuf, cond: Cond) {
+    buf.emit_pop(Reg::Rcx); // rhs
+    buf.emit_pop(Reg::Rax); // lhs
+    // `cmp eax, ecx` — 0x3B without REX.W selects the 32-bit operand size.
+    // Rax/Rcx are encodings 0/1, so no REX byte is needed.
+    buf.emit_u8(0x3B);
+    buf.emit_modrm_rr(Reg::Rax, Reg::Rcx);
+    emit_setcc_push(buf, cond);
+}
+
+/// `test <reg>, <reg>` with **32-bit** operand size (no REX.W).
+///
+/// Use wherever the value being tested is a WASM i32.  The JIT keeps i32 values
+/// zero-extended into 64-bit registers, but i32 arithmetic does not normalise
+/// them: `i32.add` is emitted as a 64-bit `add`, so `0x8000_0000 + 0x8000_0000`
+/// leaves bit 32 set even though the WASM result wraps to 0.  A 64-bit
+/// `test rax, rax` then reports "non-zero" for a value that is zero to WASM.
+/// This is the same defect class as [`emit_icmp32`].
+fn emit_test32(buf: &mut CodeBuf, reg: Reg) {
+    // Rax/Rcx are encodings 0/1, so `0x85 /r` (TEST r/m32, r32) needs no REX.
+    buf.emit_u8(0x85);
+    buf.emit_modrm_rr(reg, reg);
 }
 
 /// Emit `setcc al; movzx rax, al; push rax` (assumes flags are already set).
@@ -1325,6 +2191,10 @@ fn emit_br(buf: &mut CodeBuf, ctrl: &mut [JitCtrl; MAX_JIT_CTRL], ctrl_depth: us
     if n >= ctrl_depth { return false; }
     let idx = ctrl_depth - 1 - n;
     let frame = &ctrl[idx];
+    // Truncate the WASM operand stack to the target frame's entry depth before
+    // transferring control.  Without this, values pushed inside the target
+    // block leak past the branch and every later load reads the wrong slot.
+    buf.emit_restore_rsp_r12(-(((idx as i32) + 1) * 8));
     match frame.kind {
         JitBlockKind::Loop => {
             // Backward jump — target is known.
@@ -1351,15 +2221,27 @@ fn emit_br_if(buf: &mut CodeBuf, ctrl: &mut [JitCtrl; MAX_JIT_CTRL], ctrl_depth:
     if n >= ctrl_depth { return false; }
     let idx = ctrl_depth - 1 - n;
     let frame = &ctrl[idx];
+    // The caller has already `test`ed the condition into flags.  The operand
+    // stack must only be truncated when the branch is actually taken, so the
+    // restore is guarded by a `jz` past it — the fall-through path keeps its
+    // current depth.
+    buf.emit_u8(0x0F); buf.emit_u8(0x84); // JZ rel32 → .not_taken
+    let not_taken_patch = buf.pos();
+    buf.emit_u32(0);
+
+    // Taken path: truncate the WASM operand stack to the target frame's entry
+    // depth.  `mov` does not disturb flags, so the caller's test still holds.
+    buf.emit_restore_rsp_r12(-(((idx as i32) + 1) * 8));
+
     match frame.kind {
         JitBlockKind::Loop => {
             let target = frame.loop_start;
-            let cur = buf.pos() + 6; // after jnz rel32
+            let cur = buf.pos() + 5; // after jmp rel32
             let rel = (target as i64 - cur as i64) as i32;
-            buf.emit_jnz_rel32(rel);
+            buf.emit_jmp_rel32(rel);
         }
         JitBlockKind::Block | JitBlockKind::If => {
-            buf.emit_u8(0x0F); buf.emit_u8(0x85); // JNZ rel32
+            buf.emit_u8(0xE9); // JMP rel32
             let pp = buf.pos();
             buf.emit_u32(0);
             if ctrl[idx].patch_count >= MAX_PATCHES { return false; }
@@ -1367,6 +2249,10 @@ fn emit_br_if(buf: &mut CodeBuf, ctrl: &mut [JitCtrl; MAX_JIT_CTRL], ctrl_depth:
             ctrl[idx].patch_count += 1;
         }
     }
+
+    // .not_taken:
+    let here = buf.pos();
+    buf.patch_rel32(not_taken_patch, not_taken_patch + 4, here);
     true
 }
 
@@ -1384,22 +2270,48 @@ fn emit_br_to_frame_and_patch(
     let frame = &ctrl[idx];
     match frame.kind {
         JitBlockKind::Loop => {
+            // Backward jump — the target is known now, so the caller's `je`
+            // lands directly on the loop head and nothing else is emitted.
+            // A mismatch simply falls through to the next br_table entry.
             let target = frame.loop_start;
-            // patch the je at patch_pos
             buf.patch_rel32(patch_pos, patch_pos + 4, target);
         }
         JitBlockKind::Block | JitBlockKind::If => {
-            // We need to emit the jmp and also add a patch for this block's end.
-            // But the je at patch_pos points here — so when the je is taken, we land here.
-            let here = buf.pos();
-            buf.patch_rel32(patch_pos, patch_pos + 4, here);
-            // Emit a forward jmp, and record it in the block's patch list.
-            buf.emit_u8(0xE9);
+            // Forward jump — the block's end is not known until its `end`
+            // opcode is compiled, so this goes through the patch list.
+            //
+            // Layout for this entry:
+            //
+            //   je    → taken        (caller's je at patch_pos)
+            //   jmp   → next         (skip the taken path on a mismatch)
+            // taken:
+            //   restore rsp          (truncate the WASM operand stack)
+            //   jmp   → block end    (patched at the block's `end`)
+            // next:
+            //
+            // The `jmp → next` is essential.  Without it a *non-matching*
+            // entry falls through the taken path's `jmp` and transfers
+            // control anyway, which makes every entry after the first
+            // unreachable: the table then always dispatches to entry 0's
+            // target.  That is what made `CPUMemory::VMem::read` return 0 for
+            // every address — its `br_table` default (the mapper read) is
+            // entry 6, but every lookup fell into entry 0's block.
+            buf.emit_u8(0xE9); // JMP rel32 → next
+            let skip_pp = buf.pos();
+            buf.emit_u32(0);
+
+            let taken = buf.pos();
+            buf.patch_rel32(patch_pos, patch_pos + 4, taken);
+            buf.emit_restore_rsp_r12(-(((idx as i32) + 1) * 8));
+            buf.emit_u8(0xE9); // JMP rel32 → block end
             let pp = buf.pos();
             buf.emit_u32(0);
             if ctrl[idx].patch_count >= MAX_PATCHES { return false; }
             ctrl[idx].patches[ctrl[idx].patch_count] = pp;
             ctrl[idx].patch_count += 1;
+
+            let next = buf.pos();
+            buf.patch_rel32(skip_pp, skip_pp + 4, next);
         }
     }
     true
@@ -1478,123 +2390,93 @@ fn emit_host_call_check(buf: &mut CodeBuf, n_results: usize) {
     buf.emit_mov_rr(Reg::Rsp, Reg::R12);
     buf.emit_mov_ri32(Reg::Rax, 0);
     buf.emit_epilogue();
-    // Trap path:
+    // Trap path: set JIT_YIELDED = true so callers' emit_yield_check! propagates exit upward.
     let trap_start = buf.pos();
-    buf.patch_byte(trap_skip, (trap_start - trap_skip - 1) as u8);
+    buf.patch_byte(trap_skip, trap_start.saturating_sub(trap_skip + 1) as u8);
+    buf.emit_mov_ri64(Reg::R11, yielded_addr);
+    buf.emit_u8(0x41); buf.emit_u8(0xC6); buf.emit_u8(0x03); buf.emit_u8(0x01); // mov byte [r11], 1
     buf.emit_mov_rr(Reg::Rsp, Reg::R12);
     buf.emit_mov_ri32(Reg::Rax, 0);
     buf.emit_epilogue();
 
     // .ok path:
     let ok_start = buf.pos();
-    buf.patch_byte(ok_skip, (ok_start - ok_skip - 1) as u8);
+    buf.patch_byte(ok_skip, ok_start.saturating_sub(ok_skip + 1) as u8);
     if n_results > 0 {
         // Read result from JIT_HOST_VSTACK[JIT_HOST_VSP - 1] — already in RAX from trampoline.
         buf.emit_push(Reg::Rax);
     }
 }
 
-/// Emit a `call_indirect` dispatch: pop func_table_idx, look up in JIT_WASM_TABLE,
-/// call the JIT fn (or return 0 if not compiled).  n_params / n_results come from
-/// the WASM type section (known at JIT-compile time from type_idx).
+/// Emit a `call_indirect` dispatch.  All lookup logic lives in the Rust
+/// trampoline `jit_call_indirect_dispatch`; emitted code just marshals
+/// arguments into the SysV calling convention and invokes it.
 ///
 /// Stack on entry: [..., param_0, ..., param_{n_params-1}, func_table_idx]
-/// Stack on exit:  [...] or [..., result]  (same as a direct JIT→JIT call)
-fn emit_call_indirect(buf: &mut CodeBuf, n_params: usize, n_results: usize) {
-    let locals_size = MAX_LOCALS * 8;
+/// Stack on exit:  [...] or [..., result]
+///
+/// Caller is expected to emit `emit_yield_check!` after this returns so that
+/// trap/yield states from the trampoline propagate up the JIT frame chain.
+fn emit_call_indirect(buf: &mut CodeBuf, n_params: usize, n_results: usize, expected_type: usize) {
+    let locals_size = ((MAX_LOCALS * 8) + 15) & !15;
 
-    // 1. Pop func_table_idx into R9 (caller-saved scratch).
-    //    pop r9: REX.B(0x41) + POP_BASE(0x58) + R9.enc(1) = 0x41 0x59
-    buf.emit_u8(0x41); buf.emit_u8(0x59);
+    // 1. Pop func_table_idx into RAX (low 32 bits hold the wasm i32 index).
+    buf.emit_pop(Reg::Rax);
 
-    // 2. Allocate locals area on x86 stack.
+    // 2. Save &param_{n-1} in R10 (caller-saved); we'll read params from above
+    //    the new locals area using R10 as the source pointer.
+    buf.emit_mov_rr(Reg::R10, Reg::Rsp);
+
+    // 3. Allocate the locals area on the x86 stack.
     buf.emit_rex_w();
-    buf.emit_u8(0x81); buf.emit_u8(0xEC);
+    buf.emit_u8(0x81); buf.emit_u8(0xEC);   // SUB rsp, imm32
     buf.emit_u32(locals_size as u32);
 
-    // 3. Copy params into locals[0..n_params], zero the rest.
-    //    Same layout as emit_jit_call: params are above locals area, in reversed order.
-    buf.emit_xor_rr(Reg::Rax, Reg::Rax);
+    // 4. Copy params [r10 + (n-1-i)*8] → locals[i]; zero remaining slots.
+    buf.emit_xor_rr(Reg::Rcx, Reg::Rcx);    // RCX = 0 for zeroing
     for i in 0..MAX_LOCALS {
         let dst_off = (i * 8) as i32;
         if i < n_params {
-            let src_off = (locals_size + (n_params - 1 - i) * 8) as i32;
-            buf.emit_load_mem(Reg::Rcx, Reg::Rsp, src_off);
-            buf.emit_store_mem(Reg::Rcx, Reg::Rsp, dst_off);
+            let src_off = ((n_params - 1 - i) * 8) as i32;
+            buf.emit_load_mem(Reg::Rdx, Reg::R10, src_off);
+            buf.emit_store_mem(Reg::Rdx, Reg::Rsp, dst_off);
         } else {
-            buf.emit_store_mem(Reg::Rax, Reg::Rsp, dst_off);
+            buf.emit_store_mem(Reg::Rcx, Reg::Rsp, dst_off);
         }
     }
 
-    // 4. Bounds check: R9 < JIT_WASM_TABLE_SIZE (unsigned).
-    //    Load size into RAX (zero-extended 32-bit).
-    buf.emit_mov_ri64(Reg::R11, jit_wasm_table_size_addr());
-    buf.emit_u8(0x41); buf.emit_u8(0x8B); buf.emit_u8(0x03); // mov eax, [r11]
-    // cmp r9, rax  (REX.W.R = 0x4C; CMP r64 r/m64 = 0x3B; ModRM = 0xC8)
-    buf.emit_u8(0x4C); buf.emit_u8(0x3B); buf.emit_u8(0xC8);
-    // jb .inbounds (rel32): jump if R9 < table_size (in-bounds)
-    buf.emit_u8(0x0F); buf.emit_u8(0x82);
-    let inbounds_pp = buf.pos(); buf.emit_u32(0);
-    // OOB trap: restore WASM stack and do epilogue.
-    buf.emit_mov_rr(Reg::Rsp, Reg::R12);
-    buf.emit_mov_ri32(Reg::Rax, 0);
-    buf.emit_epilogue();
-    let inbounds_pos = buf.pos();
-    buf.patch_rel32(inbounds_pp, inbounds_pp + 4, inbounds_pos);
+    // 5. Marshal args for jit_call_indirect_dispatch (SysV AMD64):
+    //      rdi = table_idx      (currently in eax)
+    //      rsi = expected_type  (immediate — the call site's WASM type index)
+    //      rdx = n_results      (immediate)
+    //      rcx = locals_ptr     (= rsp)
+    //      r8  = mem_ptr        (= r15)
+    //      r9  = globals_ptr    (= r14)
+    //
+    //      The trampoline derives n_params from expected_type via the published
+    //      type tables, so arity is not passed separately.
+    buf.emit_mov_rr(Reg::Rdi, Reg::Rax);
+    buf.emit_mov_ri32(Reg::Rsi, expected_type as u32);
+    buf.emit_mov_ri32(Reg::Rdx, n_results as u32);
+    buf.emit_mov_rr(Reg::Rcx, Reg::Rsp);
+    buf.emit_mov_rr(Reg::R8,  Reg::R15);
+    buf.emit_mov_rr(Reg::R9,  Reg::R14);
 
-    // 5. Load abs_fn_idx = JIT_WASM_TABLE[R9 * 4].
-    //    mov eax, [r11 + r9*4]
-    //    REX=0x43 (X=1 for R9 index, B=1 for R11 base), 8B /r, ModRM=0x04, SIB=0x8B
-    //    SIB: scale=2(×4), index=R9.enc()=1, base=R11.enc()=3 → (2<<6)|(1<<3)|3 = 0x8B
-    buf.emit_mov_ri64(Reg::R11, jit_wasm_table_addr());
-    buf.emit_u8(0x43); buf.emit_u8(0x8B); buf.emit_u8(0x04); buf.emit_u8(0x8B);
-
-    // 6. Null check: cmp eax, -1 (= u32::MAX); jne .not_null
-    buf.emit_u8(0x83); buf.emit_u8(0xF8); buf.emit_u8(0xFF); // cmp eax, -1
-    buf.emit_u8(0x75); // jne rel8
-    let not_null_skip = buf.pos(); buf.emit_u8(0);
-    let null_trap_start = buf.pos();
-    buf.emit_mov_rr(Reg::Rsp, Reg::R12);
-    buf.emit_mov_ri32(Reg::Rax, 0);
-    buf.emit_epilogue();
-    let null_trap_end = buf.pos();
-    buf.patch_byte(not_null_skip, (null_trap_end - null_trap_start) as u8);
-
-    // 7. Load JIT fn ptr: rax = JIT_FN_TABLE[rax * 8].
-    //    (rax = abs_fn_idx, zero-extended from 32-bit load above)
-    //    shl rax, 3:  REX.W(0x48) + C1 E0 03
-    buf.emit_u8(0x48); buf.emit_u8(0xC1); buf.emit_u8(0xE0); buf.emit_u8(0x03);
-    buf.emit_mov_ri64(Reg::R11, jit_fn_table_addr());
-    buf.emit_add_rr(Reg::Rax, Reg::R11);
-    // mov rax, [rax]: REX.W(0x48) + 8B 00
-    buf.emit_rex_w(); buf.emit_u8(0x8B); buf.emit_u8(0x00);
-
-    // 8. If RAX == 0 (callee not JIT-compiled), skip to no_jit path.
-    buf.emit_test_rr(Reg::Rax);
-    buf.emit_u8(0x0F); buf.emit_u8(0x84); // jz rel32
-    let no_jit_pp = buf.pos(); buf.emit_u32(0);
-
-    // 9. Call JIT fn: RDI=mem, RSI=globals, RDX=locals(RSP).
-    buf.emit_mov_rr(Reg::Rdi, Reg::R15);
-    buf.emit_mov_rr(Reg::Rsi, Reg::R14);
-    buf.emit_mov_rr(Reg::Rdx, Reg::Rsp);
+    // 6. Save current RSP in RBX (callee-saved across the call), align to 16,
+    //    invoke the trampoline, then restore RSP.
+    buf.emit_mov_rr(Reg::Rbx, Reg::Rsp);
+    buf.emit_and_rsp_align16();
+    buf.emit_mov_ri64(Reg::Rax, jit_call_indirect_dispatch_addr());
     buf.emit_call_r(Reg::Rax);
-    // Result in RAX.
-    buf.emit_u8(0xE9); // jmp .done (rel32)
-    let done_pp = buf.pos(); buf.emit_u32(0);
+    buf.emit_mov_rr(Reg::Rsp, Reg::Rbx);
 
-    // no_jit: result = 0 (callee not compiled yet)
-    let no_jit_pos = buf.pos();
-    buf.patch_rel32(no_jit_pp, no_jit_pp + 4, no_jit_pos);
-    if n_results > 0 {
-        buf.emit_xor_rr(Reg::Rax, Reg::Rax);
-    }
+    // 7. Free locals + params from the WASM stack with a constant offset.
+    let to_free = (locals_size + n_params * 8) as u32;
+    buf.emit_rex_w();
+    buf.emit_u8(0x81); buf.emit_u8(0xC4);   // ADD rsp, imm32
+    buf.emit_u32(to_free);
 
-    // done: free locals area + consumed params, push result.
-    let done_pos = buf.pos();
-    buf.patch_rel32(done_pp, done_pp + 4, done_pos);
-    let total_free = (locals_size + n_params * 8) as u32;
-    buf.emit_rex_w(); buf.emit_u8(0x81); buf.emit_u8(0xC4); buf.emit_u32(total_free);
+    // 8. Push result if any.  RAX holds the trampoline's return value.
     if n_results > 0 {
         buf.emit_push(Reg::Rax);
     }
@@ -1711,9 +2593,12 @@ fn emit_jit_call(
     let table_slot_addr = jit_fn_table_addr() + (callee_idx as u64) * 8;
     buf.emit_load_abs64_via_r11(Reg::Rax, table_slot_addr);
 
-    // If RAX == 0 (not compiled), skip call and push 0 result.
+    // If RAX == 0 (not compiled), the old code silently returned 0 — which is
+    // indistinguishable from a callee that legitimately returns 0.  Route it
+    // through a diagnostic stub so a missing table slot is visible instead of
+    // masquerading as a zero result.
     buf.emit_test_rr(Reg::Rax);
-    buf.emit_u8(0x0F); buf.emit_u8(0x84); // JZ rel32
+    buf.emit_u8(0x0F); buf.emit_u8(0x84); // JZ rel32 → .null_slot
     let skip_pp = buf.pos(); buf.emit_u32(0);
 
     // 3. Set up call args: RDI=mem, RSI=globals, RDX=&locals[0]=RSP.
@@ -1725,10 +2610,19 @@ fn emit_jit_call(
     //    RBX is callee-saved so it's preserved across this call.
     buf.emit_call_r(Reg::Rax);
     // Result in RAX.
+    buf.emit_u8(0xE9); // JMP rel32 → .done
+    let done_jmp = buf.pos(); buf.emit_u32(0);
 
-    // Patch the skip jump to here.
-    let after_call = buf.pos();
-    buf.patch_rel32(skip_pp, skip_pp + 4, after_call);
+    // .null_slot: table slot was empty.  Report it, then yield 0 as before.
+    let null_start = buf.pos();
+    buf.patch_rel32(skip_pp, skip_pp + 4, null_start);
+    buf.emit_mov_ri64(Reg::Rdi, callee_idx as u64);
+    buf.emit_mov_ri64(Reg::Rax, jit_null_slot_dbg_addr());
+    buf.emit_call_r(Reg::Rax);
+    buf.emit_xor_rr(Reg::Rax, Reg::Rax);
+    // .done:
+    let done_start = buf.pos();
+    buf.patch_rel32(done_jmp, done_jmp + 4, done_start);
 
     // 5. Free locals area + consume params from WASM stack.
     //    Total to add back: locals_size + n_params*8 (the params are still on WASM stack above).

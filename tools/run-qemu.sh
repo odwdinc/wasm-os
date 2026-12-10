@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # Build pipeline step 3 of 3: build everything, then boot in QEMU.
 #
-# Usage: run-qemu.sh [debug|release|headless]
+# Usage: run-qemu.sh [debug|release|headless|gdb]
 #
 #   debug    (default) — build debug, show VGA window, serial → stdio
 #   release            — build release, show VGA window, serial → stdio
 #   headless           — build debug, no VGA window (serial only, good for CI)
+#   gdb                — like headless, but wait for GDB on tcp::1234 (-s -S)
+#                        and keep serial output in a log file (not stdio)
 #
 # The serial port (COM1) is always connected to stdio via the QEMU monitor
 # multiplexer (-serial mon:stdio).  In headless mode that is the only UI.
@@ -22,17 +24,32 @@ case "$ARG" in
     headless)
         PROFILE="debug"
         DISPLAY_ARGS="-display none"
+        GDB_ARGS=""
+        SERIAL_ARGS="-serial mon:stdio"
+        ;;
+    gdb)
+        PROFILE="debug"
+        DISPLAY_ARGS="-display none"
+        # Halt at reset so GDB can connect before anything runs.
+        GDB_ARGS="-s -S"
+        # Serial goes to a log file so GDB gets the terminal; use
+        # `tail -f serial.log` to watch kernel output.
+        SERIAL_ARGS="-serial file:$ROOT/target/x86_64-unknown-none/debug/serial.log -monitor unix:$ROOT/target/x86_64-unknown-none/debug/qemu-monitor.sock,server,nowait"
         ;;
     release)
         PROFILE="release"
         DISPLAY_ARGS=""
+        GDB_ARGS=""
+        SERIAL_ARGS="-serial mon:stdio"
         ;;
     debug|"")
         PROFILE="debug"
         DISPLAY_ARGS=""
+        GDB_ARGS=""
+        SERIAL_ARGS="-serial mon:stdio"
         ;;
     *)
-        echo "usage: run-qemu.sh [debug|release|headless]"
+        echo "usage: run-qemu.sh [debug|release|headless|gdb]"
         exit 1
         ;;
 esac
@@ -56,22 +73,22 @@ if ! command -v qemu-system-x86_64 &>/dev/null; then
     exit 1
 fi
 
-FS_DRIVE=""
+FS_DEVICE=""
 if [ -f "$ROOT/disk.img" ]; then
-    FS_DRIVE="-drive format=raw,file=$ROOT/disk.img,if=virtio"
+    FS_DEVICE="-drive format=raw,file=$ROOT/disk.img,id=fs0,if=none -device virtio-blk-pci,drive=fs0,disable-modern=on"
 fi
 
 echo "booting $IMG  [profile=$PROFILE${DISPLAY_ARGS:+, headless}]..."
-echo "serial → stdio  (Ctrl-A X to quit)"
 # shellcheck disable=SC2086
 qemu-system-x86_64 \
     -machine accel=kvm,type=q35 \
     -drive format=raw,file="$IMG" \
-    $FS_DRIVE \
+    $FS_DEVICE \
     -m 512M \
     -netdev user,id=net0,hostfwd=tcp::8080-:8080 \
     -device virtio-net-pci,netdev=net0 \
-    -serial mon:stdio \
+    $SERIAL_ARGS \
+    $GDB_ARGS \
     -no-reboot \
     -no-shutdown \
     -d guest_errors \

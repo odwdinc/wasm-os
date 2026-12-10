@@ -18,12 +18,14 @@ use core::panic::PanicInfo;
 
 const BOOTLOADER_CONFIG: BootloaderConfig = {
     let mut c = BootloaderConfig::new_default();
-    // Stack budget (worst case — no NRVO through Result/map_err/? chain):
-    //   Interpreter::new() frame : ~70 KiB (Self) + ~70 KiB (Result<Self,E> return slot)
-    //                              + ~25 KiB (parse locals) = ~165 KiB
-    //   spawn() frame            : ~70 KiB (Result<_,E1>) + ~70 KiB (after map_err)
-    //                              + ~70 KiB (interp local) + ~4 KiB (host_fns) = ~214 KiB
-    //   Rest of kernel call chain: ~20 KiB  →  ~400 KiB peak; 1024 KiB = 2.5× margin.
+    // Stack budget (worst case — no NRVO through Result/map_err/? chain).
+    // Sizes assume MAX_LOCALS=256; the frames array is heap-boxed
+    // (interp.rs `frames: Box<[Frame]>`) and excluded from these figures.
+    //   Interpreter::new() frame : ~120 KiB (Self) + ~120 KiB (Result<Self,E> return slot)
+    //                              + ~25 KiB (parse locals) = ~265 KiB
+    //   spawn() frame            : ~120 KiB (Result<_,E1>) + ~120 KiB (after map_err)
+    //                              + ~120 KiB (interp local) + ~12 KiB (host_fns) = ~372 KiB
+    //   Rest of kernel call chain: ~20 KiB  →  ~660 KiB peak; 3072 KiB ≈ 4.5× margin.
     c.kernel_stack_size = 3072 * 1024;
     // Map all physical memory at a dynamic virtual address so the kernel can
     // walk page tables for accurate virtual→physical translation (needed for
@@ -102,7 +104,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     drivers::pit::calibrate_tsc();
     println!("pit: TSC calibrated ({} MHz)", drivers::pit::tsc_mhz());
     // Mount FAT filesystem — virtio-blk for true persistence, ramdisk fallback.
-    let mounted_virtio = if let Some(blk) = drivers::virtio_blk::VirtioBlk::try_init() {
+    if let Some(blk) = drivers::virtio_blk::VirtioBlk::try_init() {
         if fs::fat::mount_virtio(blk) {
             println!("virtio-blk: FAT volume mounted");
             true
@@ -113,15 +115,6 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     } else {
         false
     };
-
-    // if !mounted_virtio {
-    //     static FS_IMG: &[u8] = include_bytes!("../../fs.img");
-    //     if fs::fat::mount_ramdisk(FS_IMG) {
-    //         println!("ramdisk: FAT volume mounted ({} bytes)", FS_IMG.len());
-    //     } else {
-    //         println!("ramdisk: FAT mount failed (image may be empty)");
-    //     }
-    // }
 
     // Populate the in-memory file table from the mounted FAT volume so that
     // the wasm engine can call `fs::find_file` with a `'static` slice.

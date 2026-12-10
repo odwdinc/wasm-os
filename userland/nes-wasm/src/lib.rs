@@ -1,7 +1,9 @@
 #![no_std]
-extern crate alloc;
 
+extern crate alloc;
+use ufmt::uWrite;
 use alloc::vec::Vec;
+
 use runes::cartridge::{BankType, Cartridge, MirrorType};
 use runes::controller::{stdctl, InputPoller};
 use runes::mapper::{Mapper, Mapper1, Mapper2, Mapper4, RefMapper};
@@ -17,30 +19,55 @@ static ALLOC: wee_alloc::WeeAlloc = wee_alloc::WeeAlloc::INIT;
 
 // ── Panic handler ─────────────────────────────────────────────────────────────
 #[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! {
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    // Previously this was a bare `unreachable()` which showed up in the kernel
+    // log only as "error: unreachable executed" — useless for localisation.
+    // Print the panic site first, then trap so the kernel still sees the failure.
+    if let Some(loc) = info.location() {
+        dbg_printf!("[nes] PANIC at {}:{}:{}\n", loc.file(), loc.line(), loc.column());
+    } else {
+        dbg_printf!("[nes] PANIC (no location)\n");
+    }
     core::arch::wasm32::unreachable()
 }
 
 // ── Host function imports ─────────────────────────────────────────────────────
 extern "C" {
+
+    // fn read_char() -> i32;  // re-enable together with the input mapping in NoInputPoller::poll
     fn fb_blit(ptr: i32, width: i32, height: i32);
-    fn sleep_ms(ms: i32);
     fn fs_size(name_ptr: i32, name_len: i32) -> i32;
     fn fs_read(name_ptr: i32, name_len: i32, buf_ptr: i32, buf_cap: i32) -> i32;
     fn print(ptr: i32, len: i32);
-    fn print_int(n: i32);
+    fn sleep_ms(ms: i32);
     fn uptime_ms() -> i32;
     fn wasm_opcount() -> i64;
 }
 
-macro_rules! dbg_print {
-    ($s:expr) => {
-        unsafe { print($s.as_ptr() as i32, $s.len() as i32); }
-    };
+struct Printer;
+
+impl uWrite for Printer {
+    type Error = core::convert::Infallible;
+
+    fn write_str(&mut self, s: &str) -> Result<(), Self::Error> {
+        unsafe { print(s.as_ptr() as i32, s.len() as i32); }
+        Ok(())
+    }
 }
-macro_rules! dbg_int {
-    ($n:expr) => {
-        unsafe { print_int($n as i32); }
+
+#[macro_export]
+macro_rules! dbg_printf {
+    ($fmt:expr) => {
+        {
+            let mut writer = Printer;
+            let _ = ufmt::uwrite!(writer, $fmt);
+        }
+    };
+    ($fmt:expr, $($args:expr),*) => {
+        {
+            let mut writer = Printer;
+            let _ = ufmt::uwrite!(writer, $fmt, $($args),*);
+        }
     };
 }
 
@@ -58,7 +85,6 @@ const RGB_COLORS: [u32; 64] = [
     0x000000,
 ];
 
-static mut FRAME_COUNT: u32 = 0;
 
 // ── WasmScreen ────────────────────────────────────────────────────────────────
 // Pixel buffer: 256×240 u32 values packed as little-endian 0x00RRGGBB.
@@ -66,6 +92,11 @@ static mut FRAME_COUNT: u32 = 0;
 struct WasmScreen {
     buf: Vec<u32>,
 }
+
+/// Incremented by `Screen::frame()` once per completed PPU frame.
+/// The main loop spins until this changes, so frame boundaries are observed
+/// without the emulator having to count cycles itself.
+static mut FRAME_COUNT: u32 = 0;
 
 impl WasmScreen {
     fn new() -> Self {
@@ -76,18 +107,23 @@ impl WasmScreen {
 impl Screen for WasmScreen {
     #[inline(always)]
     fn put(&mut self, x: u8, y: u8, color: u8) {
+        if (y as usize) >= 240 || (x as usize) >= 256 {
+            return;
+        }
         let rgb = RGB_COLORS[(color & 0x3f) as usize];
         // Store as little-endian: byte0=B, byte1=G, byte2=R, byte3=0
         // u32 0x00RRGGBB in little-endian memory → [BB, GG, RR, 00]
         self.buf[y as usize * 256 + x as usize] = rgb;
     }
 
-    fn render(&mut self) {}
+    fn render(&mut self) {
+        // unsafe { r#yield(); }
+    }
 
     fn frame(&mut self) {
         unsafe {
             fb_blit(self.buf.as_ptr() as i32, 256, 240);
-            FRAME_COUNT += 1;
+            FRAME_COUNT = FRAME_COUNT.wrapping_add(1);
         }
     }
 }
@@ -103,7 +139,21 @@ impl Speaker for NoAudio {
 struct NoInputPoller;
 
 impl InputPoller for NoInputPoller {
-    fn poll(&self) -> u8 { 0 }
+    fn poll(&self) -> u8 {
+        // let code = unsafe {read_char()};
+        // match code {
+        //     38 => stdctl::UP,
+        //     40 => stdctl::DOWN,
+        //     37 => stdctl::LEFT,
+        //     39 => stdctl::RIGHT,
+        //     65 => stdctl::A,
+        //     83 => stdctl::B, //s
+        //     13 => stdctl::START,
+        //     16 => stdctl::SELECT,
+        //     _ => 0,
+        // }
+        0
+    }
 }
 
 // ── SimpleCart (copied from runes/src/bin.rs) ─────────────────────────────────
@@ -221,22 +271,19 @@ fn load_rom() -> Option<(Vec<u8>, Vec<u8>, Vec<u8>, MirrorType, u8)> {
     Some((prg_rom, chr_rom, sram, mirror, mapper_id))
 }
 
+
 // ── Entry point ───────────────────────────────────────────────────────────────
 #[no_mangle]
 pub extern "C" fn main() {
-    dbg_print!("[nes] starting\n");
-
+    dbg_printf!("[nes] starting\n");
     let (prg_rom, chr_rom, sram, mirror, mapper_id) = match load_rom() {
         Some(x) => x,
         None    => {
-            dbg_print!("[nes] load_rom failed\n");
+            dbg_printf!("[nes] load_rom failed\n");
             return;
         }
     };
-
-    dbg_print!("[nes] ROM loaded, mapper=");
-    dbg_int!(mapper_id as i32);
-    dbg_print!("\n");
+    dbg_printf!("[nes] ROM loaded, mapper={}\n", mapper_id as i32);
 
     let cart = SimpleCart::new(chr_rom, prg_rom, sram, mirror);
 
@@ -246,12 +293,10 @@ pub extern "C" fn main() {
         1     => alloc::boxed::Box::new(Mapper1::new(cart)),
         4     => alloc::boxed::Box::new(Mapper4::new(cart)),
         _     => {
-            dbg_print!("[nes] unsupported mapper\n");
+            dbg_printf!("[nes] unsupported mapper\n");
             return;
         }
     };
-
-    dbg_print!("[nes] mapper ok, wiring CPU/PPU/APU\n");
 
     // Declare poller before p1ctl (p1ctl borrows poller).
     let poller = NoInputPoller;
@@ -269,8 +314,7 @@ pub extern "C" fn main() {
     let cpu_ptr = &mut cpu as *mut CPU;
     cpu.mem.bus.attach(cpu_ptr, &mut ppu, &mut apu);
     cpu.powerup();
-    dbg_print!("[nes] powerup done, running\n");
-
+    dbg_printf!("[nes] powerup done, running\n");
 
     let mut frame_counter: u32 = 1;
     let mut last_report_frame: u32 = 0;
@@ -278,7 +322,8 @@ pub extern "C" fn main() {
     let mut last_report_ops:  i64  = unsafe { wasm_opcount() };
 
     loop {
-        while frame_counter  == unsafe { FRAME_COUNT } {
+        // Spin until the PPU completes a frame (Screen::frame bumps FRAME_COUNT).
+        while frame_counter == unsafe { FRAME_COUNT } {
             while cpu.cycle > 0 {
                 cpu.mem.bus.tick();
             }
@@ -300,33 +345,18 @@ pub extern "C" fn main() {
             let ops_per_frame = if frames_done > 0 { ops_delta / frames_done as i64 } else { 0 };
             let ops_per_sec   = if elapsed_total > 0 { ops_delta * 1000 / elapsed_total as i64 } else { 0 };
 
-            dbg_print!("[nes] frame=");
-            dbg_int!(frame_counter as i32);
-            dbg_print!(" ms/frame=");
-            dbg_int!(ms_per_frame);
-            dbg_print!(" ops/frame=");
-            // ops/frame and ops/sec may exceed i32 — print as i32 truncated for now
-            dbg_int!(ops_per_frame as i32);
-            dbg_print!(" ops/sec=");
-            dbg_int!(ops_per_sec as i32);
-            dbg_print!(" (target 16ms)\n");
+            dbg_printf!(
+                "[nes] frame={} ms/frame={} ops/frame={} ops/sec={} (target 16ms)\n",
+                frame_counter as i32, ms_per_frame, ops_per_frame as i32, ops_per_sec as i32
+            );
 
             last_report_frame = frame_counter;
             last_report_time  = now;
             last_report_ops   = ops_now;
-
         }
 
         // Yield to the cooperative scheduler so the shell and network stack
         // stay responsive between frames.
         unsafe { sleep_ms(0); }
-
-        // If we finished the frame faster than 16 ms, sleep the remainder to
-        // cap at ~60 fps and avoid busy-spinning.
-        // let elapsed = now - frame_start;
-        // if elapsed < 16 {
-        //     unsafe { sleep_ms(16 - elapsed); }
-        // }
     }
 }
-

@@ -13,6 +13,8 @@ kernel_jit = []
 # and the interpreter and panics/prints on result mismatch.
 # Enabled during Sprint 3-4 development; disabled for production.
 jit_shadow = ["kernel_jit"]
+# Feature to indicate std context (used by wasm-test)
+std = []
 
 [dependencies]
 shared = { path = "../shared" }

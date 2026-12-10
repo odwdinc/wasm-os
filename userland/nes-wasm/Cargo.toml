@@ -12,7 +12,8 @@ name = "nes"
 [dependencies]
 runes = { git = "https://github.com/Determinant/runes" }
 wee_alloc = { version = "0.4", default-features = false }
+ufmt = "0.2"
 
 [profile.release]
-opt-level = 3
+opt-level = 'z'
 lto = true

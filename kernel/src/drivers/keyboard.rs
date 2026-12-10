@@ -77,53 +77,22 @@ pub fn try_next_key() -> Option<Key> {
     })
 }
 
-/// Block until a key-press event is available, then decode and return it.
-/// Key-release and unhandled scancodes are silently consumed.
-#[allow(dead_code)]
-pub fn next_key() -> Key {
-    loop {
-        // Wait: status bit 0 = output buffer full = data ready.
-        while unsafe { inb(STATUS_PORT) } & 0x01 == 0 {
-            core::hint::spin_loop();
-        }
-        let sc = unsafe { inb(DATA_PORT) };
-
-        // Update shift state for both make and break codes.
-        match sc {
-            0x2A | 0x36 => {
-                SHIFT.store(true, Ordering::Relaxed);
-                continue;
-            }
-            0xAA | 0xB6 => {
-                SHIFT.store(false, Ordering::Relaxed);
-                continue;
-            }
-            _ => {}
-        }
-
-        // Skip break codes (key release — bit 7 set).
-        if sc & 0x80 != 0 {
-            continue;
-        }
-
-        let shift = SHIFT.load(Ordering::Relaxed);
-        return match sc {
-            0x0E => Key::Backspace,
-            0x1C => Key::Enter,
-            0x4B => Key::ArrowLeft,
-            0x4D => Key::ArrowRight,
-            0x48 => Key::ArrowUp,
-            0x50 => Key::ArrowDown,
-            0x53 => Key::Delete,
-            0x47 => Key::Home,
-            0x4F => Key::End,
-            0x0F => Key::Tab,
-            _ => match scancode_to_char(sc, shift) {
-                Some(c) => Key::Char(c),
-                None => Key::Unknown,
-            },
-        };
+pub fn try_sc() -> Option<u8> {
+  
+    // Wait: status bit 0 = output buffer full = data ready.
+    if unsafe { inb(STATUS_PORT) } & 0x01 == 0 {
+        return None;
     }
+    let sc = unsafe { inb(DATA_PORT) };
+
+    match sc {
+        0x2A | 0x36 => { SHIFT.store(true,  Ordering::Relaxed); return None; }
+        0xAA | 0xB6 => { SHIFT.store(false, Ordering::Relaxed); return None; }
+        _ => {}
+    }
+    if sc & 0x80 != 0 { return None; } // key-release
+    return  Some(sc);
+
 }
 
 /// Map a scancode (set 1, make code only) to a Unicode character.
