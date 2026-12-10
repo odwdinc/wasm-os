@@ -1,4 +1,4 @@
-// drivers/network/arp.rs — ARP handling
+// drivers/netstack/arp.rs — ARP handling
 
 use super::ethernet::ETH_MAC_LEN;
 

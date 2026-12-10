@@ -1,4 +1,4 @@
-// drivers/network/udp.rs — UDP handling
+// drivers/netstack/udp.rs — UDP handling
 
 use super::ip::IpAddr;
 use alloc::vec::Vec;

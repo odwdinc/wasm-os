@@ -1,4 +1,4 @@
-// drivers/network/ethernet.rs — Ethernet frame handling
+// drivers/netstack/ethernet.rs — Ethernet frame handling
 
 
 pub const ETH_TYPE_IPV4: u16 = 0x0800;

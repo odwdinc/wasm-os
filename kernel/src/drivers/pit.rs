@@ -5,7 +5,7 @@
 //!
 //! Call `calibrate_tsc()` once after `init()` to calibrate the TSC against
 //! one PIT tick.  After calibration, `uptime_ms()` returns sub-millisecond
-//! accurate elapsed time via RDTSC instead of the 10 ms-granular tick counter.
+//! accurate elapsed time via RDTSC instead of the 1 ms-granular tick counter.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -15,7 +15,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 static TICK_COUNT: AtomicU64 = AtomicU64::new(0);
 
-/// Return the number of timer ticks since `init()` (~100 per second).
+/// Return the number of timer ticks since `init()` (~1000 per second).
 pub fn ticks() -> u64 {
     TICK_COUNT.load(Ordering::Relaxed)
 }
@@ -74,7 +74,8 @@ pub fn calibrate_tsc() {
 
 /// Milliseconds elapsed since `calibrate_tsc()` was called.
 ///
-/// Accurate to < 1 ms.  Falls back to `ticks() * 10` if not yet calibrated.
+/// Accurate to < 1 ms.  Falls back to the raw tick count (1 tick = 1 ms)
+/// if not yet calibrated.
 pub fn uptime_ms() -> i64 {
     let mhz = TSC_MHZ.load(Ordering::Relaxed);
     if mhz == 0 {
@@ -135,7 +136,7 @@ unsafe fn pic_remap() {
 }
 
 // ---------------------------------------------------------------------------
-// 8253/8254 PIT — channel 0, ~100 Hz
+// 8253/8254 PIT — channel 0, ~1 kHz
 // ---------------------------------------------------------------------------
 
 const PIT_CHANNEL0: u16 = 0x40;

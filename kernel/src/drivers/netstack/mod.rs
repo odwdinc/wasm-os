@@ -1,4 +1,4 @@
-// drivers/netstack/mod.rs — Minimal network stack (Sprint E.2)
+// drivers/netstack/mod.rs — Minimal network stack
 //
 // Layers implemented:
 //   Ethernet  — frame parse/compose

@@ -26,8 +26,11 @@ impl ShellState {
 
 // ── Non-blocking step ─────────────────────────────────────────────────────────
 
-/// Check for one key event and handle it. Returns `true` if a key was
-/// available (so the caller knows not to idle).
+/// Poll shell input once: if the editor holds a complete command line, run
+/// it and request a redraw, then render (a no-op unless the editor is dirty).
+///
+/// Returns `true` unconditionally, so the scheduler's idle-`hlt` path is
+/// never taken.
 pub fn poll_once(state: &mut ShellState) -> bool {
     if let Some(command) = state.editor.get_input() {
         crate::print!("\r\n");  // wipe prompt line, move to next line for output
@@ -38,7 +41,8 @@ pub fn poll_once(state: &mut ShellState) -> bool {
     true
 }
 
-/// Blocking line-read for use by WASM host functions (not the scheduler loop).
+/// Blocking line-read used by the shell `edit` command (not the scheduler
+/// loop; `env.read_line` has its own input loop in `engine.rs`).
 ///
 /// Spins polling keyboard and serial until Enter is pressed.  Characters are
 /// echoed and backspace is supported.  Returns `Some(&str)` on Enter, or

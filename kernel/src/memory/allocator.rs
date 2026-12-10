@@ -2,7 +2,7 @@
 //
 // Provides a simple bump allocator that satisfies `GlobalAlloc`.
 // Allocation advances a pointer forward; deallocation is a no-op.
-// Total heap: 8 MiB — covers fatfs structures, shell state, heap-backed file
+// Total heap: 20 MiB — covers fatfs structures, shell state, heap-backed file
 // pool (for large WASM modules and ROM data), and WASM runtime heap allocs.
 //
 // Single-core bare-metal: uses a raw static for the next pointer

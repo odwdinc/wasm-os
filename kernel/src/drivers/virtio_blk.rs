@@ -1,4 +1,4 @@
-// drivers/virtio_blk.rs — QEMU virtio-blk PCI driver  (Sprint D.1 stretch)
+// drivers/virtio_blk.rs — QEMU virtio-blk PCI driver
 //
 // Implements the `BlockDevice` trait for a virtio-blk device discovered via
 // PCI.  Uses the *legacy* virtio PCI transport (vendor 0x1AF4 / device 0x1001)
@@ -8,7 +8,7 @@
 //
 // Usage in kernel_main:
 //   if let Some(blk) = VirtioBlk::try_init() {
-//       fs::wasmfs::mount_from_blk(blk);
+//       fs::fat::mount_virtio(blk);
 //   }
 //
 // Virtqueue memory layout (QUEUE_ALIGN = 4096, legacy virtio spec):
@@ -22,8 +22,8 @@
 //
 // All ring offsets are computed dynamically from the queue depth q that the
 // device reports via QUEUE_NUM (read-only in legacy QEMU — writes are silently
-// ignored).  QEMU 8+ uses q=256 by default, requiring 3 physically-contiguous
-// pages.  We allocate a 6-page buffer so we can always find the required run.
+// ignored).  VIRTQ_BUF is sized for the deepest queue QEMU's transitional
+// virtio-blk reports; see its definition.
 
 use crate::fs::block::{BlockDevice, BLOCK_SIZE};
 use crate::memory::virt_to_phys;
@@ -247,7 +247,7 @@ impl VirtioBlk {
             return None;
         }
 
-        // Scan our 6-page buffer for `pages_needed` physically-contiguous pages.
+        // Scan VIRTQ_BUF for `pages_needed` physically-contiguous pages.
         let buf_virt = { core::ptr::addr_of!(VIRTQ_BUF) as usize };
         let mut q_virt: Option<usize> = None;
         'outer: for i in 0..=(VIRTQ_BUF_PAGES - pages_needed) {

@@ -3,12 +3,15 @@
 //! [`run`] is the kernel's main loop, entered once at boot and never returning.
 //! Each iteration:
 //!
-//! 1. Calls [`shell::input::poll_once`](crate::shell::input::poll_once) to
-//!    handle one keyboard/serial key event (if any).
-//! 2. Steps the next runnable WASM task via
+//! 1. Pumps the network stack (one poll pass over the netdev).
+//! 2. Calls [`shell::input::poll_once`](crate::shell::input::poll_once) to
+//!    handle shell input.
+//! 3. Services a pending Ctrl+C kill request against the foreground task.
+//! 4. Steps the next runnable WASM task via
 //!    [`task::task_step`](crate::wasm::task::task_step) (round-robin).
-//! 3. If both the shell and all tasks were idle, executes `hlt` to sleep
-//!    until the next PIT interrupt (~10 ms at 100 Hz).
+//! 5. If the shell reported no input and no task ran, executes `hlt` to sleep
+//!    until the next PIT interrupt (~1 ms at 1000 Hz).  `poll_once` currently
+//!    returns `true` unconditionally, so this branch is never reached.
 //!
 //! The shell and all WASM tasks cooperate: the shell gets a turn every
 //! loop iteration; tasks each get one step before the cursor advances to the

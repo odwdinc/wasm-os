@@ -102,9 +102,8 @@ pub fn init() {
 }
 
 /// Transmit one byte.
-/// QEMU's emulated 16550 accepts bytes instantly so we write unconditionally.
-/// On real hardware this may occasionally drop a byte under very high output
-/// rates; add LSR polling back when running on physical silicon.
+/// QEMU's emulated 16550 accepts bytes instantly, so the transmitter is
+/// written unconditionally with no LSR busy-wait.
 pub fn write_byte(b: u8) {
     unsafe { outb(COM1 + OFF_DATA, b); }
 }
@@ -149,6 +148,9 @@ pub fn read_byte() -> Option<u8> {
 
 // ── Key decoding ──────────────────────────────────────────────────────────────
 use crate::drivers::keyboard::{ Key};
+/// Map a byte received over serial to a [`Key`]: `0x03` → Ctrl+C,
+/// `0x08`/`0x7F` → Backspace, `0x0D`/`0x0A` → Enter, printable ASCII
+/// (`0x20`–`0x7E`) → `Char`, anything else → `Unknown`.
 pub fn serial_byte_to_key(b: u8) -> Key {
     match b {
         0x03               => Key::CtrlC,

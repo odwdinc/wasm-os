@@ -1,4 +1,4 @@
-// drivers/network/ip.rs — IPv4 packet handling
+// drivers/netstack/ip.rs — IPv4 packet handling
 
 use alloc::vec::Vec;
 

@@ -19,13 +19,13 @@ use core::panic::PanicInfo;
 const BOOTLOADER_CONFIG: BootloaderConfig = {
     let mut c = BootloaderConfig::new_default();
     // Stack budget (worst case — no NRVO through Result/map_err/? chain).
-    // Sizes assume MAX_LOCALS=256; the frames array is heap-boxed
+    // Sizes assume MAX_LOCALS=128; the frames array is heap-boxed
     // (interp.rs `frames: Box<[Frame]>`) and excluded from these figures.
-    //   Interpreter::new() frame : ~120 KiB (Self) + ~120 KiB (Result<Self,E> return slot)
-    //                              + ~25 KiB (parse locals) = ~265 KiB
-    //   spawn() frame            : ~120 KiB (Result<_,E1>) + ~120 KiB (after map_err)
-    //                              + ~120 KiB (interp local) + ~12 KiB (host_fns) = ~372 KiB
-    //   Rest of kernel call chain: ~20 KiB  →  ~660 KiB peak; 3072 KiB ≈ 4.5× margin.
+    //   Interpreter::new() frame : ~110 KiB (Self) + ~110 KiB (Result<Self,E> return slot)
+    //                              + ~25 KiB (parse locals) = ~245 KiB
+    //   spawn() frame            : ~110 KiB (Result<_,E1>) + ~110 KiB (after map_err)
+    //                              + ~110 KiB (interp local) + ~4 KiB (host_fns) = ~334 KiB
+    //   Rest of kernel call chain: ~20 KiB  →  ~600 KiB peak; 3072 KiB ≈ 5× margin.
     c.kernel_stack_size = 3072 * 1024;
     // Map all physical memory at a dynamic virtual address so the kernel can
     // walk page tables for accurate virtual→physical translation (needed for
@@ -64,8 +64,6 @@ macro_rules! println {
 // ---------------------------------------------------------------------------
 
 fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
-    // Explicitly zero critical statics — the bootloader does not zero all BSS
-    // pages (physical pages reused from bootloader stages may contain garbage).
     fs::init();
     drivers::serial::init();
     interrupts::init();
@@ -103,7 +101,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // Calibrate RDTSC against one PIT tick for sub-ms uptime_ms() accuracy.
     drivers::pit::calibrate_tsc();
     println!("pit: TSC calibrated ({} MHz)", drivers::pit::tsc_mhz());
-    // Mount FAT filesystem — virtio-blk for true persistence, ramdisk fallback.
+    // Mount the FAT volume over virtio-blk.  Without a mounted volume the
+    // in-memory file table stays empty.
     if let Some(blk) = drivers::virtio_blk::VirtioBlk::try_init() {
         if fs::fat::mount_virtio(blk) {
             println!("virtio-blk: FAT volume mounted");
@@ -136,11 +135,6 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     }
 
 
-    // if let Some(hello) = fs::find_file("hello.wasm") {
-    //     if let Err(e) = wasm::engine::run(hello, "main", &[]) {
-    //         println!("wasm boot error: {}", e.as_str());
-    //     }
-    // }
     println!("Type 'help' for commands.");
     scheduler::run();
 }

@@ -1,4 +1,4 @@
-// drivers/virtio_net.rs — QEMU virtio-net PCI driver (Sprint E.1)
+// drivers/virtio_net.rs — QEMU virtio-net PCI driver
 //
 // Implements raw Ethernet frame send/receive for a virtio-net device discovered
 // via PCI.  Uses the *legacy* virtio PCI transport (vendor 0x1AF4 / device 0x1000)

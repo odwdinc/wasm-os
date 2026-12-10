@@ -86,9 +86,12 @@ pub fn try_next_key() -> Option<Key> {
     })
 }
 
+/// Non-blocking: read the raw PS/2 scancode byte if the controller output
+/// buffer has data; `None` if no data is ready.  Shift press/release and
+/// key-release events update state and return `None`.  Used by `env.read_char`.
 pub fn try_sc() -> Option<u8> {
-  
-    // Wait: status bit 0 = output buffer full = data ready.
+
+    // Status bit 0 = output buffer full = data ready.
     if unsafe { inb(STATUS_PORT) } & 0x01 == 0 {
         return None;
     }
