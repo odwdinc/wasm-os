@@ -524,3 +524,54 @@ Live: click-open File with inverted hover highlight (screenshot), New Window
 cascades "Window 2" in front, Edit shows grey Cut/Copy/Paste over a window,
 desktop press closes the menu with windows untouched, Close Window removes
 the front window.  `wm selftest` PASS; full host sweep green.
+
+## Sprint 5 — Dialogs & Alerts (2026-12-10, complete)
+
+### Model (core.rs)
+
+- **Alert geometry**: `ALERT_W/H = 320×120` centered via `alert_rect()`;
+  `ALERT_BTN_W/H = 80×20`, gap 8, 12 px above the panel bottom.  `Info` has
+  one button (OK); `Confirm` has OK + Cancel, centered as a group.  Buttons
+  are stored as rect hit boxes computed once on open (`Alert.buttons`) so
+  draw and hit-test agree.  `ALERT_NONE/OK/CANCEL = 0/1/2` double as the
+  recorded result.
+- **State**: `WmState.alert: Option<Alert>` (one at a time — opening a second
+  replaces the first) + `alert_result`.  `open_alert(kind)` closes any open
+  menu, stores the alert, damages `alert_footprint(rect)`.  `alert_button_at`
+  maps a point to a button index.
+- **Modal blocking**: `press` intercepts *before* menu/window hit-testing —
+  a button hit records `i + 1` and dismisses (damaging the footprint),
+  anything else returns; `move_to` and `release` early-return while an alert
+  is open.  Windows underneath can't be dragged/raised/closed and menus can't
+  open while the alert is up.
+- **Triggers**: `MenuAction::About` (was inert) → `Info`; new
+  `MenuAction::AlertTest` → `Confirm`; File menu gains a third row "Test
+  Alert".  `fire()` resolves both.
+- **Shadow footprint (bug found live)**: the 2 px drop shadow overhangs the
+  panel, but the damage rect was only the panel — so after a dismiss a dark
+  2 px band lingered at the panel's right/bottom edge.  Fixed with
+  `alert_footprint()` (panel + `ALERT_SHADOW_PX`) used at both open and
+  dismiss; `draw_alert` uses the same constant for its offset.
+
+### Drawing (lib.rs)
+
+`draw_alert`: shadow (offset down-right, dark) → white panel + 1 px border →
+centered message lines per kind (Info: "About This WM / Sprint 5 complete /
+drag / resize / zoom"; Confirm: "Test Alert") → buttons with 1 px border,
+default (OK) inverted black/white, Cancel plain.  Painted after windows and
+menus, before the cursor (top of z-order below the cursor) in both
+`paint_all` and the damage loop.
+
+### Tests + E2E
+
+4 new `wm_core` tests (37 total): button geometry + group centering, modal
+blocking (drag/raise/menus dropped), dismiss + result + one-at-a-time, menu
+triggers (About → Info, Test Alert → Confirm).  Updated the two Sprint-4
+geometry/hover tests for the File menu's third row.  Selftest extended:
+File ▸ Test Alert → Confirm open → golden pixels (border / panel / inverted
+OK / plain Cancel) → modal drag + raise + menu-block asserts → OK dismiss +
+result → Apple ▸ About → Info (1 button) → OK dismiss.  `wm selftest` PASS.
+Live (MCP QEMU, mouse injection): File dropdown shows all three rows;
+Test Alert opens the Confirm alert over the demo window; OK dismisses
+cleanly (shadow fix verified); Apple ▸ About opens the Info alert.  Full
+host sweep green (78 tests).

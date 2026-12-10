@@ -1,7 +1,7 @@
 # Epic: Window Manager — a System 1.0-style GUI in userland WASM
 
-> **Status (2026-12-10).** In progress — Sprints 0–4 complete (work log:
-> [`wm_work.md`](wm_work.md)); Sprints 5–6 remaining. This epic adds the three
+> **Status (2026-12-10).** In progress — Sprints 0–5 complete (work log:
+> [`wm_work.md`](wm_work.md)); Sprint 6 remaining. This epic adds the three
 > pieces a GUI needs on top of the current text OS: a **PS/2 mouse driver**
 > (kernel), **graphics fast-path host functions** (kernel), and the **window
 > manager itself** — a WASM task in `userland/wm/` that owns the screen and
@@ -464,25 +464,30 @@ through the menu; clicking the desktop or another window closes the menu;
 **Goal:** Modal alert dialogs, System-1 style, triggered from menus.
 
 ### Deliverables:
-* [ ] Alert model in `core.rs`: centered window (~320×120, fixed for
+* [x] Alert model in `core.rs`: centered window (~320×120, fixed for
   milestone), white with 1 px border + shadow, centered message text, 1–2
   buttons (`OK`, optional `Cancel`) as rect hit boxes; default button
   rendered inverted (System-1 look). Only one alert at a time; alerts sit at
-  the top of the z-order.
-* [ ] **Modal input blocking**: while an alert is open, all hit-testing
+  the top of the z-order.  *Deviation: the 2 px drop shadow overhangs the
+  panel, so damage rects use `alert_footprint()` (panel + shadow) or the
+  shadow edge lingers after dismiss — caught live in E2E, fixed.*
+* [x] **Modal input blocking**: while an alert is open, all hit-testing
   outside the alert's buttons is ignored (windows underneath cannot be
   dragged/closed; menus cannot open). Click a button → dismiss, record
-  result, resume normal input.
-* [ ] Triggers: apple ▸ `About This WM` (info alert: name, sprint status,
+  result (`alert_result`: 1=OK / 2=Cancel), resume normal input.  *`press`,
+  `move_to` and `release` all early-return while `alert.is_some()`.*
+* [x] Triggers: apple ▸ `About This WM` (info alert: name, sprint status,
   controls hint), `File ▸ Test Alert` (OK/Cancel alert). The menu action
-  ids from Sprint 4 now resolve to real behaviour.
-* [ ] Mouse-only dismissal — faithful to System 1.0. Keyboard Enter/Esc on
+  ids from Sprint 4 now resolve to real behaviour (`MenuAction::About` →
+  Info, new `MenuAction::AlertTest` → Confirm; File menu gains a third row).
+* [x] Mouse-only dismissal — faithful to System 1.0. Keyboard Enter/Esc on
   dialogs is explicitly **out of scope** (the shell owns the keyboard;
   focus routing is a later epic — see Risk Register).
-* [ ] Unit tests: button hit boxes, modal blocking (input to a window
+* [x] Unit tests: button hit boxes, modal blocking (input to a window
   underneath is dropped), alert stacking/z; selftest scenario: open alert →
   try to drag a window underneath (assert unchanged) → click OK (assert
-  dismissed).
+  dismissed).  *4 new `wm_core` tests (37 total) + the selftest alert
+  scenario; `wm selftest` PASS.*
 
 ### Success:
 Alert appears centered over windows, blocks input underneath, dismisses on
