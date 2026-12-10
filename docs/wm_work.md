@@ -463,5 +463,64 @@ racing sections (FIFO drain + mouse assembler + stale-partial guard);
 regains the ability to see a mouse ISR land mid-loop and stop keyboard
 attribution — the pre-Sprint-3 property.  Verified headless: 7 injected
 packets / 14 IRQ12s interleaved with keyboard input → exact cursor tracking
-(`bad=0`), clean console screenshots, `echo ok` intact.  Real-mouse retest
-pending on the user's machine.
+(`bad=0`), clean console screenshots, `echo ok` intact.  Real-mouse retest:
+**PASSED** on the user's machine (2026-12-10) — clean tracking, no console
+garble; Sprint 3 signed off end-to-end.
+
+
+---
+
+## Sprint 4 — Menus (2026-12-10, complete)
+
+### Model (core.rs)
+
+- **Menu model**: `BAR_ITEMS` (apple / File / Edit hit rects matching the
+  draw positions), `MenuItem { action, label, enabled }`, `menu_items()`,
+  and `dropdown_rect()` / `drop_row_rect()` (width = longest label × 8 px +
+  padding; rows 16 px + 8 px top/bottom padding).
+- **State machine** (pure): `open_menu` / `hover_item` in `WmState`.  Click
+  bar item opens (or toggles / switches menus); `move_to` updates the hover
+  row; clicking an enabled item fires `MenuAction` and closes; disabled
+  items are no-ops that stay open.  While open, the menu **captures input**:
+  `press`/`move_to`/`release` never touch windows.  `release` outside the
+  menu *system* (dropdown ∪ bar) cancels; releasing back on the bar keeps it
+  open — that is the click-to-open gesture.  Deviation from the literal plan
+  text, noted above.
+- **Actions** (`fire`, pure): `NewWindow` cascades a window at the standard
+  cascade step; `CloseWindow` closes the highest-z window; `About` inert
+  until Sprint 5.  Edit's Cut/Copy/Paste render grey and no-op.
+- **Draw** (lib.rs): `draw_menu` — white panel, 1 px black border, inverted
+  hover row (black bg / white text), grey disabled items; painted above the
+  window layer, cursor above everything.  The 2 px shadow stretch item was
+  skipped.
+
+### Bugs caught during the sprint
+
+- **Click-to-open died on release**: the first `release` rule closed the menu
+  whenever the cursor was outside the dropdown — including the bar item just
+  clicked, so a plain click opened then instantly closed.  Fixed by treating
+  the bar as part of the menu system for release purposes.
+- **Hover never updated live**: the main loop only called `move_to` when a
+  drag/resize was armed, so with a menu open and no button held the hover
+  row never changed (the selftest calls `move_to` directly, which is why it
+  passed).  Fixed by adding `open_menu != MENU_NONE` to the loop's dispatch
+  condition.
+- **E2E move arithmetic, not a driver bug**: two live sequences landed the
+  cursor off-target because packet deltas accumulate per packet and the
+  driver clamps mid-sequence (y went negative → clamped to 0), plus my own
+  mis-tracked positions.  A controlled probe (3 moves → +30 px / +3 packets;
+  4 button packets → +4 packets, position exact) shows the injection path is
+  exact; no packet duplication.  Verified step-by-step from then on.
+
+### Tests + E2E
+
+8 new `wm_core` tests (33 total): bar hit rects, dropdown geometry, open /
+toggle / switch, hover rows + padding, New/Close actions + cascade position,
+input capture, release-cancel (outside / inside / on-bar), disabled no-ops.
+Selftest extended: File open → geometry check → hover row 0 → golden pixels
+(border / panel / inverted row) → capture (motion + press skip windows) →
+New Window (+1) → Close Window (−1) → Edit disabled no-op → bar toggle.
+Live: click-open File with inverted hover highlight (screenshot), New Window
+cascades "Window 2" in front, Edit shows grey Cut/Copy/Paste over a window,
+desktop press closes the menu with windows untouched, Close Window removes
+the front window.  `wm selftest` PASS; full host sweep green.

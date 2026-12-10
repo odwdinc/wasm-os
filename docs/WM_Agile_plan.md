@@ -1,7 +1,7 @@
 # Epic: Window Manager — a System 1.0-style GUI in userland WASM
 
-> **Status (2026-12-10).** In progress — Sprints 0–3 complete (work log:
-> [`wm_work.md`](wm_work.md)); Sprints 4–6 remaining. This epic adds the three
+> **Status (2026-12-10).** In progress — Sprints 0–4 complete (work log:
+> [`wm_work.md`](wm_work.md)); Sprints 5–6 remaining. This epic adds the three
 > pieces a GUI needs on top of the current text OS: a **PS/2 mouse driver**
 > (kernel), **graphics fast-path host functions** (kernel), and the **window
 > manager itself** — a WASM task in `userland/wm/` that owns the screen and
@@ -414,25 +414,43 @@ windows stay on screen); zoom restores the exact previous geometry.
 working actions.
 
 ### Deliverables:
-* [ ] Menu model in `core.rs`: menu bar items = (apple glyph), `File`,
+* [x] Menu model in `core.rs`: menu bar items = (apple glyph), `File`,
   `Edit`; each opens a dropdown list of items with enabled/disabled state
   and an action id. Menu-bar item hit rects; dropdown geometry (below the
   item, width = longest item + padding).
-* [ ] Menu state machine (pure): click bar item → open; mouse over item →
+  — *shipped; `BAR_ITEMS` (hit rects matching the draw positions),
+  `MenuItem`/`MenuAction`, `menu_items()`, `dropdown_rect()`/`drop_row_rect()`
+  (width = longest label × 8 px + padding).*
+* [x] Menu state machine (pure): click bar item → open; mouse over item →
   highlight (System-1 inverted video: black bg / white text); click item →
   fire action + close; press/release outside → close; while a menu is open
   it **captures input** (window hit-testing suspended — same modal pattern
   alerts use in Sprint 5).
-* [ ] Actions wired: `File ▸ New Window` (spawn a window, cascaded),
+  — *shipped; `open_menu`/`hover_item` in `WmState`, `menu_press`, capture in
+  `press`/`move_to`/`release`.  Deviation: "release outside" means outside
+  the menu **system** (dropdown ∪ bar) — releasing back on the bar is the
+  click-to-open gesture and keeps the menu open; releasing outside it cancels.*
+* [x] Actions wired: `File ▸ New Window` (spawn a window, cascaded),
   `File ▸ Close Window` (close the front window); `Edit ▸` items rendered
   disabled (grey) for period fidelity. Apple menu: `About This WM` wired in
   Sprint 5 (placeholder action until then).
-* [ ] Draw: dropdown = white rect, 1 px border, shadow (stretch), `fb_text`
+  — *shipped; `fire()` is pure (spawn/close happen in state, so the whole
+  menu path is host-testable); Edit's Cut/Copy/Paste grey and no-op;
+  `MenuAction::About` inert until Sprint 5.*
+* [x] Draw: dropdown = white rect, 1 px border, shadow (stretch), `fb_text`
   items; apple glyph drawn from a small hardcoded bitmap via `fb_set_pixel`
   (or `fb_rect` blocks).
-* [ ] Unit tests: open/close transitions, hover highlight, action dispatch,
+  — *shipped; `draw_menu`: white panel + 1 px border, inverted hover row,
+  grey disabled items; the 2 px shadow stretch item skipped.  Menu paints
+  above windows, cursor above everything.*
+* [x] Unit tests: open/close transitions, hover highlight, action dispatch,
   input capture; selftest scenario: open File, hover, New Window (assert
   window count +1), Close Window (assert −1).
+  — *8 new tests (33 wm_core total): bar hit rects, dropdown geometry,
+  open/toggle/switch, hover rows + padding, New/Close actions + cascade
+  position, input capture, release-cancel, disabled no-ops.  Selftest
+  covers open → hover → New Window → Close Window → capture-close →
+  disabled no-op + dropdown golden pixels.*
 
 ### Success:
 Screenshot shows an open dropdown with a highlighted item; New/Close work
