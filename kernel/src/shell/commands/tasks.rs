@@ -78,7 +78,7 @@ pub fn list() {
             crate::wasm::task::TaskState::Running      => "running",
             crate::wasm::task::TaskState::Suspended    => "suspended",
             crate::wasm::task::TaskState::Sleeping(_)  => "sleeping",
-            crate::wasm::task::TaskState::Done         => "done",
+            // crate::wasm::task::TaskState::Done       => "done",
         };
         crate::println!("[{}] {}  ({})", id, name, s);
         any = true;

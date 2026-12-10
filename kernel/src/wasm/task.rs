@@ -54,10 +54,10 @@ pub enum TaskState {
     /// Called `env.sleep_ms`; will become [`TaskState::Suspended`] once
     /// [`crate::drivers::pit::ticks`] reaches the stored wake tick.
     Sleeping(u64),
-    /// Never constructed: completed and killed tasks are removed from the
-    /// queue instead (see [`task_step`] and [`task_kill`]).
-    #[allow(dead_code)]
-    Done,
+    // Commented out: never constructed — completed and killed tasks are
+    // removed from the queue instead (see `task_step` and `task_kill`).
+    // #[allow(dead_code)]
+    // Done,
 }
 
 // ── Task record ───────────────────────────────────────────────────────────────
