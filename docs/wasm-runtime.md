@@ -1,7 +1,7 @@
 # WASM Runtime Internals
 
-The runtime lives in `kernel/src/wasm/` and consists of four files:
-`loader.rs`, `engine.rs`, `interp.rs`, and `task.rs`.
+The runtime lives in `kernel/src/wasm/`: `loader.rs`, `engine.rs`,
+`interp.rs`, and `task.rs` (plus `opcode.rs`, the opcode-constant table).
 
 ---
 
@@ -43,7 +43,9 @@ Custom sections (ID 0) and any other unknown IDs are silently skipped.
 ## Engine (`engine.rs`)
 
 Owns the host function registry, the instance pool, and per-instance
-linear memory.  All state lives in `static mut` — no heap allocation.
+linear memory.  All state lives in `static mut`.  The only heap
+allocation in the execution path is the interpreter's boxed call-frame
+storage (`interp.rs`, `frames: Box<[Frame]>`).
 
 ### Host Function Registry
 
@@ -51,31 +53,39 @@ linear memory.  All state lives in `static mut` — no heap allocation.
 MAX_HOST_FUNCS = 48
 ```
 
-At boot, `init_host_fns()` registers the kernel's built-in host functions.
-Additional functions can be registered with `register_host(module, name, fn)`.
-Import resolution happens at instantiation: if any import is unregistered,
-`spawn` returns `RunError::ImportNotFound` before any code executes.
+At boot, `init_host_fns()` registers the kernel's built-in host
+functions.  Additional functions can be registered with
+`register_host(module, name, fn)` (silently ignored if the registry is
+full).  Import resolution happens at instantiation: if any import is
+unregistered, `spawn` returns `RunError::ImportNotFound` before any
+code executes.
 
 **Built-in host functions (registered under `"env"`):**
 
 | Name | Signature | Behaviour |
 |---|---|---|
-| `"print"` | `(param i32 i32)` | Print UTF-8 from linear memory (ptr, len) |
+| `"print"` | `(param i32 i32)` | Print UTF-8 from linear memory (ptr, len), clamped to memory bounds |
 | `"print_int"` | `(param i32)` | Print i32 as decimal + newline |
 | `"print_i64"` | `(param i64)` | Print i64 as decimal + newline |
 | `"print_char"` | `(param i32)` | Print low byte as a single ASCII character |
 | `"print_hex"` | `(param i32)` | Print i32 as `0x` + 8 uppercase hex digits + newline |
-| `"yield"` | `()` | Yield to the scheduler (cooperative multitasking) |
+| `"yield"` | `()` | Yield to the scheduler (switches to the engine fiber stack) |
 | `"sleep_ms"` | `(param i32)` | Yield for at least N milliseconds |
-| `"uptime_ms"` | `() → i32` | Milliseconds since boot (PIT ticks × 10) |
-| `"exit"` | `(param i32)` | Terminate the module cleanly |
-| `"read_char"` | `() → i32` | Block until a key is pressed; returns ASCII code (Enter = 10) |
-| `"read_line"` | `(param i32 i32) → i32` | Read a line into memory (ptr, cap); echoes input; returns byte count or -1 |
-| `"fs_read"` | `(param i32 i32 i32 i32) → i32` | Read file into memory (name_ptr, name_len, buf_ptr, buf_cap); returns byte count or -1 |
-| `"fs_write"` | `(param i32 i32 i32 i32) → i32` | Write bytes to a file (name_ptr, name_len, buf_ptr, buf_len); returns 0 or -1 |
+| `"uptime_ms"` | `() → i32` | Milliseconds since TSC calibration (sub-ms accurate; PIT tick count before calibration) |
+| `"wasm_opcount"` | `() → i64` | Total WASM opcodes dispatched since boot |
+| `"jit_oob_count"` | `() → i64` | JIT out-of-bounds trap fires since the last module spawn |
+| `"jit_ci_count"` | `() → i64` | Total `call_indirect` dispatches |
+| `"jit_ci_no_jit_count"` | `() → i64` | `call_indirect` dispatches whose callee was not JIT-compiled |
+| `"exit"` | `(param i32)` | Terminate the module cleanly (the exit code is discarded) |
+| `"read_char"` | `() → i32` | Non-blocking: returns the raw PS/2 scancode of a pressed key, or 0 if no key is pending |
+| `"read_line"` | `(param i32 i32) → i32` | Blocking line read (Enter-terminated) into memory (ptr, cap); echoes input, supports backspace; returns bytes written, or -1 if the buffer is out of bounds |
+| `"fs_read"` | `(param i32 i32 i32 i32) → i32` | Read file into memory (name_ptr, name_len, buf_ptr, buf_cap); returns byte count, or -1 if not found / buffer too small / out of bounds |
+| `"fs_write"` | `(param i32 i32 i32 i32) → i32` | Write bytes to a file (name_ptr, name_len, buf_ptr, buf_len) — in-memory table + FAT; returns 0 or -1 |
 | `"fs_size"` | `(param i32 i32) → i32` | Return file size in bytes (name_ptr, name_len), or -1 if not found |
-| `"args_get"` | `(param i32 i32) → i32` | Copy space-joined run args into memory (ptr, cap); returns byte count or -1 |
-| `"fb_blit"` | `(param i32 i32 i32)` | Blit packed pixel buffer to framebuffer (ptr, width, height) |
+| `"args_get"` | `(param i32 i32) → i32` | Copy the module's argument string into memory (ptr, cap); each argument is NUL-terminated and the string ends with a second NUL.  Returns the string's byte length; if the buffer is out of bounds or too small, nothing is copied but the length is still returned |
+| `"fb_set_pixel"` | `(param i32 i32 i32)` | Set framebuffer pixel (x, y, rgb) |
+| `"fb_present"` | `()` | No-op |
+| `"fb_blit"` | `(param i32 i32 i32)` | Blit packed RGB32 pixel buffer to framebuffer (ptr, width, height); blits extending past linear memory are silently ignored |
 
 **Network host functions (registered under `"net"`):**
 
@@ -84,29 +94,29 @@ Import resolution happens at instantiation: if any import is unregistered,
 | `"listen"` | `(param i32) → i32` | TCP listen on port; returns listen-socket handle or -1 |
 | `"connect"` | `(param i32 i32) → i32` | TCP active connect (ip_u32_le, port); returns handle or -1 |
 | `"accept"` | `(param i32) → i32` | Accept pending connection (non-blocking); returns conn handle or -1 |
-| `"recv"` | `(param i32 i32 i32) → i32` | Receive into memory (handle, ptr, cap); byte count, 0=no data, -1=error |
+| `"recv"` | `(param i32 i32 i32) → i32` | Receive into memory (handle, ptr, cap); returns byte count, or -1 if no data is pending or on error |
 | `"send"` | `(param i32 i32 i32) → i32` | Send from memory (handle, ptr, len); returns bytes sent or -1 |
-| `"close"` | `(param i32) → i32` | Close TCP connection; always returns 0 |
-| `"status"` | `(param i32) → i32` | 0=closed, 1=listen, 2=handshaking, 3=established, 4=teardown |
+| `"close"` | `(param i32) → i32` | Close TCP connection; returns 0 on success, -1 on error |
+| `"status"` | `(param i32) → i32` | 0=closed/invalid, 1=listen, 2=handshaking (SYN sent/recv), 3=established, 4=teardown |
 | `"get_ip"` | `() → i32` | Kernel IP as u32 little-endian (0 if DHCP not bound) |
 | `"set_ip"` | `(param i32) → i32` | Manually set the kernel IP (ip_u32_le); always returns 0 |
 | `"udp_bind"` | `(param i32) → i32` | Bind UDP socket to port; returns handle or -1 |
 | `"udp_connect"` | `(param i32 i32 i32) → i32` | Set UDP remote (handle, ip_u32_le, port); 0 or -1 |
 | `"udp_send"` | `(param i32 i32 i32) → i32` | Send UDP datagram (handle, ptr, len); bytes sent or -1 |
-| `"udp_recv"` | `(param i32 i32 i32) → i32` | Receive UDP datagram (handle, ptr, cap); byte count or 0 (non-blocking) |
+| `"udp_recv"` | `(param i32 i32 i32) → i32` | Receive UDP datagram (handle, ptr, cap); returns byte count, or 0 if none pending or on error (non-blocking) |
 | `"udp_close"` | `(param i32) → i32` | Close UDP socket; always returns 0 |
 
 ### Instance Pool
 
 ```
-MAX_INSTANCES = 4
-MAX_MEM_PAGES = 16   (1 page = 64 KiB → 1 MiB per slot)
+MAX_INSTANCES = 2
+MAX_MEM_PAGES = 512   (1 page = 64 KiB → 32 MiB per slot)
 ```
 
-Each pool slot has a dedicated `1 MiB` static memory region
-(`SLOT_MEM[slot]`).  Only `min_pages * 65536` bytes are initially active;
-`memory.grow` can grow up to `max_pages` within that limit.  Slots are
-zeroed on `spawn` and on `destroy`.
+Each pool slot owns a dedicated 32 MiB static memory region
+(`SLOT_MEM[slot]`).  Only `min_pages * 65536` bytes are initially
+active; `memory.grow` can grow up to `max_pages` — the full slot size.
+Slots are zeroed on `spawn` and on `destroy`.
 
 **Public API:**
 
@@ -114,26 +124,31 @@ zeroed on `spawn` and on `destroy`.
 |---|---|
 | `init_host_fns()` | Register kernel built-ins — call once at boot |
 | `register_host(module, name, fn)` | Add an entry to the host registry |
-| `set_args(args)` | Store the argument string for the next `args_get` call |
+| `set_args(args)` | Split a space-joined string into NUL-terminated args for `args_get` |
 | `take_pending_sleep_ms() -> u32` | Consume the sleep duration set by the last `sleep_ms` call |
 | `spawn(name, bytes) -> Result<usize, RunError>` | Instantiate into pool, return handle |
 | `destroy(handle)` | Drop instance, zero slot memory |
 | `for_each_instance(f)` | Iterate active slots: `f(handle, name, mem_pages)` |
-| `start_task(handle, entry, args) -> Result<TaskResult, RunError>` | Begin executing `entry` on a spawned instance |
-| `resume_task(handle) -> Result<TaskResult, RunError>` | Continue a suspended (yielded) task |
-| `run(bytes, entry, args)` | Convenience: spawn + start + drain yields + destroy |
+| `start_task(handle, entry, args) -> Result<TaskResult, RunError>` | Begin executing `entry` on a spawned instance (on its fiber stack) |
+| `resume_task(handle) -> Result<TaskResult, RunError>` | Continue a suspended task from the exact point it yielded |
+| `run(bytes, entry, args)` | Convenience: spawn + execute to completion (draining cooperative yields) + destroy |
 | `count_func_imports(import_section) -> usize` | Count function imports in a section |
+
+`TaskResult` is `Completed(Option<i64>)` (entry returned; the value is
+the top-of-stack, if any) or `Yielded` (the module called `env.yield`
+or `env.sleep_ms`; call `resume_task` to continue).
 
 **`spawn` sequence:**
 
 1. Find a free pool slot (error: `PoolFull`)
-2. `loader::load(bytes)` — parse module header and sections
+2. `loader::load(bytes)` — parse module header and sections (error: `Load`)
 3. `read_memory_min_pages` — validate against `MAX_MEM_PAGES` (error: `MemoryTooLarge`)
-4. Zero `SLOT_MEM[slot]`, take `&'static mut [u8]` slice
+4. Zero the entire slot, take a `&'static mut [u8]` slice
 5. Resolve all function imports against the host registry (error: `ImportNotFound`)
-6. `Interpreter::new(module, import_count, mem, host_fns, min_pages)`
-7. Apply data-section initializers to linear memory
-8. Write `Instance` into `POOL[slot]` via `MaybeUninit::write`
+6. `Interpreter::new(module, import_count, mem, host_fns, min_pages)` (error: `Interp`)
+7. Apply data-section initializers to linear memory (error: `MalformedCode`)
+8. `interp.compile_jit()` — JIT-compile supported function bodies; the rest fall back to the interpreter
+9. Write `Instance` into `POOL[slot]` via `MaybeUninit::write` and mark the slot active
 
 **`RunError` variants:**
 
@@ -143,27 +158,31 @@ zeroed on `spawn` and on `destroy`.
 | `Interp(InterpError)` | Runtime trap |
 | `EntryNotFound` | Named export not in module |
 | `MemoryTooLarge` | Module requests more than `MAX_MEM_PAGES` pages |
-| `PoolFull` | All `MAX_INSTANCES` slots are occupied |
+| `PoolFull` | All `MAX_INSTANCES` pool slots are occupied |
 | `ImportNotFound` | Module imports a function not in the host registry |
+| `Killed` | Execution was terminated by a Ctrl+C kill request |
 
 ---
 
 ## Interpreter (`interp.rs`)
 
-A stack machine with all state in fixed-size arrays — no heap, no `alloc`.
-The `Interpreter<'a>` struct borrows body slices and linear memory from
-the engine pool slot; it does not own them.
+A stack machine with fixed-size arrays; the one heap allocation is the
+call-frame storage (`Box<[Frame]>`).  The `Interpreter<'a>` struct
+borrows body slices and linear memory from the engine pool slot; it
+does not own them.
 
 ### Data Structures
 
 ```
-vstack:    [i64; 256]              — value stack (i32 sign-extended to i64)
-frames:    [Frame; 128]            — call stack
-ctrl:      [CtrlFrame; 64]         — control stack (block/loop/if nesting)
-mem:       &'a mut [u8]            — linear memory (slice into SLOT_MEM)
-host_fns:  [Option<HostFn>; 512]  — pre-resolved host function pointers
-globals:   [i64; 64]              — global variables
-table:     [u32; 512]             — function reference table (call_indirect)
+vstack:     [i64; STACK_DEPTH = 128]        — value stack (i32 sign-extended to i64)
+frames:     Box<[Frame]> (CALL_DEPTH = 128) — call stack (heap-boxed)
+ctrl:       [CtrlFrame; MAX_CTRL_DEPTH = 768] — control stack (block/loop/if nesting)
+mem:        &'a mut [u8]                    — linear memory (slice into SLOT_MEM)
+host_fns:   [Option<HostFn>; MAX_FUNCS = 512] — pre-resolved host function pointers
+jit_fns:    [Option<JitFn>;  MAX_FUNCS = 512] — JIT-compiled function pointers (None = interpreter)
+globals:    [i64; MAX_GLOBALS = 32]         — global variables
+table:      [u32; MAX_TABLE = 256]         — function reference table (call_indirect)
+jump_table: [JumpSlot; 4096]               — pre-computed block/loop/if → end_pc hash
 ```
 
 **`Frame`**
@@ -172,7 +191,7 @@ table:     [u32; 512]             — function reference table (call_indirect)
 struct Frame {
     body_idx:     usize,          // index into function body table
     pc:           usize,          // program counter within body slice
-    locals:       [i64; 32],      // params + declared locals (i32 sign-extended)
+    locals:       [i64; MAX_LOCALS],  // params + declared locals (i32 sign-extended)
     local_count:  usize,
     ctrl_base:    usize,          // ctrl_depth at frame entry (restored on return)
     vsp_base:     usize,          // vsp after params moved into locals
@@ -194,14 +213,14 @@ struct CtrlFrame {
 
 | Constant | Value | Meaning |
 |---|---|---|
-| `STACK_DEPTH` | 256 | Maximum value stack entries |
+| `STACK_DEPTH` | 128 | Maximum value stack entries |
 | `CALL_DEPTH` | 128 | Maximum call stack depth (frames) |
-| `MAX_CTRL_DEPTH` | 64 | Maximum nested blocks/loops/ifs across all frames |
+| `MAX_CTRL_DEPTH` | 768 | Maximum nested blocks/loops/ifs across all frames |
 | `MAX_FUNCS` | 512 | Maximum defined + imported functions |
 | `MAX_TYPES` | 128 | Maximum type section entries |
-| `MAX_LOCALS` | 32 | Maximum locals per function (params + declared) |
-| `MAX_GLOBALS` | 64 | Maximum global variables |
-| `MAX_TABLE` | 512 | Maximum function table entries (for `call_indirect`) |
+| `MAX_LOCALS` | 128 | Maximum locals per function (params + declared) |
+| `MAX_GLOBALS` | 32 | Maximum global variables |
+| `MAX_TABLE` | 256 | Maximum function table entries (for `call_indirect`) |
 
 ### Value Stack
 
@@ -215,40 +234,47 @@ results so that `i32` and `i64` values coexist on the same stack.
 At `call N` where `N < import_count`, the interpreter does:
 
 ```rust
-let host = self.host_fns[callee].ok_or(ImportNotFound)?;
+let host = self.host_fns[callee].ok_or(InterpError::ImportNotFound)?;
 host(&mut self.vstack, &mut self.vsp, &mut *self.mem)?;
 ```
 
-There is no runtime name lookup — all imports are resolved at `spawn` time.
+There is no runtime name lookup — all imports are resolved at `spawn`
+time.  After a host call returns, the interpreter re-syncs its active
+page count from the JIT page counters (host functions can grow
+visible memory).
 
 ### Memory Growth
 
-`memory.grow` grows the active page count up to `max_pages` (the physical
-size of the pool slot, i.e. `MAX_MEM_PAGES`).  New pages are pre-zeroed.
-Returns the previous page count on success, `-1` if the requested growth
-would exceed `max_pages`.
+`memory.grow` grows the active page count up to `max_pages` (the
+physical size of the pool slot, i.e. `MAX_MEM_PAGES` = 512).  New pages
+are zero-filled.  Returns the previous page count on success, `-1` if
+the requested growth would exceed `max_pages`.
 
 ### Control Flow
 
-Block entry (`block`, `loop`, `if`) calls `scan_block_end(body, start)` which
-scans forward over all immediates to find the matching `end` and, for `if`,
-the optional `else`.  The result is stored in a `CtrlFrame` pushed onto `ctrl`.
+Block structure is resolved through a jump table pre-computed at
+instantiation: every function body is scanned once and all
+`(body_idx, scan_start) → (end_pc, else_pc)` results are stored in an
+open-addressing hash table.  Block entry (`block`, `loop`, `if`) looks
+the target up in O(1), falling back to a forward `scan_block_end` on a
+miss.  The result is stored in a `CtrlFrame` pushed onto `ctrl`.
 
 `br N` and `br_if N` call `do_br(depth)`:
 - `Block` / `If`: jump to `end_pc + 1` (past the `end`)
 - `Loop`: jump to `pc_start` (back to the top of the loop body)
 
-`br_table` reads a vector of label depths plus a default, pops a selector,
-and dispatches to the matching depth.
+`br_table` reads a vector of label depths plus a default, pops a
+selector, and dispatches to the matching depth.
 
-`return` pops the current frame; if no frames remain, execution is complete.
+`return` pops the current frame; if no frames remain, execution is
+complete.
 
 ### Multi-Value Returns
 
-The type section is parsed to record `param_count` and `result_count` per
-type.  `push_frame` reads `param_count` values off the stack into
-`frame.locals`.  On `end`/`return`, `result_count` values are preserved on
-the stack and `vsp` is restored to `vsp_base + result_count`.
+The type section is parsed to record `param_count` and `result_count`
+per type.  `push_frame` reads `param_count` values off the stack into
+`frame.locals`.  On `end`/`return`, `result_count` values are preserved
+on the stack and `vsp` is restored to `vsp_base + result_count`.
 
 ### Signed LEB-128 Helpers (in `interp.rs`)
 
@@ -290,7 +316,10 @@ the stack and `vsp` is restored to `vsp_base + result_count`.
 | Conversions (int→float) | `f32.convert_i32_s/u` `f32.convert_i64_s/u` `f64.convert_i32_s/u` `f64.convert_i64_s/u` |
 | Demote/promote | `f32.demote_f64` `f64.promote_f32` |
 | Reinterpret | `i32.reinterpret_f32` `i64.reinterpret_f64` `f32.reinterpret_i32` `f64.reinterpret_i64` |
-| Saturating trunc (`0xFC` prefix) | `i32.trunc_sat_f32_s/u` `i32.trunc_sat_f64_s/u` `i64.trunc_sat_f32_s/u` `i64.trunc_sat_f64_s/u` |
+| Saturating trunc (`0xFC` sub 0–7) | `i32.trunc_sat_f32_s/u` `i32.trunc_sat_f64_s/u` `i64.trunc_sat_f32_s/u` `i64.trunc_sat_f64_s/u` |
+| Bulk memory (`0xFC` sub 8–11) | `memory.init` (traps unless count == 0), `data.drop` (no-op), `memory.copy`, `memory.fill` |
+
+Unknown `0xFC` sub-opcodes raise `UnknownOpcode`.
 
 ### `InterpError` Variants
 
@@ -313,15 +342,18 @@ the stack and `vsp` is restored to `vsp_base + result_count`.
 | `DivisionByZero` | Integer division or remainder by zero |
 | `InvalidConversion` | Float-to-int conversion out of range or NaN |
 | `UnknownOpcode(u8)` | Opcode not implemented |
-| `Yielded` | Pseudo-error: module yielded cooperatively (not a trap) |
-| `Exited` | Pseudo-error: module called `env.exit` (treated as clean return) |
+| `Yielded` | Pseudo-error: interpretation suspended (`yield_requested` flag, or a JIT-compiled host call reported a yield, including indirect-call dispatch failures).  Interpreter state is intact.  Note: `env.yield` / `env.sleep_ms` do not use this path — they switch to the engine fiber stack and return `Ok(())` |
+| `Exited` | Pseudo-error: module called `env.exit` (treated as clean completion by the engine) |
 
 ---
 
 ## Task Layer (`task.rs`)
 
 Wraps an engine pool slot with a [`TaskState`] state machine for use by
-the round-robin scheduler.
+the round-robin scheduler.  A task's execution state is its private
+fiber stack in the engine: yielding switches away from it and resuming
+switches back, so no interpreter state is serialised between
+yield/resume cycles.
 
 **`TaskState` variants:**
 
@@ -330,8 +362,8 @@ the round-robin scheduler.
 | `Ready` | Spawned; `main` not yet called |
 | `Running` | Currently selected by the scheduler |
 | `Suspended` | Called `env.yield`; waiting to be resumed |
-| `Sleeping(u64)` | Called `env.sleep_ms`; wake when PIT tick count ≥ stored value |
-| `Done` | Completed or killed |
+| `Sleeping(u64)` | Called `env.sleep_ms`; becomes `Suspended` once the PIT tick count reaches the stored wake tick |
+| `Done` | Never constructed — completed and killed tasks are removed from the queue |
 
 **Public API:**
 
@@ -340,6 +372,6 @@ the round-robin scheduler.
 | `task_spawn(name, bytes, args: &[i32]) -> Result<usize, RunError>` | Instantiate + register; `args` forwarded to `main` on first step; returns task ID |
 | `task_kill(id)` | Remove task and free engine pool slot |
 | `task_state(id) -> Option<TaskState>` | Query current state |
-| `task_step(id) -> Option<Result<TaskResult, RunError>>` | Advance one step; start or resume |
+| `task_step(id) -> Option<Result<TaskResult, RunError>>` | Advance one step; start or resume.  `Completed`/error removes the task and frees the slot; `Yielded` with a pending sleep transitions to `Sleeping`, otherwise to `Suspended` |
 | `is_task_runnable(id) -> bool` | True if the task can be stepped right now |
 | `for_each_task(f)` | Iterate all slots: `f(id, name, state)` |
