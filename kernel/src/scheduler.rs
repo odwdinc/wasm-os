@@ -9,9 +9,10 @@
 //! 3. Services a pending Ctrl+C kill request against the foreground task.
 //! 4. Steps the next runnable WASM task via
 //!    [`task::task_step`](crate::wasm::task::task_step) (round-robin).
-//! 5. If the shell reported no input and no task ran, executes `hlt` to sleep
-//!    until the next PIT interrupt (~1 ms at 1000 Hz).  `poll_once` currently
-//!    returns `true` unconditionally, so this branch is never reached.
+//!
+//! An idle `hlt` branch (sleep until the next PIT interrupt, ~1 ms at
+//! 1000 Hz) is commented out at the bottom of the loop: `poll_once` returns
+//! `true` unconditionally, so it could never be reached.
 //!
 //! The shell and all WASM tasks cooperate: the shell gets a turn every
 //! loop iteration; tasks each get one step before the cursor advances to the
@@ -37,7 +38,7 @@ pub fn run() -> ! {
         crate::drivers::netstack::with_network(|s| { s.poll(); });
 
         // ── Shell turn ────────────────────────────────────────────────────────
-        let had_input = crate::shell::input::poll_once(&mut shell);
+        let _had_input = crate::shell::input::poll_once(&mut shell);
 
         // ── Ctrl+C: kill the foreground task ─────────────────────────────────
         // The request is raised by the serial ISR (raw 0x03) or by the shell
@@ -64,12 +65,13 @@ pub fn run() -> ! {
         }
 
         // ── WASM task turn (round-robin) ──────────────────────────────────────
-        let ran_task = run_next_task(&mut shell);
+        let _ran_task = run_next_task(&mut shell);
 
         // ── Idle: sleep until the next timer interrupt ────────────────────────
-        if !had_input && !ran_task {
-            unsafe { core::arch::asm!("hlt", options(nomem, nostack)); }
-        }
+        // Commented out: unreachable — poll_once returns true unconditionally.
+        // if !_had_input && !_ran_task {
+        //     unsafe { core::arch::asm!("hlt", options(nomem, nostack)); }
+        // }
     }
 }
 
