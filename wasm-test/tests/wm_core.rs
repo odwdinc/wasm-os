@@ -242,3 +242,209 @@ fn layout_modes() {
     assert_eq!((s.windows[0].unwrap().x, s.windows[0].unwrap().y), (100, 100));
     assert_eq!((s.windows[1].unwrap().x, s.windows[1].unwrap().y), (200, 180));
 }
+
+// ── Sprint 3: resize + zoom ───────────────────────────────────────────────────
+
+/// win1 in the Selftest layout is (100, 100, 320, 200): right 420, bottom 300.
+/// Its 8 px strips: x < 108 | x ≥ 412, y < 108 | y ≥ 292.
+/// win2 (200, 180, 320, 200) sits in front and covers win1's strips for
+/// y ≥ 180 — tests that press win1 edges close win2 first (or press above it).
+#[test]
+fn resize_zones_and_hit_priority() {
+    let mut s = WmState::new(1280, 720);
+    s.layout(Layout::Selftest);
+    let w = s.windows[0].unwrap();
+    // Middle → no edge.
+    assert_eq!(w.resize_mask(250, 200), 0);
+    // Each edge strip, one bit.
+    assert_eq!(w.resize_mask(104, 200), EDGE_LEFT);
+    assert_eq!(w.resize_mask(416, 200), EDGE_RIGHT);
+    assert_eq!(w.resize_mask(250, 104), EDGE_TOP);
+    assert_eq!(w.resize_mask(250, 296), EDGE_BOTTOM);
+    // Corners → two bits.
+    assert_eq!(w.resize_mask(104, 104), EDGE_LEFT | EDGE_TOP);
+    assert_eq!(w.resize_mask(416, 296), EDGE_RIGHT | EDGE_BOTTOM);
+    // Just inside a strip → not a resize point.
+    assert_eq!(w.resize_mask(108, 200), 0);
+    // Hit: strips are Resize; the boxes still win where they overlap the
+    // strips (the close box covers (104..116, 104..116), so the top-left
+    // corner strip point (104,104) is a CloseBox); title bar / content
+    // away from strips.
+    assert_eq!(w.hit(104, 296), Some(HitRegion::Resize)); // bottom-left corner
+    assert_eq!(w.hit(104, 200), Some(HitRegion::Resize));
+    assert_eq!(w.hit(104, 104), Some(HitRegion::CloseBox)); // box over the strip
+    assert_eq!(w.hit(108, 200), Some(HitRegion::Content));
+    assert_eq!(w.hit(110, 110), Some(HitRegion::CloseBox)); // box over the strip
+    assert_eq!(w.hit(250, 110), Some(HitRegion::TitleBar)); // strip-free title bar
+}
+
+#[test]
+fn press_edge_grabs_resize_and_raises() {
+    let mut s = WmState::new(1280, 720);
+    s.layout(Layout::Selftest); // win1 z=1 behind, win2 z=2 front
+    // (416, 150) is win1's right strip *above* win2 (which starts at y=180),
+    // so the frontmost hit is win1 — the resize path also raises.
+    s.press(416, 150);
+    assert_eq!(s.resize_id, s.windows[0].unwrap().id);
+    assert_eq!(s.resize_edges, EDGE_RIGHT);
+    assert_eq!(s.drag_id, NO_DRAG);
+    // Resize raises like drag does: win1 z becomes 3 (in front of win2).
+    assert_eq!(s.windows[0].unwrap().z, 3);
+    s.release();
+    assert_eq!(s.resize_id, NO_DRAG);
+    assert_eq!(s.resize_edges, 0);
+    // Motion after release is inert.
+    s.dirty.clear();
+    s.move_to(999, 999);
+    assert!(s.dirty.is_empty());
+}
+
+#[test]
+fn resize_right_and_bottom_edges_follow_cursor() {
+    let mut s = WmState::new(1280, 720);
+    s.layout(Layout::Selftest);
+    s.press(210, 190); // close win2 so win1's strips are hittable
+    assert_eq!(s.window_count(), 1);
+    s.press(416, 200); // win1 right strip
+    s.move_to(500, 200); // right edge → 500
+    let w = s.windows[0].unwrap();
+    assert_eq!((w.x, w.y, w.w, w.h), (100, 100, 400, 200));
+    s.press(250, 296); // win1 bottom strip (bottom now 300)
+    s.move_to(250, 400);
+    let w = s.windows[0].unwrap();
+    assert_eq!((w.x, w.y, w.w, w.h), (100, 100, 400, 300));
+}
+
+#[test]
+fn resize_left_and_top_edges_move_origin() {
+    let mut s = WmState::new(1280, 720);
+    s.layout(Layout::Selftest); // win1 (100, 100, 320, 200), right 420, bottom 300
+    // Both press points are outside win2 (x < 200 / y < 180), so win1 is hit.
+    s.press(104, 200); // left strip
+    s.move_to(200, 200); // origin → 200; right stays 420 → w 220
+    let w = s.windows[0].unwrap();
+    assert_eq!((w.x, w.y, w.w, w.h), (200, 100, 220, 200));
+    s.press(250, 104); // top strip
+    s.move_to(250, 180); // origin y → 180; bottom stays 300 → h 120
+    let w = s.windows[0].unwrap();
+    assert_eq!((w.x, w.y, w.w, w.h), (200, 180, 220, 120));
+}
+
+#[test]
+fn resize_corner_moves_both_edges() {
+    let mut s = WmState::new(1280, 720);
+    s.layout(Layout::Selftest);
+    s.press(210, 190); // close win2
+    s.press(416, 296); // win1 bottom-right corner
+    assert_eq!(s.resize_edges, EDGE_RIGHT | EDGE_BOTTOM);
+    s.move_to(500, 400);
+    let w = s.windows[0].unwrap();
+    assert_eq!((w.x, w.y, w.w, w.h), (100, 100, 400, 300));
+}
+
+#[test]
+fn resize_clamps_to_min_size_and_screen() {
+    let mut s = WmState::new(640, 480);
+    s.layout(Layout::Selftest);
+    s.press(210, 190); // close win2
+    // Right edge dragged far left → min width, origin fixed.
+    s.press(416, 200);
+    s.move_to(10, 200);
+    let w = s.windows[0].unwrap();
+    assert_eq!((w.x, w.w), (100, MIN_W));
+    // Bottom edge dragged far up → min height.  win1 is (100, 100, 96, 200).
+    s.press(150, 296); // bottom strip (x=150 is left of the right strip at 188)
+    s.move_to(150, 10);
+    let w = s.windows[0].unwrap();
+    assert_eq!((w.y, w.h), (100, MIN_H));
+    // Left edge dragged off-screen left → clamps to 0.  win1 (100, 100, 96, 64),
+    // right fixed at 196 → the window grows to w=196.
+    s.press(104, 150); // left strip (y=150 is above the bottom strip at 156)
+    s.move_to(-100, 150);
+    let w = s.windows[0].unwrap();
+    assert_eq!((w.x, w.w), (0, 196));
+    // Right edge dragged past the screen → clamps to screen_w.  win1 (0, 100, 196, 64).
+    s.press(192, 150); // right strip (x ≥ 188)
+    s.move_to(5000, 150);
+    let w = s.windows[0].unwrap();
+    assert_eq!(w.rect().right(), 640);
+}
+
+#[test]
+fn resize_near_screen_edges_clamps() {
+    let mut s = WmState::new(640, 480);
+    s.layout(Layout::Selftest);
+    s.press(210, 190); // close win2
+    // Right edge past the screen → clamps to screen_w.
+    s.press(416, 200);
+    s.move_to(5000, 200);
+    assert_eq!(s.windows[0].unwrap().rect().right(), 640);
+    // Top edge above the screen → clamps to the menu bar.
+    s.press(250, 104);
+    s.move_to(250, -100);
+    assert_eq!(s.windows[0].unwrap().y, MENUBAR_H);
+    // Bottom edge past the screen → clamps to screen_h.  win1 (100, 24, 540, 276).
+    s.press(250, 296);
+    s.move_to(250, 5000);
+    assert_eq!(s.windows[0].unwrap().rect().bottom(), 480);
+}
+
+#[test]
+fn zoom_toggle_round_trip_restores_exact_geometry() {
+    let mut s = WmState::new(1280, 720);
+    s.layout(Layout::Selftest); // win1 (100, 100, 320, 200)
+    let before = s.windows[0].unwrap().rect();
+    // Zoom box: (404..416, 104..116) — above win2 (y < 180), so win1 is hit.
+    s.press(410, 110);
+    let w = s.windows[0].unwrap();
+    assert!(w.zoomed);
+    assert_eq!(w.rect(), Rect::new(0, MENUBAR_H, 1280, 720 - MENUBAR_H));
+    assert_eq!(w.saved, before);
+    // Zoom box while maximized: (1264..1276, 28..40).
+    s.press(1270, 34);
+    let w = s.windows[0].unwrap();
+    assert!(!w.zoomed);
+    assert_eq!(w.rect(), before); // exact round-trip
+}
+
+#[test]
+fn zoom_press_raises_damages_and_close_clears_grab() {
+    let mut s = WmState::new(1280, 720);
+    s.layout(Layout::Selftest); // win1 z=1 behind, win2 z=2 front
+    s.dirty.clear();
+    s.press(410, 110); // win1's zoom box (win2 doesn't cover it)
+    assert_eq!(s.windows[0].unwrap().z, 3); // raised above win2
+    // Raise damaged the old rect; the toggle added old + maximized rects.
+    assert_eq!(s.dirty.get(0), Some(Rect::new(100, 100, 320, 200)));
+    assert_eq!(s.dirty.get(2), Some(Rect::new(0, MENUBAR_H, 1280, 696)));
+    s.press(1270, 34); // restore — win1 is back at (100, 100, 320, 200)
+    // Arm a resize grab, then close the window through its close box.
+    s.press(416, 150); // win1 right strip (above win2) → resize armed
+    assert_eq!(s.resize_id, s.windows[0].unwrap().id);
+    s.press(110, 110); // win1 close box
+    assert_eq!(s.window_count(), 1);
+    assert_eq!(s.resize_id, NO_DRAG); // close cleared the grab
+}
+
+#[test]
+fn resize_damages_old_and_new_rects_each_step() {
+    let mut s = WmState::new(1280, 720);
+    s.layout(Layout::Selftest);
+    s.press(210, 190); // close win2
+    s.dirty.clear();
+    s.press(416, 200); // raise damages win1's old rect
+    assert_eq!(s.dirty.get(0), Some(Rect::new(100, 100, 320, 200)));
+    s.dirty.clear();
+    s.move_to(500, 200); // right → 500
+    assert_eq!(s.dirty.get(0), Some(Rect::new(100, 100, 320, 200)));
+    assert_eq!(s.dirty.get(1), Some(Rect::new(100, 100, 400, 200)));
+    // Dragging the right edge back to the min-size clamp damages the new rect.
+    s.dirty.clear();
+    s.move_to(10, 200); // right → max(10, 100+96) = 196 → w 96
+    assert_eq!(s.dirty.get(0), Some(Rect::new(100, 100, 400, 200)));
+    assert_eq!(s.dirty.get(1), Some(Rect::new(100, 100, MIN_W, 200)));
+    // A clamped no-op step damages nothing.
+    s.dirty.clear();
+    s.move_to(0, 200); // right → max(0, 196) = 196, unchanged
+    assert!(s.dirty.is_empty());
+}

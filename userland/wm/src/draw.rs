@@ -1,8 +1,8 @@
 //! Window chrome drawing (WM epic, Sprint 2).
 //!
 //! System-1 style: 1 px black border, 24 px title bar with close box (left)
-//! and zoom box (right, inert until Sprint 3), centred title, white content
-//! area with the window's name.  Immediate mode via `fb_rect`/`fb_text` only.
+//! and zoom box (right, toggles maximize/restore), centred title, white
+//! content area with the window's name.  Immediate mode via `fb_rect`/`fb_text` only.
 //! (The optional 2 px drop shadow is a stretch item — skipped.)
 use crate::wm_core::{Window, TITLEBAR_H};
 

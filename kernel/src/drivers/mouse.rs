@@ -271,9 +271,38 @@ unsafe fn wait_and_read() -> Option<u8> {
 /// Order: (1) drain the synthetic-injection FIFO, (2) drain IRQ12-attributed
 /// hardware bytes into the packet assembler, (3) feed everything left in the
 /// buffer to the keyboard decode path.
+// Preemption gate for the driver critical sections below.  `pump` and
+// `inject` run from two contexts (the scheduler loop and the `mouse_state`
+// host fn), and a PIT switch between them used to interleave two drains over
+// the same FIFO head/len and packet assembler — losing or reordering packets
+// (seen headless as press edges landing at stale cursor positions, so a
+// window never grabbed).  IRQs are off for the drain's duration (µs); the
+// 8042 output buffer holds bytes while they are.  No-ops in host-test builds.
+#[cfg(not(feature = "std"))]
+#[inline(always)]
+unsafe fn irq_off() {
+    core::arch::asm!("cli", options(nomem, nostack));
+}
+#[cfg(not(feature = "std"))]
+#[inline(always)]
+unsafe fn irq_on() {
+    core::arch::asm!("sti", options(nomem, nostack));
+}
+#[cfg(feature = "std")]
+#[inline(always)]
+unsafe fn irq_off() {}
+#[cfg(feature = "std")]
+#[inline(always)]
+unsafe fn irq_on() {}
+
 #[cfg(not(feature = "std"))]
 pub fn pump() {
     unsafe {
+        // IRQs off over the racing sections only (FIFO + mouse assembler):
+        // `pump` and `inject` run from two contexts, and a PIT switch between
+        // them used to interleave two drains over the same FIFO head/len and
+        // packet state, losing or reordering packets.
+        irq_off();
         // 1. Synthetic injection (headless E2E input source).
         while INJECT_LEN > 0 {
             let pkt = INJECT[INJECT_HEAD];
@@ -285,10 +314,7 @@ pub fn pump() {
         // 2. Hardware mouse bytes.
         drain_mouse();
 
-        // 3. Keyboard: everything the mouse didn't claim.
-        drain_keyboard();
-
-        // 4. Stale-partial guard: discard a packet assembly that has been
+        // 3. Stale-partial guard: discard a packet assembly that has been
         //    stalled longer than the wire time of a full packet.
         if PARTIAL_LEN > 0
             && crate::drivers::pit::ticks().wrapping_sub(PARTIAL_TICK) >= PARTIAL_STALE_TICKS
@@ -296,6 +322,16 @@ pub fn pump() {
             PARTIAL_LEN = 0;
             BAD_PACKETS += 1;
         }
+        irq_on();
+
+        // 4. Keyboard: everything the mouse didn't claim.  Deliberately *after*
+        //    re-enabling IRQs: `drain_keyboard` re-checks `MOUSE_MODE` per
+        //    byte, and the mouse ISR must be able to fire mid-loop to stop
+        //    keyboard attribution.  Keeping it inside the IRQ-off window
+        //    deferred a pending IRQ12 past the drain, so mouse bytes already
+        //    in the 8042 buffer were decoded as keyboard scancodes (garbage
+        //    on the console with a real mouse).
+        drain_keyboard();
     }
 }
 
@@ -374,17 +410,25 @@ fn process_packet(pkt: [u8; 3]) {
 /// the FIFO is full.
 pub fn inject(dx: i8, dy: i8, buttons: u8) -> bool {
     unsafe {
-        if INJECT_LEN >= INJECT_CAP {
+        // Same preemption gate as `pump`: the check-and-enqueue must be atomic
+        // against a concurrent drain, or a packet can land in a slot the
+        // draining pump already passed (lost input).
+        irq_off();
+        let full = INJECT_LEN >= INJECT_CAP;
+        if !full {
+            // Standard packet header: bit 3 (sync) set, buttons in bits 0–2.
+            let header = 0x08 | (buttons & 0x07);
+            // Screen +y (down) → wire -y (down is negative on the wire).  The
+            // wire cannot represent +128, so clamp like decode_packet does.
+            let wire_dy = (-(dy as i16)).clamp(-127, 127) as i8 as u8;
+            INJECT[(INJECT_HEAD + INJECT_LEN) % INJECT_CAP] = [header, dx as u8, wire_dy];
+            INJECT_LEN += 1;
+        }
+        irq_on();
+        if full {
             INJECT_DROPPED += 1;
             return false;
         }
-        // Standard packet header: bit 3 (sync) set, buttons in bits 0–2.
-        let header = 0x08 | (buttons & 0x07);
-        // Screen +y (down) → wire -y (down is negative on the wire).  The wire
-        // cannot represent +128, so clamp like decode_packet does.
-        let wire_dy = (-(dy as i16)).clamp(-127, 127) as i8 as u8;
-        INJECT[(INJECT_HEAD + INJECT_LEN) % INJECT_CAP] = [header, dx as u8, wire_dy];
-        INJECT_LEN += 1;
         true
     }
 }

@@ -39,19 +39,34 @@ pub const BOX: i32 = 12;
 /// Inset (px) of the boxes from the title-bar edges.
 pub const BOX_MARGIN: i32 = 4;
 
-/// Sentinel meaning "no drag in progress".
+/// Sentinel meaning "no drag / resize in progress".
 pub const NO_DRAG: u32 = u32::MAX;
+
+/// Width (px) of the resize hot zone inside each window edge (Sprint 3).
+pub const RESIZE_ZONE: i32 = 8;
+/// Minimum window size (px) — a window can never be resized smaller than this.
+pub const MIN_W: i32 = 96;
+pub const MIN_H: i32 = 64;
+
+/// Resize-edge bit masks (a press in a corner sets two bits).
+pub const EDGE_LEFT: u32 = 1;
+pub const EDGE_RIGHT: u32 = 2;
+pub const EDGE_TOP: u32 = 4;
+pub const EDGE_BOTTOM: u32 = 8;
 
 /// What a press landed on inside a window.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum HitRegion {
     /// Close box (left of the title bar) — press closes the window.
     CloseBox,
-    /// Zoom box (right of the title bar) — inert until Sprint 3.
+    /// Zoom box (right of the title bar) — press toggles maximize/restore.
     ZoomBox,
-    /// Title bar outside the boxes — press raises + begins a drag.
+    /// Within [`RESIZE_ZONE`] of an edge/corner (outside the boxes) — press
+    /// begins a live resize of the grabbed edge(s).
+    Resize,
+    /// Title bar outside the boxes and resize zones — press raises + drags.
     TitleBar,
-    /// Everything below the title bar — press raises only.
+    /// Everything else — press raises only.
     Content,
 }
 
@@ -134,6 +149,11 @@ pub struct Window {
     pub z: i32,
     pub title: [u8; TITLE_MAX],
     pub title_len: u8,
+    /// True while the window is maximized (zoomed) by [`WmState::toggle_zoom`].
+    pub zoomed: bool,
+    /// The window's rect before the last zoom (what "restore" puts back);
+    /// meaningless when [`Window::zoomed`] is false.
+    pub saved: Rect,
 }
 
 impl Window {
@@ -154,14 +174,44 @@ impl Window {
         Rect::new(self.x, self.y, self.w, self.h)
     }
 
+    /// Right edge (exclusive), saturating.
+    pub fn right(&self) -> i32 {
+        self.rect().right()
+    }
+
+    /// Bottom edge (exclusive), saturating.
+    pub fn bottom(&self) -> i32 {
+        self.rect().bottom()
+    }
+
     /// Close box: title-bar left.
     pub fn close_box(&self) -> Rect {
         Rect::new(self.x + BOX_MARGIN, self.y + BOX_MARGIN, BOX, BOX)
     }
 
-    /// Zoom box: title-bar right (inert until Sprint 3).
+    /// Zoom box: title-bar right — press toggles maximize/restore.
     pub fn zoom_box(&self) -> Rect {
         Rect::new(self.x + self.w - BOX_MARGIN - BOX, self.y + BOX_MARGIN, BOX, BOX)
+    }
+
+    /// Bit mask of the resize edges/corners whose [`RESIZE_ZONE`] strip
+    /// contains `(x, y)` (0 when the point is in the middle of the window).
+    /// Meaningful only for points inside the window rect.
+    pub fn resize_mask(&self, x: i32, y: i32) -> u32 {
+        let mut m = 0u32;
+        if x < self.x + RESIZE_ZONE {
+            m |= EDGE_LEFT;
+        }
+        if x >= self.right() - RESIZE_ZONE {
+            m |= EDGE_RIGHT;
+        }
+        if y < self.y + RESIZE_ZONE {
+            m |= EDGE_TOP;
+        }
+        if y >= self.bottom() - RESIZE_ZONE {
+            m |= EDGE_BOTTOM;
+        }
+        m
     }
 
     /// Title-bar strip (drag handle), spanning the full window width.
@@ -174,7 +224,9 @@ impl Window {
         Rect::new(self.x, self.y + TITLEBAR_H, self.w, self.h - TITLEBAR_H)
     }
 
-    /// Which region of this window contains `(x, y)`, if any.
+    /// Which region of this window contains `(x, y)`, if any.  The title-bar
+    /// boxes win over the resize zones they overlap; resize zones win over
+    /// the title bar / content strips they sit inside.
     pub fn hit(&self, x: i32, y: i32) -> Option<HitRegion> {
         if !self.rect().contains(x, y) {
             return None;
@@ -183,6 +235,8 @@ impl Window {
             Some(HitRegion::CloseBox)
         } else if self.zoom_box().contains(x, y) {
             Some(HitRegion::ZoomBox)
+        } else if self.resize_mask(x, y) != 0 {
+            Some(HitRegion::Resize)
         } else if self.title_bar().contains(x, y) {
             Some(HitRegion::TitleBar)
         } else {
@@ -277,6 +331,10 @@ pub struct WmState {
     /// Cursor-minus-window-origin at drag start (the grab offset).
     pub grab_dx: i32,
     pub grab_dy: i32,
+    /// Id of the window being resized, or [`NO_DRAG`].
+    pub resize_id: u32,
+    /// Edge/corner bits grabbed at resize start (see [`EDGE_LEFT`] & friends).
+    pub resize_edges: u32,
 }
 
 impl WmState {
@@ -297,6 +355,8 @@ impl WmState {
             drag_id: NO_DRAG,
             grab_dx: 0,
             grab_dy: 0,
+            resize_id: NO_DRAG,
+            resize_edges: 0,
         }
     }
 
@@ -380,6 +440,10 @@ impl WmState {
             if self.drag_id == win.id {
                 self.drag_id = NO_DRAG;
             }
+            if self.resize_id == win.id {
+                self.resize_id = NO_DRAG;
+                self.resize_edges = 0;
+            }
         }
     }
 
@@ -431,8 +495,9 @@ impl WmState {
         best.map(|(i, r, _)| (i, r))
     }
 
-    /// Left-button press at `(x, y)`: close box closes, title bar raises +
-    /// grabs for dragging, content raises, zoom box is inert (Sprint 3).
+    /// Left-button press at `(x, y)`: close box closes, zoom box raises +
+    /// toggles maximize, an edge resize zone raises + grabs for resizing, the
+    /// title bar raises + grabs for dragging, content raises.
     pub fn press(&mut self, x: i32, y: i32) {
         let (idx, region) = match self.hit(x, y) {
             Some(h) => h,
@@ -440,7 +505,17 @@ impl WmState {
         };
         match region {
             HitRegion::CloseBox => self.close(idx),
-            HitRegion::ZoomBox => {} // inert until Sprint 3
+            HitRegion::ZoomBox => {
+                self.raise(idx);
+                self.toggle_zoom(idx);
+            }
+            HitRegion::Resize => {
+                self.raise(idx);
+                if let Some(win) = self.windows[idx].as_ref() {
+                    self.resize_id = win.id;
+                    self.resize_edges = win.resize_mask(x, y);
+                }
+            }
             HitRegion::TitleBar => {
                 self.raise(idx);
                 if let Some(win) = self.windows[idx].as_ref() {
@@ -453,10 +528,20 @@ impl WmState {
         }
     }
 
-    /// Cursor motion: while dragging, move the grabbed window with the cursor
-    /// (grab offset preserved), clamped to the screen and to `y ≥ MENUBAR_H`.
-    /// Damages the old and new rects so no ghost trail accumulates.
+    /// Cursor motion: dispatches to [`WmState::drag_to`] (move) or
+    /// [`WmState::resize_to`] depending on what the last press grabbed.
     pub fn move_to(&mut self, x: i32, y: i32) {
+        if self.drag_id != NO_DRAG {
+            self.drag_to(x, y);
+        } else if self.resize_id != NO_DRAG {
+            self.resize_to(x, y);
+        }
+    }
+
+    /// Move the dragged window with the cursor (grab offset preserved),
+    /// clamped to the screen and to `y ≥ MENUBAR_H`.  Damages the old and new
+    /// rects so no ghost trail accumulates.
+    pub fn drag_to(&mut self, x: i32, y: i32) {
         let drag = self.drag_id;
         if drag == NO_DRAG {
             return;
@@ -480,9 +565,90 @@ impl WmState {
         self.dirty.add(win.rect());
     }
 
-    /// Left-button release: end the drag.
+    /// Resize the grabbed window: each grabbed edge follows the cursor, the
+    /// opposite edge stays fixed.  Clamped to the minimum size
+    /// ([`MIN_W`]×[`MIN_H`]) and to the screen (`y ≥ MENUBAR_H`, right/bottom
+    /// inside the screen).  Damages the old and new rects each step.
+    pub fn resize_to(&mut self, x: i32, y: i32) {
+        let rid = self.resize_id;
+        if rid == NO_DRAG {
+            return;
+        }
+        let idx = match self.windows.iter().position(|w| w.map_or(false, |w| w.id == rid)) {
+            Some(i) => i,
+            None => return,
+        };
+        let win = self.windows[idx].unwrap();
+        let old = win.rect();
+        let mask = self.resize_edges;
+        let mut nx = win.x;
+        let mut ny = win.y;
+        let mut nr = win.right();
+        let mut nb = win.bottom();
+        if mask & EDGE_LEFT != 0 {
+            // Origin follows the cursor; never past the fixed right edge minus
+            // the minimum width, nor off the left of the screen.
+            nx = x.max(0).min(nr - MIN_W);
+        }
+        if mask & EDGE_RIGHT != 0 {
+            // Right edge follows the cursor; never inside the minimum width,
+            // nor past the right of the screen.
+            nr = x.max(nx + MIN_W).min(self.screen_w);
+        }
+        if mask & EDGE_TOP != 0 {
+            ny = y.max(MENUBAR_H).min(nb - MIN_H);
+        }
+        if mask & EDGE_BOTTOM != 0 {
+            nb = y.max(ny + MIN_H).min(self.screen_h);
+        }
+        let new = Rect::new(nx, ny, nr - nx, nb - ny);
+        if new == old {
+            return; // clamped into the same place — nothing changed
+        }
+        let mut win = win;
+        win.x = nx;
+        win.y = ny;
+        win.w = nr - nx;
+        win.h = nb - ny;
+        self.windows[idx] = Some(win);
+        self.dirty.add(old);
+        self.dirty.add(new);
+    }
+
+    /// Toggle maximize/restore for a window (zoom box press).  Maximize fills
+    /// the screen below the menu bar; restore puts back the exact rect from
+    /// before the zoom.  Instant — no animation (System-1 fidelity).
+    pub fn toggle_zoom(&mut self, idx: usize) {
+        let win = match self.windows[idx].as_mut() {
+            Some(w) => w,
+            None => return,
+        };
+        let old = win.rect();
+        if win.zoomed {
+            let r = win.saved;
+            win.x = r.x;
+            win.y = r.y;
+            win.w = r.w;
+            win.h = r.h;
+            win.zoomed = false;
+        } else {
+            win.saved = old;
+            win.x = 0;
+            win.y = MENUBAR_H;
+            win.w = self.screen_w;
+            win.h = self.screen_h - MENUBAR_H;
+            win.zoomed = true;
+        }
+        let new = win.rect();
+        self.dirty.add(old);
+        self.dirty.add(new);
+    }
+
+    /// Left-button release: end any drag or resize.
     pub fn release(&mut self) {
         self.drag_id = NO_DRAG;
+        self.resize_id = NO_DRAG;
+        self.resize_edges = 0;
     }
 
     // ── Initial layouts ──────────────────────────────────────────────────────
@@ -526,6 +692,8 @@ impl WmState {
             z: 0,
             title: [0u8; TITLE_MAX],
             title_len: 0,
+            zoomed: false,
+            saved: Rect::new(0, 0, 0, 0),
         }
     }
 }

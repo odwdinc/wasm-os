@@ -2,12 +2,13 @@
 //!
 //! A userland WASM task that exclusively owns the screen ("GUI mode"): it
 //! draws a desktop, a menu-bar strip, overlapping windows with System-1 title
-//! bars (drag, raise, close), and a cursor arrow that follows the PS/2 mouse.
-//! Pure state lives in `core.rs` (host-testable); chrome in `draw.rs`; this
-//! file is host-I/O, the main loop, and the `wm selftest` golden-pixel run.
+//! bars (drag, raise, close, edge/corner resize, zoom), and a cursor arrow
+//! that follows the PS/2 mouse.  Pure state lives in `core.rs` (host-testable);
+//! chrome in `draw.rs`; this file is host-I/O, the main loop, and the
+//! `wm selftest` golden-pixel run.
 #![no_std]
-// Sprint 2 ships the window model; a few constants/regions stay ahead of the
-// renderer (zoom box is inert until Sprint 3) — intentionally unused for now.
+// A few constants/regions stay ahead of the renderer (Sprint 4+ menus) —
+// intentionally unused for now.
 #![allow(dead_code)]
 
 // `core.rs` is aliased to `wm_core` so the module name doesn't collide with
@@ -18,6 +19,7 @@ mod draw;
 
 use wm_core::{
     Cursor, Layout, MAX_WINDOWS, MENUBAR_H, NO_DRAG, Rect, WmState, BTN_LEFT, CURSOR_SCALE,
+    EDGE_RIGHT,
 };
 
 // ── Host function imports ──────────────────────────────────────────────────────
@@ -231,15 +233,81 @@ fn selftest(w: i32, h: i32) {
     );
     s.release();
 
-    // Golden pixels after a full repaint.
+    // Sprint 3 — zoom round-trip: win1 (0, MENUBAR_H, 320, 200); its zoom box
+    // is at (304..316, MENUBAR_H+4..MENUBAR_H+16).
+    s.press(310, MENUBAR_H + 10);
+    check(
+        s.windows[0].map_or(false, |win| {
+            win.zoomed
+                && win.x == 0
+                && win.y == MENUBAR_H
+                && win.w == s.screen_w
+                && win.h == s.screen_h - MENUBAR_H
+        }),
+        b"zoom maximize",
+    );
+    // Zoomed: the zoom box is now at the screen's top-right; press it again.
+    s.press(s.screen_w - 8, MENUBAR_H + 10);
+    check(
+        s.windows[0].map_or(false, |win| {
+            !win.zoomed
+                && win.x == 0
+                && win.y == MENUBAR_H
+                && win.w == 320
+                && win.h == 200
+        }),
+        b"zoom restore round-trip",
+    );
+
+    // Sprint 3 — resize every edge.  Right edge (strip x ≥ 312):
+    s.press(316, MENUBAR_H + 100);
+    check(s.resize_id != NO_DRAG && s.resize_edges == EDGE_RIGHT, b"grab right edge");
+    s.move_to(420, MENUBAR_H + 100);
+    check(
+        s.windows[0].map_or(false, |win| win.w == 420 && win.h == 200),
+        b"resize right",
+    );
+    // Bottom edge (strip y ≥ bottom-8):
+    s.press(150, 220);
+    s.move_to(150, 300);
+    check(
+        s.windows[0].map_or(false, |win| win.h == 276),
+        b"resize bottom",
+    );
+    // Top edge (strip y < y+8):
+    s.press(150, MENUBAR_H + 4);
+    s.move_to(150, 80);
+    check(
+        s.windows[0].map_or(false, |win| win.y == 80 && win.h == 220),
+        b"resize top",
+    );
+    // Left edge (strip x < x+8):
+    s.press(4, 150);
+    s.move_to(100, 150);
+    check(
+        s.windows[0].map_or(false, |win| win.x == 100 && win.w == 320),
+        b"resize left",
+    );
+    // Minimum-size clamp: drag the right edge far left of the origin.
+    s.press(416, 150);
+    s.move_to(20, 150);
+    check(
+        s.windows[0].map_or(false, |win| win.w == 96 && win.x == 100),
+        b"resize min clamp",
+    );
+    s.release();
+
+    // Golden pixels after a full repaint.  Final geometry: win1 at
+    // (100, 80, 96, 220) — right 196, bottom 300.
     paint_all(&mut s);
     unsafe {
         check(fb_pixel(5, 12) == MENUBAR_BG as i32, b"menubar pixel");
         check(fb_pixel(900, 600) == DESKTOP_GRAY as i32, b"desktop pixel");
-        check(fb_pixel(0, MENUBAR_H) == draw::WIN_LINE as i32, b"window border pixel");
-        check(fb_pixel(100, MENUBAR_H + 10) == draw::WIN_BG as i32, b"title bar pixel");
-        check(fb_pixel(160, MENUBAR_H + 130) == draw::WIN_BG as i32, b"content pixel");
-        check(fb_pixel(250, 250) == DESKTOP_GRAY as i32, b"closed-window pixel");
+        check(fb_pixel(100, 80) == draw::WIN_LINE as i32, b"window border pixel");
+        check(fb_pixel(110, 90) == draw::WIN_BG as i32, b"title bar pixel");
+        check(fb_pixel(170, 250) == draw::WIN_BG as i32, b"content pixel");
+        check(fb_pixel(250, 250) == DESKTOP_GRAY as i32, b"uncovered pixel");
+        check(fb_pixel(150, 500) == DESKTOP_GRAY as i32, b"below-window pixel");
 
         if FAIL_LEN == 0 {
             print(b"SELFTEST PASS\n".as_ptr() as i32, 14);
@@ -293,7 +361,7 @@ pub extern "C" fn main() {
         }
         if pressed & BTN_LEFT != 0 {
             state.press(state.cursor.x, state.cursor.y);
-        } else if state.drag_id != NO_DRAG {
+        } else if state.drag_id != NO_DRAG || state.resize_id != NO_DRAG {
             state.move_to(state.cursor.x, state.cursor.y);
         }
 
