@@ -4,10 +4,10 @@
 //! the byte-level `Read`/`Write`/`Seek` interface required by `fatfs`.
 //!
 //! A single global [`FileSystem`] handle is protected by a [`spin::Mutex`]
-//! under the [`MountedFs`] enum.  Mount with [`mount_virtio`] or
-//! [`mount_ramdisk`]; then use the `fat_*` functions for all I/O.  The boot
-//! path mounts virtio-blk only (`kernel_main`); [`mount_ramdisk`] has no
-//! callers in the kernel.
+//! under the [`MountedFs`] enum.  Mount with [`mount_virtio`]; then use the
+//! `fat_*` functions for all I/O.  The boot path mounts virtio-blk only
+//! (`kernel_main`).  The in-memory ramdisk backend (`RamDisk`,
+//! `mount_ramdisk`) is commented out: it has no callers.
 //!
 //! All `fatfs` re-exports (`Read`, `Write`, `Seek`, `SeekFrom`, `IoBase`)
 //! are taken from the crate root as per the `fatfs 0.4+` API.
@@ -130,8 +130,8 @@ impl<D: BlockDevice> FatSeek for BlockIo<D> {
     }
 }
 
-// ── In-memory ramdisk backend (used by `mount_ramdisk`; no boot-path callers) ─
-
+// ── In-memory ramdisk backend — commented out: no boot-path callers ─
+/*
 pub const RAM_FAT_SIZE: usize = 2 * 1024 * 1024; // 2 MiB
 const RAM_BLOCKS: usize = RAM_FAT_SIZE / BLOCK_SIZE;
 
@@ -160,14 +160,16 @@ impl BlockDevice for RamDisk {
     }
     fn block_count(&self) -> u32 { RAM_BLOCKS as u32 }
 }
+*/
 
 // ── Global filesystem handle ──────────────────────────────────────────────────
 
 use crate::drivers::virtio_blk::VirtioBlk;
 
 pub enum MountedFs {
-    #[allow(dead_code)]
-    Ram(FileSystem<BlockIo<RamDisk>>),
+    // Commented out with the ramdisk backend above:
+    // #[allow(dead_code)]
+    // Ram(FileSystem<BlockIo<RamDisk>>),
     Virtio(FileSystem<BlockIo<VirtioBlk>>),
 }
 
@@ -186,9 +188,11 @@ pub fn mount_virtio(blk: VirtioBlk) -> bool {
     }
 }
 
+// Commented out: no callers.
+/*
 /// Mount a FAT volume from an in-memory image.
 ///
-/// Copies `img` into the 2 MiB [`RAM_FAT_SIZE`] static buffer, then opens
+/// Copies `img` into the 2 MiB RAM_FAT_SIZE static buffer, then opens
 /// a FAT filesystem over it.  Returns `true` on success.
 #[allow(dead_code)]
 pub fn mount_ramdisk(img: &[u8]) -> bool {
@@ -202,6 +206,7 @@ pub fn mount_ramdisk(img: &[u8]) -> bool {
         Err(_) => false,
     }
 }
+*/
 
 // ── FAT operations ───────────────────────────────────────────────────────────
 
@@ -213,7 +218,7 @@ pub fn fat_list<F: FnMut(&str, u32)>(mut cb: F) {
     let mut guard = FS.lock();
     match guard.as_mut() {
         None => {}
-        Some(MountedFs::Ram(fs))    => do_list(fs, &mut cb),
+        // Some(MountedFs::Ram(fs))    => do_list(fs, &mut cb),
         Some(MountedFs::Virtio(fs)) => do_list(fs, &mut cb),
     }
 }
@@ -238,7 +243,7 @@ pub fn fat_read_file(name: &str) -> Option<Vec<u8>> {
     let mut guard = FS.lock();
     match guard.as_mut() {
         None => None,
-        Some(MountedFs::Ram(fs))    => do_read(fs, name),
+        // Some(MountedFs::Ram(fs))    => do_read(fs, name),
         Some(MountedFs::Virtio(fs)) => do_read(fs, name),
     }
 }
@@ -276,7 +281,7 @@ pub fn fat_write_file(name: &str, data: &[u8]) -> bool {
     let mut guard = FS.lock();
     match guard.as_mut() {
         None => false,
-        Some(MountedFs::Ram(fs))    => do_write(fs, name, data),
+        // Some(MountedFs::Ram(fs))    => do_write(fs, name, data),
         Some(MountedFs::Virtio(fs)) => do_write(fs, name, data),
     }
 }
@@ -307,7 +312,7 @@ pub fn fat_remove_file(name: &str) -> bool {
     let mut guard = FS.lock();
     match guard.as_mut() {
         None => false,
-        Some(MountedFs::Ram(fs))    => fs.root_dir().remove(name).is_ok(),
+        // Some(MountedFs::Ram(fs))    => fs.root_dir().remove(name).is_ok(),
         Some(MountedFs::Virtio(fs)) => fs.root_dir().remove(name).is_ok(),
     }
 }
@@ -332,7 +337,7 @@ pub fn fat_disk_stats() -> Option<(u64, u64)> {
     let mut guard = FS.lock();
     match guard.as_mut() {
         None                        => None,
-        Some(MountedFs::Ram(fs))    => do_stats(fs),
+        // Some(MountedFs::Ram(fs))    => do_stats(fs),
         Some(MountedFs::Virtio(fs)) => do_stats(fs),
     }
 }
@@ -357,7 +362,7 @@ pub fn fat_is_dir(path: &str) -> bool {
     let mut guard = FS.lock();
     match guard.as_mut() {
         None                        => false,
-        Some(MountedFs::Ram(fs))    => fs.root_dir().open_dir(name).is_ok(),
+        // Some(MountedFs::Ram(fs))    => fs.root_dir().open_dir(name).is_ok(),
         Some(MountedFs::Virtio(fs)) => fs.root_dir().open_dir(name).is_ok(),
     }
 }
@@ -371,7 +376,7 @@ pub fn fat_mkdir(name: &str) -> bool {
     let mut guard = FS.lock();
     match guard.as_mut() {
         None                        => false,
-        Some(MountedFs::Ram(fs))    => fs.root_dir().create_dir(name).is_ok(),
+        // Some(MountedFs::Ram(fs))    => fs.root_dir().create_dir(name).is_ok(),
         Some(MountedFs::Virtio(fs)) => fs.root_dir().create_dir(name).is_ok(),
     }
 }
@@ -387,7 +392,7 @@ pub fn fat_list_path<F: FnMut(&str, u32, bool)>(path: &str, mut cb: F) {
     let mut guard = FS.lock();
     match guard.as_mut() {
         None                        => {}
-        Some(MountedFs::Ram(fs))    => do_list_path(fs, path, &mut cb),
+        // Some(MountedFs::Ram(fs))    => do_list_path(fs, path, &mut cb),
         Some(MountedFs::Virtio(fs)) => do_list_path(fs, path, &mut cb),
     }
 }
@@ -430,7 +435,7 @@ pub fn fat_read_path(path: &str) -> Option<Vec<u8>> {
     let mut guard = FS.lock();
     match guard.as_mut() {
         None                        => None,
-        Some(MountedFs::Ram(fs))    => do_read_path(fs, path),
+        // Some(MountedFs::Ram(fs))    => do_read_path(fs, path),
         Some(MountedFs::Virtio(fs)) => do_read_path(fs, path),
     }
 }

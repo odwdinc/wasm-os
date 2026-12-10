@@ -1,12 +1,14 @@
-//! Block-device abstraction and in-process ramdisk.
+//! Block-device abstraction.
 //!
-//! Defines the [`BlockDevice`] trait (512-byte sector read/write) and a
-//! static [`Ramdisk`] implementation backed by a fixed 128 KiB array.
+//! Defines the [`BlockDevice`] trait (512-byte sector read/write).  The
+//! static ramdisk implementation below is commented out: no boot-path code
+//! uses it.
 
 /// Sector size in bytes (standard 512-byte sectors).
 pub const BLOCK_SIZE: usize = 512;
-/// Number of blocks in the static [`Ramdisk`] (128 KiB total).
-pub const RAMDISK_BLOCKS: usize = 256;
+// Commented out with the Ramdisk section: only the ramdisk used it.
+// /// Number of blocks in the static Ramdisk (128 KiB total).
+// pub const RAMDISK_BLOCKS: usize = 256;
 
 // ---------------------------------------------------------------------------
 // Trait
@@ -29,9 +31,10 @@ pub trait BlockDevice {
 }
 
 // ---------------------------------------------------------------------------
-// Ramdisk
+// Ramdisk — commented out: no boot-path code uses this type; the FAT-side
+// ramdisk backend (fs::fat::RamDisk) is commented out as well.
 // ---------------------------------------------------------------------------
-
+/*
 static mut RAMDISK_DATA: [u8; BLOCK_SIZE * RAMDISK_BLOCKS] = [0u8; BLOCK_SIZE * RAMDISK_BLOCKS];
 
 /// A zero-sized handle to the static ramdisk buffer.
@@ -68,3 +71,4 @@ impl BlockDevice for Ramdisk {
         RAMDISK_BLOCKS as u32
     }
 }
+*/

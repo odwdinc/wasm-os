@@ -9,9 +9,8 @@
 //!
 //! | Module | Role |
 //! |--------|------|
-//! | [`block`] | [`block::BlockDevice`] trait + [`block::Ramdisk`] impl |
+//! | [`block`] | [`block::BlockDevice`] trait |
 //! | [`fat`]   | FAT12/16/32 driver via `rust-fatfs`; [`fat::BlockIo`] adapter |
-//! | [`wasmfs`]| Reference flat-block filesystem; not wired into boot |
 //!
 //! # Static memory pools
 //!
@@ -23,7 +22,8 @@
 
 pub mod block;
 pub mod fat;
-pub mod wasmfs; // reference implementation; not wired into boot
+// pub mod wasmfs; // reference flat-block filesystem; not wired into boot.
+// Source kept at fs/wasmfs.rs.
 
 const MAX_FILES: usize = 64;
 
