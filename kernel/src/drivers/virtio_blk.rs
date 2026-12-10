@@ -157,10 +157,13 @@ fn vq_total_bytes(q: usize)    -> usize { vq_used_base(q) + 4 + q * 8 + 2 }
 /// Number of 4096-byte pages required for a virtqueue of depth `q`.
 fn vq_pages_needed(q: usize)   -> usize { (vq_total_bytes(q) + 4095) / 4096 }
 
-/// Number of pages in VIRTQ_BUF. Sized for queue depth 1024 (the maximum
-/// QEMU's transitional virtio-blk reports: 8 pages of ring storage) plus
-/// headroom for the contiguous-page scan below.
-const VIRTQ_BUF_PAGES: usize = 10;
+/// Number of pages in VIRTQ_BUF. Sized for queue depth 1024 (the depth QEMU
+/// 10 reports by default: 8 pages of ring storage) plus generous headroom for
+/// the contiguous-page scan below.  The BSS frame mapping is only sparsely
+/// contiguous, so a 10-page window has been observed to contain no run of 8
+/// physically-contiguous pages after ordinary link-layout shifts; a wider
+/// window makes finding a run vastly more likely.
+const VIRTQ_BUF_PAGES: usize = 64;
 
 /// Raw storage for one virtqueue.
 #[repr(C, align(4096))]

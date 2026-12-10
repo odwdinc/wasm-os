@@ -151,13 +151,20 @@ fn vq_used_idx_off(q: usize)   -> usize { vq_used_base(q) + 2 }
 fn vq_total_bytes(q: usize)    -> usize { vq_used_base(q) + 4 + q * 8 + 2 }
 fn vq_pages_needed(q: usize)   -> usize { (vq_total_bytes(q) + 4095) / 4096 }
 
-// Raw storage for one virtqueue.  Six pages so we can always find a run of
-// up to three physically-contiguous pages (q=256 needs 3) even when the BSS
-// frame allocator gives non-contiguous frames.
+// Number of pages in each raw virtqueue buffer.  Sized for queue depth 1024
+// (q=1024 needs 8 pages) — the depth QEMU 10 reports by default — plus
+// generous headroom for the contiguous-page scan.  The BSS frame mapping is
+// only sparsely contiguous, so a window barely larger than the requirement
+// has been observed to contain no run of physically-contiguous pages after
+// ordinary link-layout shifts; a wider window makes finding a run far more
+// likely.  (Same rationale as virtio_blk's VIRTQ_BUF.)
+const VIRTQ_BUF_PAGES: usize = 64;
+
+// Raw storage for one virtqueue.
 #[repr(C, align(4096))]
-struct VirtqBuf([u8; 4096 * 6]);
-static mut VIRTQ_TX_BUF: VirtqBuf = VirtqBuf([0u8; 4096 * 6]);
-static mut VIRTQ_RX_BUF: VirtqBuf = VirtqBuf([0u8; 4096 * 6]);
+struct VirtqBuf([u8; 4096 * VIRTQ_BUF_PAGES]);
+static mut VIRTQ_TX_BUF: VirtqBuf = VirtqBuf([0u8; 4096 * VIRTQ_BUF_PAGES]);
+static mut VIRTQ_RX_BUF: VirtqBuf = VirtqBuf([0u8; 4096 * VIRTQ_BUF_PAGES]);
 
 // Zeroed virtio_net_hdr posted as the first descriptor of every TX chain.
 static mut TX_HDR: [u8; NET_HDR_SIZE] = [0u8; NET_HDR_SIZE];
@@ -226,8 +233,8 @@ impl VirtioNet {
         }
 
         let pages_needed = vq_pages_needed(q_size);
-        if pages_needed > 6 {
-            // Static buffers are only 6 pages; can't satisfy the request.
+        if pages_needed > VIRTQ_BUF_PAGES {
+            // Static buffers are too small; can't satisfy the request.
             return None;
         }
 
@@ -444,14 +451,15 @@ unsafe fn wait_for_used(base: *const u8, used_idx_off: usize, target: u16) -> Re
     }
 }
 
-/// Search `buf` (6 pages) for a run of `needed` physically-contiguous pages.
+/// Search `buf` (VIRTQ_BUF_PAGES pages) for a run of `needed`
+/// physically-contiguous pages.
 /// Returns the virtual address of the first page in the run, or `None`.
 unsafe fn find_contiguous_pages(needed: usize, buf: &VirtqBuf) -> Option<usize> {
-    if needed == 0 || needed > 6 {
+    if needed == 0 || needed > VIRTQ_BUF_PAGES {
         return None;
     }
     let base = buf as *const _ as usize;
-    'outer: for i in 0..=(6 - needed) {
+    'outer: for i in 0..=(VIRTQ_BUF_PAGES - needed) {
         for j in 0..needed - 1 {
             let p0 = virt_to_phys(base + (i + j)     * 4096);
             let p1 = virt_to_phys(base + (i + j + 1) * 4096);
