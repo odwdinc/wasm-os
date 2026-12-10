@@ -42,6 +42,7 @@ const FS_IMG = process.env.FS_IMG || path.join(ROOT, 'disk.img');
 const SERIAL_LOG = path.join(ROOT, 'target/x86_64-unknown-none/debug/serial.log');
 const SERIAL_SOCK = path.join(ROOT, 'target/x86_64-unknown-none/debug/serial.sock');
 const MON_SOCK = path.join(ROOT, 'target/x86_64-unknown-none/debug/monitor.sock');
+const QMP_SOCK = path.join(ROOT, 'target/x86_64-unknown-none/debug/qmp.sock');
 const GDB_TIMEOUT_MS = Number(process.env.GDB_TIMEOUT_MS || 15000);
 
 // Opt-in stderr tracing (MCP_QEMU_TRACE=1) for debugging the QEMU/gdb plumbing.
@@ -56,6 +57,12 @@ let serialClient = null;
 let serialLogBuf = '';
 let monitorClient = null;
 let monitorBuf = '';
+
+// QMP session (input injection: mouse_move / mouse_button / key_send)
+let qmpClient = null;
+let qmpBuf = '';
+let qmpGreeted = false;
+const qmpPending = [];          // FIFO of {resolve, timer} — QMP answers in order
 
 // Persistent GDB/MI session
 let gdbProc = null;
@@ -308,6 +315,90 @@ async function monitorCmd(cmd, timeoutMs = 1500) {
   return monitorBuf.slice(start);
 }
 
+// ── QMP plumbing ───────────────────────────────────────────────────────────────
+//
+// QEMU's QMP gives us `input-send-event` — real pointer/keyboard injection into
+// the emulated i8042 devices, no display or VNC protocol involved.  This is what
+// the mouse_move / mouse_button / key_send tools use.  QEMU 10.0 reshaped the
+// event union (discovered via query-qmp-schema):
+//   pointer rel : {"type":"rel","data":{"axis":"x"|"y","value":<int>}}
+//   pointer abs : {"type":"abs","data":{"axis":"x"|"y","value":<int>}}
+//   button      : {"type":"btn","data":{"button":"left|middle|right|wheel-up|...","down":bool}}
+//   key         : {"type":"key","data":{"key":{"type":"qcode","data":"a"} |
+//                                              {"type":"number","data":<evdev int>},
+//                                       "down":bool}}
+// Responses are one JSON object per line; async events ({\"event\":...}) are
+// interleaved and skipped.  QMP answers commands in order, so a FIFO of
+// waiters matches responses to requests.
+
+function qmpHandle(msg) {
+  if (msg.QMP !== undefined) { qmpGreeted = true; trace('QMP greeting'); return; }
+  if (msg.event) { trace(`QMP event: ${msg.event}`); return; }
+  const w = qmpPending.shift();
+  if (w) { clearTimeout(w.timer); w.resolve(msg); }
+  else trace(`QMP< unsolicited: ${JSON.stringify(msg).slice(0, 120)}`);
+}
+
+function qmpExec(cmd, timeoutMs = 5000) {
+  return new Promise((resolve, reject) => {
+    if (!qmpClient || qmpClient.destroyed) {
+      reject(new Error('no QMP session — call qemu_start first'));
+      return;
+    }
+    const w = {
+      resolve,
+      timer: setTimeout(() => {
+        const i = qmpPending.indexOf(w);
+        if (i >= 0) qmpPending.splice(i, 1);
+        reject(new Error(`QMP '${cmd.execute}' timed out after ${timeoutMs}ms`));
+      }, timeoutMs),
+    };
+    qmpPending.push(w);
+    trace(`QMP> ${JSON.stringify(cmd).slice(0, 240)}`);
+    qmpClient.write(JSON.stringify(cmd) + '\n');
+  });
+}
+
+async function connectQmp(timeoutMs = 5000) {
+  qmpBuf = '';
+  qmpGreeted = false;
+  const c = net.createConnection(QMP_SOCK);
+  c.setEncoding('utf8');
+  await new Promise((resolve, reject) => {
+    const t = setTimeout(() => { try { c.destroy(); } catch {} reject(new Error('QMP connect timeout')); }, timeoutMs);
+    c.once('error', (e) => { clearTimeout(t); reject(e); });
+    c.once('connect', () => { clearTimeout(t); resolve(); });
+  });
+  qmpClient = c;
+  c.on('data', (d) => {
+    qmpBuf += d;
+    let idx;
+    while ((idx = qmpBuf.indexOf('\n')) >= 0) {
+      const line = qmpBuf.slice(0, idx);
+      qmpBuf = qmpBuf.slice(idx + 1);
+      if (!line.trim()) continue;
+      let msg;
+      try { msg = JSON.parse(line); } catch { trace(`QMP< unparseable: ${line.slice(0, 120)}`); continue; }
+      if (!msg || typeof msg !== 'object') continue;
+      qmpHandle(msg);
+    }
+  });
+  // Commands sent before negotiation are rejected, so wait for the greeting.
+  const t0 = Date.now();
+  while (!qmpGreeted && Date.now() - t0 < 2000) await new Promise((r) => setTimeout(r, 20));
+  if (!qmpGreeted) throw new Error('QMP greeting never arrived');
+  const r = await qmpExec({ execute: 'qmp_capabilities' }, 3000);
+  if (r.return === undefined) throw new Error('qmp_capabilities rejected: ' + JSON.stringify(r.error || r));
+}
+
+function closeQmp() {
+  if (qmpClient) { try { qmpClient.destroy(); } catch {} qmpClient = null; }
+  for (const w of qmpPending) clearTimeout(w.timer);
+  qmpPending.length = 0;
+  qmpGreeted = false;
+  qmpBuf = '';
+}
+
 // ── QEMU lifecycle ─────────────────────────────────────────────────────────────
 
 async function startQemu(waitForHalt, haltOnly) {
@@ -319,6 +410,7 @@ async function startQemu(waitForHalt, haltOnly) {
   }
   try { fs.unlinkSync(SERIAL_SOCK); } catch {}
   try { fs.unlinkSync(MON_SOCK); } catch {}
+  try { fs.unlinkSync(QMP_SOCK); } catch {}
   try { fs.writeFileSync(SERIAL_LOG, ''); } catch {}
 
   // Accelerator: KVM when available, TCG otherwise (same fallback as
@@ -334,6 +426,7 @@ async function startQemu(waitForHalt, haltOnly) {
     '-display', 'none',
     '-serial', `unix:${SERIAL_SOCK},server,nowait`,
     '-monitor', `unix:${MON_SOCK},server,nowait`,
+    '-qmp', `unix:${QMP_SOCK},server,nowait`,
     '-no-reboot', '-no-shutdown',
     '-d', 'guest_errors',
     '-s', '-S',
@@ -368,6 +461,16 @@ async function startQemu(waitForHalt, haltOnly) {
     trace('monitor client connected');
   } catch (e) {
     trace(`monitor connect failed: ${e.message}`);
+  }
+
+  // QMP — input injection (mouse/keyboard) via input-send-event.  Non-fatal:
+  // the input tools report "no QMP session" if this failed.
+  try {
+    await waitForSocket(QMP_SOCK, 5000, 'qmp socket');
+    await connectQmp();
+    trace('qmp session ready');
+  } catch (e) {
+    trace(`qmp connect failed: ${e.message}`);
   }
 
   // Persistent GDB/MI session (no ELF as file arg — symtab comes from
@@ -431,6 +534,7 @@ function stopQemu() {
   }
   if (serialClient) { try { serialClient.destroy(); } catch {} serialClient = null; bits.push('serial client closed'); }
   if (monitorClient) { try { monitorClient.destroy(); } catch {} monitorClient = null; bits.push('monitor client closed'); }
+  closeQmp(); bits.push('qmp session closed');
   if (qemuProc) {
     const qp = qemuProc;
     qemuProc = null;
@@ -441,6 +545,7 @@ function stopQemu() {
   }
   try { fs.unlinkSync(SERIAL_SOCK); } catch {}
   try { fs.unlinkSync(MON_SOCK); } catch {}
+  try { fs.unlinkSync(QMP_SOCK); } catch {}
   return bits.length ? bits.join('; ') : 'nothing to stop';
 }
 
@@ -742,6 +847,54 @@ const TOOLS = [
       properties: {
         path: { type: 'string', description: 'Output PNG path (default: target/x86_64-unknown-none/debug/screenshot.png)' },
       },
+    },
+  },
+  {
+    name: 'mouse_move',
+    description: 'Move the guest\'s PS/2 mouse pointer by a signed pixel delta via QEMU QMP (input-send-event) — the guest kernel receives real ps/2 mouse packets on IRQ12, exactly like a physical mouse. dx: +right, dy: +down. The guest clamps per-packet deltas to ±127.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        dx: { type: 'number', description: 'Horizontal delta in pixels, +right (default 0)' },
+        dy: { type: 'number', description: 'Vertical delta in pixels, +down (default 0)' },
+        repeat: { type: 'number', description: 'Send this delta N times, 60ms apart — each send becomes its own guest mouse packet (default 1)' },
+      },
+    },
+  },
+  {
+    name: 'mouse_button',
+    description: 'Press or release a mouse button via QMP. Buttons: left, middle, right, side, extra, wheel-up, wheel-down. Wheel buttons are usually momentary — send down:true then down:false.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        button: { type: 'string', enum: ['left', 'middle', 'right', 'side', 'extra', 'wheel-up', 'wheel-down'], description: 'Button to act on (default left)' },
+        down: { type: 'boolean', description: 'true = press, false = release (default true)' },
+      },
+    },
+  },
+  {
+    name: 'key_send',
+    description: 'Send a PS/2 keyboard key event via QMP (input-send-event) — the guest sees a real scancode on the i8042 (IRQ1 is masked in this kernel; the keyboard is polled, so this exercises the same demux path as a physical keyboard). key: QEMU qcode name ("a", "enter", "leftctrl", "f1"...) OR keycode: raw evdev number (e.g. 30 = KEY_A). Default is a tap (press+release) so the key is never left latched; pass an explicit boolean down for a single hold/release edge (modifier keys).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        key: { type: 'string', description: 'QEMU qcode name (e.g. "a", "enter", "space", "leftshift")' },
+        keycode: { type: 'number', description: 'Raw evdev keycode number (alternative to key)' },
+        down: { type: 'boolean', description: 'If set, send a single edge instead of a tap: true = press-and-hold, false = release. Omit for a press+release tap (the default).' },
+        repeat: { type: 'number', description: 'Number of press+release taps, 60ms apart (default 1). Ignored when an explicit boolean down is given.' },
+      },
+    },
+  },
+  {
+    name: 'qmp_cmd',
+    description: 'Run an arbitrary QMP command and return the raw JSON response (e.g. {"execute":"query-mice"}). Escape hatch for anything the input tools do not cover; "quit" is blocked (use qemu_stop).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        command: { type: 'string', description: 'QMP command name, e.g. query-mice' },
+        arguments: { type: 'object', description: 'Optional argument object' },
+      },
+      required: ['command'],
     },
   },
 ];
@@ -1057,6 +1210,80 @@ for n in names + counters:
       return { content };
     }
 
+    case 'mouse_move': {
+      const dx = Math.trunc(Number(args.dx || 0));
+      const dy = Math.trunc(Number(args.dy || 0));
+      const repeat = Math.max(1, Math.trunc(Number(args.repeat || 1)));
+      if (!qmpClient || qmpClient.destroyed) return errText('QMP not connected — call qemu_start first');
+      const events = [];
+      if (dx !== 0) events.push({ type: 'rel', data: { axis: 'x', value: dx } });
+      if (dy !== 0) events.push({ type: 'rel', data: { axis: 'y', value: dy } });
+      if (!events.length) return errText('dx and dy are both 0 — nothing to send');
+      for (let i = 0; i < repeat; i++) {
+        const r = await qmpExec({ execute: 'input-send-event', arguments: { events } });
+        if (r.error) return errText(`input-send-event failed: ${JSON.stringify(r.error)}`);
+        if (i + 1 < repeat) await new Promise((res) => setTimeout(res, 60));
+      }
+      return text(`mouse moved by (${dx}, ${dy})${repeat > 1 ? ` ×${repeat}` : ''} — guest should show new packets`);
+    }
+
+    case 'mouse_button': {
+      const button = args.button || 'left';
+      const down = args.down !== false;
+      if (!qmpClient || qmpClient.destroyed) return errText('QMP not connected — call qemu_start first');
+      const r = await qmpExec({
+        execute: 'input-send-event',
+        arguments: { events: [{ type: 'btn', data: { button, down } }] },
+      });
+      if (r.error) return errText(`input-send-event failed: ${JSON.stringify(r.error)}`);
+      return text(`mouse ${button} ${down ? 'pressed' : 'released'}`);
+    }
+
+    case 'key_send': {
+      if (!qmpClient || qmpClient.destroyed) return errText('QMP not connected — call qemu_start first');
+      let key;
+      if (args.keycode != null) key = { type: 'number', data: Math.trunc(Number(args.keycode)) };
+      else if (args.key) key = { type: 'qcode', data: String(args.key) };
+      else return errText('provide either key (qcode name) or keycode (evdev number)');
+      const sendEdge = async (d) => {
+        const r = await qmpExec({
+          execute: 'input-send-event',
+          arguments: { events: [{ type: 'key', data: { key, down: d } }] },
+        });
+        return r.error ? errText(`input-send-event failed: ${JSON.stringify(r.error)}`) : null;
+      };
+      // An explicit boolean `down` sends a single press-or-release edge
+      // (hold / release) — for modifier keys held across other events.
+      // Otherwise the default is a *tap* (press then release), which is what
+      // "type this key" means; a bare press with no release would leave the
+      // key latched in the guest's keyboard buffer.  `repeat` > 1 sends that
+      // many taps, 60 ms apart.
+      if (typeof args.down === 'boolean') {
+        const e = await sendEdge(args.down);
+        if (e) return e;
+        return text(`key ${JSON.stringify(key)} ${args.down ? 'pressed (held)' : 'released'}`);
+      }
+      const repeat = Math.max(1, Math.trunc(Number(args.repeat || 1)));
+      for (let i = 0; i < repeat; i++) {
+        let e = await sendEdge(true);
+        if (e) return e;
+        e = await sendEdge(false);
+        if (e) return e;
+        if (i + 1 < repeat) await new Promise((res) => setTimeout(res, 60));
+      }
+      return text(`key ${JSON.stringify(key)} tapped${repeat > 1 ? ` ×${repeat}` : ''}`);
+    }
+
+    case 'qmp_cmd': {
+      if (!qmpClient || qmpClient.destroyed) return errText('QMP not connected — call qemu_start first');
+      const cmdName = String(args.command);
+      if (cmdName === 'quit') return errText('"quit" is blocked — use qemu_stop');
+      const cmd = { execute: cmdName };
+      if (args.arguments && typeof args.arguments === 'object') cmd.arguments = args.arguments;
+      const r = await qmpExec(cmd, 10000);
+      return text(JSON.stringify(r, null, 2));
+    }
+
     default:
       return errText(`unknown tool: ${name}`);
   }
@@ -1096,8 +1323,10 @@ process.on('exit', () => {
   try { if (gdbProc) gdbProc.kill('SIGKILL'); } catch {}
   try { if (serialClient) serialClient.destroy(); } catch {}
   try { if (monitorClient) monitorClient.destroy(); } catch {}
+  closeQmp();
   try { fs.unlinkSync(SERIAL_SOCK); } catch {}
   try { fs.unlinkSync(MON_SOCK); } catch {}
+  try { fs.unlinkSync(QMP_SOCK); } catch {}
 });
 
 main().catch((e) => {

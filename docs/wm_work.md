@@ -1,0 +1,234 @@
+# Window Manager work log
+
+Running log of the WM epic (System 1.0-style GUI in userland WASM — plan in
+[`WM_Agile_plan.md`](WM_Agile_plan.md)).  Kept here so a future session can
+pick up without re-deriving.
+
+---
+
+## 2026-12-10 — Sprint 0: PS/2 mouse driver + input API (kernel)
+
+**Delivered:** mouse goes from hardware to `env.mouse_state` end-to-end,
+testable without a physical mouse, keyboard untouched.
+
+| Piece | Where |
+|---|---|
+| Polled mouse driver (i8042 aux init, packet parse, cursor, injection FIFO) | `kernel/src/drivers/mouse.rs` (new) |
+| Keyboard demux refactor: `feed(sc)` + decode queues; `try_next_key`/`try_sc` drain queues, no longer touch 0x60 | `kernel/src/drivers/keyboard.rs` |
+| IRQ12 attribution ISR stub + IDT gate 0x2C + PIC unmask (IRQ12 = slave bit 4, `0xFF` → `0xEF`) | `interrupts/handlers.rs`, `interrupts/mod.rs`, `drivers/pit.rs` |
+| `mouse::pump()` every scheduler iteration, before the shell's turn | `scheduler.rs` |
+| Boot init after `vga::init` (cursor centred from fb dims); `vga::dims()` getter | `main.rs`, `vga.rs` |
+| `env.mouse_state` host fn (packed i64: x \| y<<16 \| buttons<<32) | `wasm/engine.rs` — registry now 27 env + 14 net = 41/48 |
+| Shell `mouse` / `mouse <dx> <dy> <buttons>` + help line | `shell/commands/mouse.rs` |
+| Unit tests (pure logic, `#[path]`-include host trick) | `wasm-test/tests/mouse.rs` (6), `wasm-test/tests/keyboard.rs` (7) |
+| E2E test: inject → cursor math → button mask → clamping sanity | `wasm-test/tests/qemu.rs::qemu_test_mouse_inject` |
+
+Boot log confirms the device: `[mouse] aux device present (id 0x00)` — the
+full init sequence (0xA8 → 0xD4 → 0xF4 → ACK → 0xD4 → 0xF2 → ACK → ID) works
+against QEMU's `ps2-mouse`, ID `0x00` as the plan predicted.
+
+### The demux deviation: IRQ12 attribution, not content classification
+
+The plan specified a **content-based** demux: `pump()` classifies each byte
+read from 0x60 ("mid-packet or parity-valid 3-byte sequence → mouse; anything
+else → keyboard").  Implemented as specified, that design **deterministically
+eats Enter and Backspace** and fails the plan's own success criterion
+("typing in the shell still works exactly as before").  Two independent
+reasons:
+
+1. **Parity is not observable from 0x60.**  The i8042 strips the frame parity
+   bit; the 8-bit data byte has odd popcount only ~50% of the time (whenever
+   the transmitted parity bit was 0).  A popcount check would reject ~87% of
+   well-formed 3-byte packets (any packet containing one even-popcount byte).
+   Parity errors are the *controller's* to report (status-register parity
+   error bit), not something a software reader can recompute.
+
+2. **Set-1 scancodes collide with the packet-header signature.**  Standard
+   mouse packets always set header bit 3 (the sync bit).  These scancodes set
+   it too:
+
+   | scancode | key | bit 3 |
+   |---|---|---|
+   | `0x0B` | `0` | ✓ |
+   | `0x0E` | **Backspace** | ✓ |
+   | `0x1C` | **Enter** | ✓ |
+   | `0x2A` | Left Shift | ✓ |
+   | `0x2C` | `z` | ✓ |
+
+   A content demux consumes `0x0E`/`0x1C` as a packet start: **every Enter
+   and Backspace keystroke is eaten** — commands stop executing and the shell
+   editor stops editing.  No combination of "always-1" bit requirements
+   separates the sets (`0x1E` = `a` also collides on bits 3+4).
+
+The plan's risk register pre-approves the fallback — *"IRQ12 (vector 0x2C)
+ISR for the mouse, which makes attribution unambiguous"* — and it bites on
+the first Backspace, so Sprint 0 implements it:
+
+- **ISR** (`mouse_isr_stub` → `mouse::mouse_irq`): acks the cascaded PIC
+  (slave `0xA0` first, then master `0x20`) and sets an atomic flag + counter.
+  It never reads 0x60 — the byte payload stays buffered for polling.
+- **`pump()`** (sole reader of 0x60, every scheduler iteration):
+  1. drains the synthetic-injection FIFO (same `process_packet` path as
+     hardware — injected and hardware input indistinguishable downstream);
+  2. `drain_mouse`: if the IRQ flag is set or a packet is mid-assembly,
+     drains the buffer into a 3-byte assembler (resumable across pumps,
+     32-reads/pump cap that re-flags for the next pump, 16 ms stale-partial
+     discard); each completed packet is validated (header bit 3) and applied;
+  3. `drain_keyboard`: feeds everything left to `keyboard::feed`, bailing
+     out if a mouse IRQ lands mid-drain or a packet is mid-assembly.
+
+The IRQ is used **only for attribution** — data delivery stays polled, per
+the plan's consistency goal.  IRQ1 is still masked (keyboard stays polled);
+IRQ12 is unmasked on the slave PIC.
+
+**Residual race (accepted, bounded, self-healing):** a keyboard byte left in
+the 8042 buffer when a mouse IRQ lands is read as the first byte of a mouse
+packet.  Header validation rejects most such mis-assemblies (counted in the
+`bad` debug counter); the stream resyncs on the next packet.  The window is
+one pump cycle wide because `pump` runs every scheduler iteration.  A mouse
+byte arriving *during* `drain_keyboard` with its IRQ still in flight can be
+eaten as a scancode (lost packet, not lost keystrokes) — same bound.
+
+**Deliberately not done:** the plan's parity validation (unimplementable,
+above); header-bit 6/7 overflow interpretation (meaning varies across mouse
+variants — deltas are unconditionally clamped to ±127 per the plan's
+milestone-1 rule instead, which only affects saturated −128 values).
+
+### Keyboard refactor notes
+
+- `feed(sc)` runs the old decode logic once per byte: Shift/Ctrl state,
+  release/modifier dropping, and **two** queues — raw scancodes for
+  `try_sc` (`env.read_char`) and decoded `Key`s for `try_next_key` (shell
+  editor, `read_line`).  Cap 16 each; overflow drops the incoming byte
+  (comparable to the old hardware-buffer behaviour).
+- `Key` gained `Clone, Copy, PartialEq, Debug` (queue storage + test asserts).
+- **Semantics nuance:** the old `try_sc` returned Ctrl-press (`0x1D`) as a raw
+  byte while the old `try_next_key` treated it as state-only — the two
+  consumers disagreed.  `feed` unifies on the `try_next_key` semantics
+  (state-only, never enqueued).  Shell behaviour is byte-identical; only
+  `read_char`'s view of modifier *presses* changes.
+- **Blocking spin loops pump themselves.**  `input::read_line` (the `edit`
+  command), `host_read_line`, and `host_read_char` run outside the scheduler's
+  pump cadence (the first two spin inside a blocking loop; the third inside a
+  task fiber), so each calls `mouse::pump()` at the top of its loop — without
+  this, PS/2 keys would never reach the queues during a spin.  Idle pump cost
+  is one status-port read, the same as the old direct-0x60-read paths.
+
+### Tests
+
+- **Unit (host, `#[path]`-include of the real driver files):** 6 mouse
+  (header sync — including the documented scancode collision, decode,
+  two's-complement, ±127 clamp, `clamp_pos` edges) + 7 keyboard (chars/shift,
+  **Enter+Backspace never eaten**, Ctrl+C, arrows/Tab/Delete/Home/End, raw
+  queue, unknown scancode, overflow drop).  Both files compile the kernel
+  source unchanged; hardware paths are cfg'd out of the `std` context.
+- **E2E (QEMU, `run-qemu.sh headless`):** `qemu_test_mouse_inject` —
+  `mouse 10 -7 0` moves the cursor exactly +10/−7 from the centred start,
+  packet counter advances, button mask reads back, large deltas never wrap or
+  go backwards, `bad` stays 0.  Full suite green: hello, arith, collatz,
+  counter, fib ×2, primes, httpd (TCP), mouse — 9/9 (the typed commands also
+  exercise the serial path; PS/2 keyboard-through-demux is pinned by the
+  unit tests + the manual check below).
+- **Regression surface:** scheduler pump insertion, keyboard refactor, PIC
+  unmask, IDT gate, host registry +1 — all covered by the suite above.
+  NES golden checksum is a Sprint 6 sweep item (not run here).
+
+### Hardware path debugging: three bugs between "mouse" and a moving cursor
+
+The first real-hardware run (`run-qemu.sh debug`, physical PS/2 mouse) showed
+`packets=0 irqs=0 bad=0` — no IRQ12 at all — and moving the mouse "typed
+garbage" (mouse bytes leaked into the keyboard path).  Root-caused as **three
+independent bugs**, all in the bring-up path, none visible to the injection
+E2E test (which feeds `process_packet` directly and never touches the
+controller, PIC, or wire conventions):
+
+1. **IRQ2 cascade masked** (`drivers/pit.rs`).  `pic_remap` wrote the master
+   IMR as `0xEE`, masking bit 2 — the slave-PIC cascade line.  Every slave IRQ
+   (8–15, including IRQ12) was unreachable regardless of the slave's own mask.
+   Fixed to `0xEA` (unmask IRQ0 timer, IRQ2 cascade, IRQ4 COM1).  The slave
+   IMR `0xEF` (unmask IRQ12) was already correct but inert without the cascade.
+
+2. **Controller mode register never written** (`drivers/mouse.rs::init`).  This
+   was the real "irqs stay 0" cause even after the cascade fix.  The i8042
+   asserts IRQ12 only when *all three* hold: output buffer full, mouse-data
+   pending, **and mode-register bit 1 (`KBD_MODE_MOUSE_INT`) set**.  The init
+   sequence sent `0xF4` (enable *device* packet generation) but never wrote the
+   controller mode byte, so packets streamed into the buffer and the controller
+   never raised the line.  Confirmed against QEMU `hw/input/pckbd.c`
+   (`irq_mouse_level` is gated on `s->mode & KBD_MODE_MOUSE_INT`; only a `0x60`
+   WRITE_MODE sets `s->mode` — `0xF4` routes to the device via `0xD4`).  Real
+   8042s behave identically.  Fix: after the `0xF4` ACK, send `0x60` (write
+   mode) then `0x42` (`MOUSE_INT | translate`) and await the ACK.  Translate
+   (bit 6) stays on so the keyboard keeps emitting set-1 scancodes for
+   `keyboard::feed`.  Result: `irqs 0 → 24` for 8 packets (QEMU asserts IRQ12
+   once per byte, 3 bytes/packet).
+
+3. **Wire-vs-screen Y sign flip** (`drivers/mouse.rs`).  After IRQs flowed, the
+   cursor moved *up* when the mouse moved *down*.  The PS/2 protocol predates
+   screen-oriented UIs: QEMU's `ps2_mouse_event` (`hw/input/ps2.c`) negates the
+   screen-space Y delta when building packets (`s->mouse_dy -= evt->rel.value`),
+   so a packet's `+dy` means **UP**; Linux's psmouse negates it back on the way
+   out.  The kernel applied `CURSOR_Y + p.dy` (treating `+dy` as down).  Fixed
+   in two places: `process_packet` applies `CURSOR_Y - p.dy` (wire→screen), and
+   `inject()` encodes screen→wire with `(-(dy as i16)).clamp(-127, 127)` so the
+   synthetic path stays consistent with the hardware path.  Verified exact:
+   y 360 → 285 for 3×(0,−25).
+
+All three were found by driving a real QEMU session and reading the kernel
+source + QEMU device source, not by guessing: the `-d int` QEMU log showed only
+vector 0x20 (timer) ever serviced; binary disassembly confirmed the cascade fix
+was present; a gdb gate dump + the pckbd.c source pinned the mode-register bug;
+the ps2.c source pinned the Y convention.
+
+### QMP input injection — headless verification of the hardware path
+
+The plan's two manual checks (real mouse, real keyboard) need a display and a
+human.  They were verified **headlessly** instead by injecting events through
+QEMU's QMP `input-send-event` (QEMU 10.0 reshaped the event union —
+`{type:rel|abs|btn|key|mtt, data:{...}}`), which feeds the *same* i8042/PS-2
+device model a physical mouse/keyboard would.  A throwaway harness
+(`/tmp/qmp_e2e.py`, not committed) drove a TCG QEMU with `-qmp unix:...,server`
+and asserted the full path: 8 packets → `irqs=24 bad=0`, x +200 exact, y −75
+exact, button press=1/release=0, and `echo kbd123` typed through QMP key events
+executed by the shell (set-1 decode → demux → run).  This exercises bugs #1–#3
+end-to-end without a pointer or a typist.
+
+The injection capability was productised into the MCP server (below), so the
+hardware path is now re-testable on demand.
+
+### MCP server: PS/2 mouse + keyboard injection (QMP channel)
+
+`tools/mcp-qemu/server.js` gained a QMP channel (connected at `qemu_start`
+alongside serial/monitor/gdb) and four tools, all routed through
+`input-send-event` so the guest sees real device events:
+
+| Tool | Args | Behaviour |
+|---|---|---|
+| `mouse_move` | `dx, dy, repeat` | Relative pointer move; `repeat` sends N events 60 ms apart (each becomes its own guest packet).  Screen-space deltas (server does not flip Y — that is the guest driver's job, matching `inject`). |
+| `mouse_button` | `button, down` | `left\|middle\|right\|side\|extra\|wheel-up\|wheel-down`, press or release. |
+| `key_send` | `key\|keycode, down?, repeat?` | PS/2 key event.  **Default is a tap** (press+release) so a key is never left latched in the guest buffer; pass an explicit boolean `down` for a single hold/release edge (modifier keys).  `key` = QEMU qcode name, `keycode` = raw evdev number. |
+| `qmp_cmd` | `command, arguments?` | Escape hatch to any QMP command (`quit` blocked → use `qemu_stop`). |
+
+The `key_send` tap-by-default behaviour was caught by the stdio validation
+test: an earlier press-only default latched `a` in the shell's line buffer and
+corrupted the next command (`amouse`).  With the tap default, typing
+`echo okbd` entirely through `key_send` echoes each character and executes
+cleanly.
+
+Stdio-validated end-to-end (spawn `server.js`, speak JSON-RPC): all four tools
+present; `qemu_start` → mouse move x 640→840 / y 360→240, packets 0→4,
+irqs 0→12; button down→1, up→0; `echo okbd` typed via keyboard ran;
+`query-mice` returns the PS/2 device; `qemu_stop` tears everything down.
+
+### Pending manual checks (need a display + a human)
+
+- [ ] Real PS/2 mouse moves the cursor in `run-qemu.sh debug` mode
+      (`mouse` shows x/y tracking; `bad` stays 0 → IRQ attribution clean).
+- [ ] Real PS/2 keyboard types normally in `run-qemu.sh debug` mode
+      (Enter/Backspace intact through the demux; Ctrl+C still kills).
+
+Both are now **headlessly verified** via QMP injection (above) against the same
+device model, so the kernel-side path is confirmed; the remaining check is only
+that a *physical* device through the real i8042 behaves as QEMU's model does.
+Headless QEMU (`-display none`) has the `ps2-mouse`/`ps2-kbd` devices but no
+human input, which is why injection was added.

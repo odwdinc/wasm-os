@@ -20,10 +20,16 @@ other tool.  `qemu_start` refuses to run if something already listens on the
 GDB port — there is no attach mode; it always launches its own QEMU.  For
 manual GDB sessions use `tools/run-qemu.sh gdb` instead.
 
-The launched QEMU is headless (`-display none`, serial and HMP monitor on
+The launched QEMU is headless (`-display none`, serial, HMP monitor, and QMP on
 unix sockets under `target/x86_64-unknown-none/debug/`), uses the debug
 `kernel-bios.img`, and attaches `disk.img` (repo root) as virtio-blk when
 present.
+
+The QMP channel (connected at `qemu_start`) powers the input-injection tools:
+`mouse_move`, `mouse_button`, `key_send` route through QEMU's
+`input-send-event`, so the guest sees real i8042/PS-2 device events — useful
+for exercising the WM mouse/keyboard path headlessly (no physical mouse or
+typist required).  `qmp_cmd` is an escape hatch to any other QMP command.
 
 ## Kernel relocation
 
@@ -55,6 +61,10 @@ once the guest boots; override with `KERNEL_RELOC` or the `reloc` tool.
 | `qemu_status` | Session state: pids, running vs halted, last stop, breakpoint count, relocation base |
 | `serial_send` | Send text to the kernel serial console (`send_enter` appends `\r`); returns output captured after sending |
 | `serial_read` | Serial output captured since the last read (`clear=true` discards without returning) |
+| `mouse_move` | Relative PS/2 pointer move via QMP (`dx`, `dy`, optional `repeat` = N moves 60 ms apart); screen-space deltas — the guest driver applies the wire axis convention |
+| `mouse_button` | PS/2 mouse button press/release via QMP (`button`: `left\|middle\|right\|side\|extra\|wheel-up\|wheel-down`, `down`: bool) |
+| `key_send` | PS/2 key event via QMP (`key` qcode name or `keycode` evdev number); default is a tap (press+release) so a key is never left latched — pass an explicit boolean `down` for a single hold/release edge (modifier keys) |
+| `qmp_cmd` | Run any QMP command in the persistent session (`quit` is blocked — use `qemu_stop`) |
 | `gdb_cmd` | Run plain GDB console commands in the persistent session; state persists |
 | `set_breakpoint` | Breakpoint by symbol, `file:line`, or hex address; persists across calls |
 | `delete_breakpoint` | Delete a breakpoint by its GDB number |
