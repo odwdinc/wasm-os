@@ -40,3 +40,7 @@ All 36 built-in host functions are registered in `kernel/src/wasm/engine.rs` via
 Integration tests:
 - `wasm-test/tests/userland.rs` — runs userland modules host-side via `run_app` and asserts output (hello, greet, fib).
 - `wasm-test/tests/qemu.rs` — drives a real QEMU session and asserts shell/task output for hello, arith, collatz, counter, fib, and primes; the `httpd` test exercises the TCP path end-to-end (module listens on :8080, `curl` fetches the response, then `task-kill`).
+
+## Debugging (MCP)
+
+`tools/mcp-qemu/` is an MCP server exposing QEMU + GDB as agent tools: persistent breakpoints, stepping, registers/memory, the serial console, `jit_table`/`jit_stats`, and VGA screenshots.  `qemu_start` launches its own headless QEMU with `-machine accel=kvm` (as does `tools/run-qemu.sh`), so both require a KVM host; on hosts without `/dev/kvm` neither starts as-is.  Details: `tools/mcp-qemu/README.md`.
