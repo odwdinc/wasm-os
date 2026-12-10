@@ -222,13 +222,96 @@ irqs 0→12; button down→1, up→0; `echo okbd` typed via keyboard ran;
 
 ### Pending manual checks (need a display + a human)
 
-- [ ] Real PS/2 mouse moves the cursor in `run-qemu.sh debug` mode
+- [x] Real PS/2 mouse moves the cursor in `run-qemu.sh debug` mode
       (`mouse` shows x/y tracking; `bad` stays 0 → IRQ attribution clean).
-- [ ] Real PS/2 keyboard types normally in `run-qemu.sh debug` mode
+- [x] Real PS/2 keyboard types normally in `run-qemu.sh debug` mode
       (Enter/Backspace intact through the demux; Ctrl+C still kills).
 
-Both are now **headlessly verified** via QMP injection (above) against the same
-device model, so the kernel-side path is confirmed; the remaining check is only
-that a *physical* device through the real i8042 behaves as QEMU's model does.
+**PASSED on real hardware** (user retest after the Sprint 0 session): both
+confirmed end-to-end through the physical i8042.  Sprint 0 is signed off.
+
+They were first headlessly verified via QMP injection (above) against the same
+device model, so the kernel-side path was confirmed before the hardware retest.
 Headless QEMU (`-display none`) has the `ps2-mouse`/`ps2-kbd` devices but no
 human input, which is why injection was added.
+
+---
+
+## 2026-12-10 — Sprint 1: first pixels (WM epic)
+
+Desktop + menu bar + a cursor arrow that tracks the PS/2 mouse, with the WM as
+the exclusive owner of the screen ("GUI mode").
+
+### Kernel: graphics fast paths + GUI mode
+
+Six new host functions (registry `MAX_HOST_FUNCS` 48 → 64; now 33 `env` +
+14 `net` = 47 registered):
+
+| Name | Behaviour |
+|---|---|
+| `fb_rect(x, y, w, h, rgb)` | Clipped solid fill — the workhorse draw call (one `Mutex` + one clipped loop per call, far cheaper than per-pixel host transitions). |
+| `fb_text(x, y, ptr, len, fg, bg, scale)` | ASCII string straight from wasm linear memory, 8×8 font at scale 1–2. |
+| `fb_dims()` | `(w as u32) \| (h as u32) << 32`. |
+| `fb_pixel(x, y)` | Readback as `0x00RRGGBB` (0 when OOB) — used by the WM debug probe and, later, selftests. |
+| `gui_acquire()` | Bind the screen to the calling task (`GUI_TASK_SLOT`); 0 = acquired, −1 = already owned. |
+| `gui_release()` | Owner-only release. |
+
+While GUI mode is on, `vga::_print` and `vga::clear_screen` early-return — the
+kernel's text path cannot clobber the WM's framebuffer; **serial keeps
+everything**, so the shell stays fully observable and interactive.
+
+Auto-release hooks into `engine::destroy(handle)` — the single chokepoint every
+task-exit path funnels through (task_step Completed/Err, `task_kill`,
+`env.exit`).  A killed or crashing WM can therefore never strand the shell.
+Both release sites now also `clear_screen()`: without it the prompt redrew
+*over* the frozen WM frame at the stale text-cursor row (see bugs below).
+
+### Userland: `userland/wm`
+
+`#![no_std]`, no deps, no allocator, fixed arrays only.  `src/core.rs` is the
+pure state machine (rects, clipping, cursor, dirty-rect set, button edges)
+included host-side by `wasm-test/tests/wm_core.rs` (9 tests); `src/lib.rs` is
+the renderer + main loop.  Sprint 1 draws a solid-gray desktop, a dark menu bar
+(placeholder apple glyph + File/Edit), and a wedge cursor arrow at `CURSOR_SCALE`
+2, redrawn **damage-only**: `update_cursor` damages the old + new cursor rect
+only when the position actually moved, so idle frames issue zero host calls.
+
+### E2E (headless, MCP QEMU + screenshots)
+
+- First pixels: gray desktop, menu bar, centered arrow (screenshot).
+- Cursor tracking: QMP `mouse_move` and shell `mouse <dx> <dy> <btn>` injection
+  both move the arrow exactly; old rect restored → no ghost trail.
+- GUI isolation: `echo` during WM ownership prints to **serial only**; VGA
+  stays pristine; the shell still executes commands.
+- Ctrl+C (serial 0x03 and the PS/2 path share the kill route): `[task 0]
+  killed (Ctrl-C)` → GUI auto-released → screen cleared → prompt redraws top-left
+  → subsequent `echo` lands on VGA again.
+- Regression sweep: 41 host tests (i32_ops 9, keyboard 7, mouse 6, wm_core 9,
+  userland 10) + the 9-test QEMU suite, all green.
+
+### Bugs found and fixed while verifying
+
+1. **4 Hz full-repaint flicker.**  The loop started with a "cheap insurance"
+   periodic full repaint (redraw desktop + bar + cursor every 250 ms).  It
+   *erases the whole framebuffer first*, so every cycle had a blank window —
+   and a 50 ms PIT preemption landing mid-fill (while holding the `WRITER`
+   lock) stretched that window to tens of ms.  Screenshots oscillated between
+   the full UI and bare gray.  Instrumentation (serial markers per branch +
+   `fb_pixel` readback proving the buffer was always correct) pinned it to the
+   repaint window.  Fix: **delete the periodic repaint** — the damage model is
+   the plan's design and idle frames are free.
+2. **Ghost pixels after GUI release.**  The prompt redrew over the frozen WM
+   frame at the stale text-cursor row.  Fix: `clear_screen()` in both release
+   sites (host fn + `destroy`).
+3. **Menu overlap.**  `draw_text` advances a tight 16 px cell (8 px glyph ×
+   scale 2, no spacing), so "File" (x=32) ended at 96 and "Edit" at x=88
+   collided.  Edit moved to x=112.
+
+### Open observation
+
+Every MCP-QEMU boot logs `[mouse] not detected (no aux device / no ack)`, yet
+the device works: QMP moves count as IRQs (`irqs=3` in one probe) and shell
+injection moves the cursor.  So detection's enable/ID step is timing out
+(likely under fast KVM boots) while the driver keeps functioning.  Not a
+Sprint 1 blocker (the damage path is injection- and IRQ-driven), but the
+detection timeout deserves a look before Sprint 2 relies on buttons.

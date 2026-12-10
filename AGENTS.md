@@ -2,6 +2,7 @@
 
 > Bare-metal Rust kernel. WebAssembly as the system ABI. Sprints 1–4 + A–E, G (runtime completeness, isolation, scheduling, persistent FS, networking, in-OS WAT assembler) are complete.
 Sprint F (JIT compilation) is complete — plan in [`JIT_Agile_plan.md`](JIT_Agile_plan.md), work log in [`docs/jit_work.md`](docs/jit_work.md). NES emulator: 1200ms/frame interpreted → **17–18ms/frame under KVM** (~65×), zero interpreter ops/frame, golden frame-12 checksum asserted in-module.
+WM epic: Sprint 0 (PS/2 mouse + keyboard, signed off on real hardware) and Sprint 1 (first pixels: `userland/wm` desktop + menu bar + mouse-tracking cursor under exclusive-screen "GUI mode") are complete — work log in [`docs/wm_work.md`](docs/wm_work.md).
 
 ---
 
@@ -24,11 +25,11 @@ Sprint F (JIT compilation) is complete — plan in [`JIT_Agile_plan.md`](JIT_Agi
 | `"udp_recv"` | `(param i32 i32 i32) → i32` | Receive UDP datagram (handle, ptr, cap); returns byte count, or 0 if none pending or on error (non-blocking) |
 | `"udp_close"` | `(param i32) → i32` | Close UDP socket; always returns 0 |
 
-Registry capacity: `MAX_HOST_FUNCS = 48` (currently 27 `env` + 14 `net` built-ins are registered).
+Registry capacity: `MAX_HOST_FUNCS = 64` (currently 33 `env` + 14 `net` built-ins are registered).
 
 ## Implementation note
 
-All 41 built-in host functions are registered in `kernel/src/wasm/engine.rs` via `init_host_fns()`:
+All 47 built-in host functions are registered in `kernel/src/wasm/engine.rs` via `init_host_fns()`:
 - `env.print`, `env.print_int`, `env.print_i64`, `env.print_char`, `env.print_hex`
 - `env.yield`, `env.sleep_ms`, `env.uptime_ms`, `env.wasm_opcount`, `env.exit`
 - `env.jit_oob_count`, `env.jit_ci_count`, `env.jit_ci_no_jit_count`
@@ -39,6 +40,8 @@ All 41 built-in host functions are registered in `kernel/src/wasm/engine.rs` via
 - `env.fb_blit_us` — cumulative µs spent in framebuffer blits (Sprint 6 audit)
 - `env.fb_blit_calls` — number of `fb_blit` calls since boot
 - `env.mouse_state` — packed PS/2 cursor state (WM epic, Sprint 0): bits 0–15 x, 16–31 y, 32–34 button mask
+- `env.fb_rect`, `env.fb_text`, `env.fb_dims`, `env.fb_pixel` — framebuffer fast paths (WM epic, Sprint 1): clipped solid fill, 8×8-font text from wasm memory, dimensions, readback
+- `env.gui_acquire`, `env.gui_release` — exclusive screen ownership (WM epic, Sprint 1): while held, kernel VGA `_print`/`clear_screen` are muted (serial unaffected); auto-released in `engine::destroy`, so a killed GUI task can never strand the shell
 - `net.listen`, `net.connect`, `net.accept`, `net.recv`, `net.send`, `net.close`, `net.status`
 - `net.get_ip`, `net.set_ip`, `net.udp_bind`, `net.udp_connect`, `net.udp_send`, `net.udp_recv`, `net.udp_close`
 
