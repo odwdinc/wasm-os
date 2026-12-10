@@ -25,10 +25,12 @@ pub fn init() {
     idt::set_gate(17, handlers::exc_stub_17 as *const () as u64);
     idt::set_gate(18, handlers::exc_stub_18 as *const () as u64);
     idt::set_gate(19, handlers::exc_stub_19 as *const () as u64);
-    // Hardware interrupts: PIT timer (IRQ0 → vector 0x20) and
-    // COM1 serial RX (IRQ4 → vector 0x24).
+    // Hardware interrupts: PIT timer (IRQ0 → vector 0x20), COM1 serial RX
+    // (IRQ4 → vector 0x24), and the PS/2 mouse (IRQ12 → vector 0x2C —
+    // attribution flag for the polled mouse driver, see drivers::mouse).
     idt::set_gate(0x20, handlers::timer_isr_stub as *const () as u64);
     idt::set_gate(0x24, handlers::serial_isr_stub as *const () as u64);
+    idt::set_gate(0x2C, handlers::mouse_isr_stub as *const () as u64);
     idt::load();
     crate::drivers::pit::init(); // programs PIC+PIT, executes `sti`
 }

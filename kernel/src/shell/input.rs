@@ -52,6 +52,12 @@ pub fn read_line(buf: &mut [u8]) -> Option<&str> {
     let mut len = 0;
 
     loop {
+        // This blocking loop runs outside the scheduler, so the periodic
+        // `mouse::pump()` (the sole reader of 0x60) doesn't run during it —
+        // pump here so PS/2 keys keep flowing into the keyboard queues.
+        // Idle cost: one status-port read, same as the old direct-read path.
+        crate::drivers::mouse::pump();
+
         // Poll key
         let key = if let Some(b) = crate::drivers::serial::read_byte() {
             crate::drivers::serial::serial_byte_to_key(b)

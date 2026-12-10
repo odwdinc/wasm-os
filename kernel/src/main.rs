@@ -76,6 +76,14 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     }
     println!("vga::init - framebuffer");
 
+    // PS/2 mouse: enable the aux port and packet reporting.  Must run after
+    // vga::init (the cursor is centred from the framebuffer dims) and after
+    // interrupts::init (the IRQ12 attribution gate must be live).
+    match drivers::mouse::init() {
+        Some(id) => println!("[mouse] aux device present (id {:#04x})", id),
+        None     => println!("[mouse] not detected (no aux device / no ack)"),
+    }
+
     // Initialise physical-address translation for virtio DMA ring setup.
     // The bootloader maps all physical memory at a dynamic virtual offset;
     // we use that to walk the hardware page tables for accurate virt→phys.

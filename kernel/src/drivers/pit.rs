@@ -134,9 +134,13 @@ unsafe fn pic_remap() {
     // ICW4: 8086 mode
     outb(PIC1_DATA, 0x01); io_wait();
     outb(PIC2_DATA, 0x01); io_wait();
-    // IMR: unmask IRQ0 (timer) and IRQ4 (COM1 serial RX); mask everything else
-    outb(PIC1_DATA, 0xEE); // 1110_1110 — bit0 (IRQ0) and bit4 (IRQ4) clear
-    outb(PIC2_DATA, 0xFF);
+    // IMR: unmask IRQ0 (timer), IRQ2 (slave-PIC cascade — required for any
+    // IRQ8–15 to reach the CPU) and IRQ4 (COM1 serial RX); mask everything
+    // else.  The slave unmask below (IRQ12, PS/2 mouse aux — attribution
+    // flag only; the mouse driver polls the data bytes) is unreachable
+    // without the IRQ2 cascade unmask.
+    outb(PIC1_DATA, 0xEA); // 1110_1010 — bits 0 (IRQ0), 2 (IRQ2), 4 (IRQ4) clear
+    outb(PIC2_DATA, 0xEF); // 1110_1111 — bit4 (IRQ12) clear
 }
 
 // ---------------------------------------------------------------------------

@@ -36,6 +36,19 @@ impl QemuTestHarness {
             }
         }
     }
+
+    /// Expect a raw regex and return its captures (for numeric fields).
+    fn expect_capture(&mut self, pattern: &str) -> Result<Captures, Error> {
+        match self.session.expect(Regex(pattern)) {
+            Ok(captures) => Ok(captures),
+            Err(e) => {
+                if let Ok(captures) = self.session.expect(Regex(".*")) {
+                    eprintln!("Partial output before timeout: {}", String::from_utf8_lossy(&captures.as_bytes()));
+                }
+                Err(e)
+            }
+        }
+    }
     
     // fn expect_regex(&mut self, pattern: &str) -> Result<Captures, Error> {
     //     match self.session.expect(Regex(pattern)) {
@@ -63,6 +76,12 @@ fn hex_dump(data: &[u8]) -> String {
         .collect::<Vec<_>>()
         .join(" ")
 }
+
+/// expectrl `Captures` elements are `&[u8]` — decode capture group `i`.
+fn cap_str(caps: &Captures, i: usize) -> String {
+    String::from_utf8_lossy(&caps[i]).into_owned()
+}
+
 // Use OnceCell for the harness
 static QEMU_SESSION: Lazy<Mutex<Option<QemuTestHarness>>> = Lazy::new(|| Mutex::new(None));
 
@@ -257,6 +276,79 @@ fn qemu_test_httpd() -> Result<(), Error> {
 
     harness.send_line("task-kill 0")?;
     harness.expect_literal("task 0 killed")?;
+    harness.expect_literal("> ")?;
+    Ok(())
+}
+
+// ── WM epic Sprint 0: PS/2 mouse driver E2E ─────────────────────────────────
+//
+// Exercises the injection path end-to-end: shell `mouse <dx> <dy> <btn>` →
+// `mouse::inject` FIFO → `pump()` (sole reader of 0x60) → cursor state →
+// `env`-adjacent `mouse_state`-style readout via the `mouse` command.
+// Hardware IRQ12 attribution can't fire under `-display none` (no pointer
+// input), so `irqs` stays 0 here; the real-mouse path is verified manually
+// in `run-qemu.sh debug` mode (see docs/wm_work.md).
+
+#[test]
+#[serial]
+fn qemu_test_mouse_inject() -> Result<(), Error> {
+    let mut guard = get_harness()?;
+    let harness = guard.as_mut().unwrap();
+
+    // State line format:
+    // mouse: x={} y={} buttons={} packets={} irqs={} bad={} drops={}
+    let state_re = r"mouse: x=(\d+) y=(\d+) buttons=(\d+) packets=(\d+) irqs=(\d+) bad=(\d+) drops=(\d+)";
+
+    harness.send_line("mouse")?;
+    let caps = harness.expect_capture(state_re)?;
+    let x0: i32 = cap_str(&caps, 1).parse().unwrap();
+    let y0: i32 = cap_str(&caps, 2).parse().unwrap();
+    let packets0: u32 = cap_str(&caps, 4).parse().unwrap();
+    let bad0: u32 = cap_str(&caps, 6).parse().unwrap();
+
+    // Inject +10 / -7: the cursor must move exactly that far (init centres
+    // it, so both coordinates are mid-screen and far from the clamp edges).
+    harness.send_line("mouse 10 -7 0")?;
+    harness.expect_literal("mouse: injected dx=10 dy=-7 buttons=0")?;
+    harness.send_line("mouse")?;
+    let caps = harness.expect_capture(state_re)?;
+    let x1: i32 = cap_str(&caps, 1).parse().unwrap();
+    let y1: i32 = cap_str(&caps, 2).parse().unwrap();
+    let packets1: u32 = cap_str(&caps, 4).parse().unwrap();
+    let bad1: u32 = cap_str(&caps, 6).parse().unwrap();
+
+    assert_eq!(x1, x0 + 10, "cursor x did not advance by +10");
+    assert_eq!(y1, y0 - 7, "cursor y did not advance by -7");
+    assert_eq!(packets1, packets0 + 1, "packet counter did not advance");
+    assert_eq!(bad1, bad0, "mis-assembled packet count changed");
+
+    // Button mask: inject a middle-button press (4), read it back.
+    harness.send_line("mouse 0 0 4")?;
+    harness.expect_literal("mouse: injected dx=0 dy=0 buttons=4")?;
+    harness.send_line("mouse")?;
+    let caps = harness.expect_capture(state_re)?;
+    assert_eq!(cap_str(&caps, 3), "4", "button mask not tracked");
+
+    // Large deltas: the shell clamps args to i8 and the cursor clamps to the
+    // screen edge, so the position must move right/down or sit pinned at an
+    // edge — never wrap or jump backwards.  (clamp_pos edge behaviour itself
+    // is unit-tested host-side; screen size is environment-dependent here.)
+    harness.send_line("mouse 127 127 0")?;
+    harness.expect_literal("mouse: injected dx=127 dy=127 buttons=0")?;
+    harness.send_line("mouse 127 127 0")?;
+    harness.expect_literal("mouse: injected dx=127 dy=127 buttons=0")?;
+    harness.send_line("mouse")?;
+    let caps = harness.expect_capture(state_re)?;
+    let x2: i32 = cap_str(&caps, 1).parse().unwrap();
+    let y2: i32 = cap_str(&caps, 2).parse().unwrap();
+    let bad2: u32 = cap_str(&caps, 6).parse().unwrap();
+    assert!(x2 >= x1, "cursor x went backwards on large delta");
+    assert!(y2 >= y1, "cursor y went backwards on large delta");
+    assert_eq!(bad2, bad1, "large-delta injection mis-assembled");
+
+    // Note: this test drives the shell over *serial*, which bypasses PS/2 —
+    // the PS/2 keyboard path through the demux is pinned by the host-side
+    // keyboard unit tests and with a real keyboard in debug mode.
     harness.expect_literal("> ")?;
     Ok(())
 }

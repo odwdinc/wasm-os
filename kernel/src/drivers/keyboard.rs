@@ -1,29 +1,40 @@
-//! Low-level PS/2 keyboard driver — scancode set 1, polled.
+//! Low-level PS/2 keyboard driver — scancode set 1.
+//!
+//! Input is demultiplexed by [`crate::drivers::mouse::pump`], the *sole*
+//! reader of the i8042 output buffer (port 0x60): bytes attributed to the
+//! mouse (via IRQ12) are consumed by the mouse driver, and everything else
+//! is pushed here through [`feed`].  [`try_next_key`] / [`try_sc`] drain the
+//! software queues that `feed` fills, so shell consumers see exactly the keys
+//! they saw before the mouse driver existed — no mouse byte is ever decoded
+//! as a scancode, and no scancode is ever lost to packet mis-assembly.
+//!
+//! `feed` runs the same decode logic the old direct-read implementation used:
+//! Shift/Ctrl state tracking, key-release and modifier-only events dropped,
+//! printable keys mapped through the set-1 table.
 
 use core::sync::atomic::{AtomicBool, Ordering};
-
-const DATA_PORT: u16 = 0x60;
-const STATUS_PORT: u16 = 0x64;
-
-/// Read one byte from an x86 I/O port.
-#[inline]
-unsafe fn inb(port: u16) -> u8 {
-    let val: u8;
-    core::arch::asm!(
-        "in al, dx",
-        out("al") val,
-        in("dx") port,
-        options(nomem, nostack, preserves_flags)
-    );
-    val
-}
 
 /// Tracks whether either Shift key is currently held.
 static SHIFT: AtomicBool = AtomicBool::new(false);
 /// Tracks whether either Ctrl key is currently held (scancode `0x1D`).
 static CTRL: AtomicBool = AtomicBool::new(false);
 
+// ── Decode queues ─────────────────────────────────────────────────────────────
+//
+// Filled exclusively by `feed` (called from mouse::pump, kernel thread);
+// drained by `try_next_key` / `try_sc` (also kernel thread).  A full queue
+// drops the *incoming* byte — the 8042 hardware buffer is similarly shallow,
+// so overflow behaviour is comparable to the old direct-read design.
+
+const KBD_QUEUE_CAP: usize = 16;
+
+/// Raw scancode queue — drained by [`try_sc`] (`env.read_char`).
+static mut RAW_Q: [u8; KBD_QUEUE_CAP] = [0; KBD_QUEUE_CAP];
+static mut RAW_QHEAD: usize = 0;
+static mut RAW_QLEN: usize = 0;
+
 /// A decoded key event from the PS/2 keyboard (or serial terminal).
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Key {
     /// A printable character.
     Char(char),
@@ -46,65 +57,90 @@ pub enum Key {
     Unknown,
 }
 
+/// Decoded-key queue — drained by [`try_next_key`] (shell editor, `read_line`).
+static mut KEY_Q: [Key; KBD_QUEUE_CAP] = [Key::Unknown; KBD_QUEUE_CAP];
+static mut KEY_QHEAD: usize = 0;
+static mut KEY_QLEN: usize = 0;
 
-/// Non-blocking: decode one scancode if the PS/2 buffer has data.
-/// Returns `None` if no data is ready.
-/// Key-release and shift-key events update state and return `None`.
-pub fn try_next_key() -> Option<Key> {
-    if unsafe { inb(STATUS_PORT) } & 0x01 == 0 {
-        return None;
+/// Feed one raw PS/2 byte (set-1 scancode) into the keyboard decode path.
+///
+/// Called by [`crate::drivers::mouse::pump`] for every byte it attributes to
+/// the keyboard.  Updates Shift/Ctrl state, drops key-release and
+/// modifier-only events, and enqueues the byte twice: raw (for [`try_sc`])
+/// and decoded (for [`try_next_key`]).
+pub fn feed(sc: u8) {
+    unsafe {
+        // Modifier state — same rules as the old direct-read implementation.
+        match sc {
+            0x2A | 0x36 => { SHIFT.store(true,  Ordering::Relaxed); return; }
+            0xAA | 0xB6 => { SHIFT.store(false, Ordering::Relaxed); return; }
+            0x1D      => { CTRL.store(true,  Ordering::Relaxed); return; }
+            0x9D      => { CTRL.store(false, Ordering::Relaxed); return; }
+            _ => {}
+        }
+        if sc & 0x80 != 0 { return; } // key-release
+
+        // Raw queue (drained by try_sc).
+        if RAW_QLEN < KBD_QUEUE_CAP {
+            RAW_Q[(RAW_QHEAD + RAW_QLEN) % KBD_QUEUE_CAP] = sc;
+            RAW_QLEN += 1;
+        }
+
+        // Decoded queue (drained by try_next_key).
+        let shift = SHIFT.load(Ordering::Relaxed);
+        let ctrl  = CTRL.load(Ordering::Relaxed);
+        let key = match sc {
+            0x0E => Key::Backspace,
+            0x1C => Key::Enter,
+            0x2E if ctrl => Key::CtrlC,
+            0x4B => Key::ArrowLeft,
+            0x4D => Key::ArrowRight,
+            0x48 => Key::ArrowUp,
+            0x50 => Key::ArrowDown,
+            0x53 => Key::Delete,
+            0x47 => Key::Home,
+            0x4F => Key::End,
+            0x0F => Key::Tab,
+            _ => match scancode_to_char(sc, shift) {
+                Some(c) => Key::Char(c),
+                None    => Key::Unknown,
+            },
+        };
+        if KEY_QLEN < KBD_QUEUE_CAP {
+            KEY_Q[(KEY_QHEAD + KEY_QLEN) % KBD_QUEUE_CAP] = key;
+            KEY_QLEN += 1;
+        }
     }
-    let sc = unsafe { inb(DATA_PORT) };
-
-    match sc {
-        0x2A | 0x36 => { SHIFT.store(true,  Ordering::Relaxed); return None; }
-        0xAA | 0xB6 => { SHIFT.store(false, Ordering::Relaxed); return None; }
-        0x1D      => { CTRL.store(true,  Ordering::Relaxed); return None; }
-        0x9D      => { CTRL.store(false, Ordering::Relaxed); return None; }
-        _ => {}
-    }
-    if sc & 0x80 != 0 { return None; } // key-release
-
-    let shift = SHIFT.load(Ordering::Relaxed);
-    let ctrl  = CTRL.load(Ordering::Relaxed);
-    Some(match sc {
-        0x0E => Key::Backspace,
-        0x1C => Key::Enter,
-        0x2E if ctrl => Key::CtrlC,
-        0x4B => Key::ArrowLeft,
-        0x4D => Key::ArrowRight,
-        0x48 => Key::ArrowUp,
-        0x50 => Key::ArrowDown,
-        0x53 => Key::Delete,
-        0x47 => Key::Home,
-        0x4F => Key::End,
-        0x0F => Key::Tab,
-        _ => match scancode_to_char(sc, shift) {
-            Some(c) => Key::Char(c),
-            None    => Key::Unknown,
-        },
-    })
 }
 
-/// Non-blocking: read the raw PS/2 scancode byte if the controller output
-/// buffer has data; `None` if no data is ready.  Shift press/release and
-/// key-release events update state and return `None`.  Used by `env.read_char`.
+/// Non-blocking: pop the next decoded key event.  Returns `None` if the queue
+/// is empty.  Key-release and modifier events are dropped by [`feed`].
+pub fn try_next_key() -> Option<Key> {
+    unsafe {
+        if KEY_QLEN == 0 { return None; }
+        let k = KEY_Q[KEY_QHEAD];
+        KEY_QHEAD = (KEY_QHEAD + 1) % KBD_QUEUE_CAP;
+        KEY_QLEN -= 1;
+        Some(k)
+    }
+}
+
+/// Non-blocking: pop the next raw scancode.  Returns `None` if the queue is
+/// empty.  Used by `env.read_char`.  Shift/Ctrl state is updated by [`feed`],
+/// not here.
+///
+/// Note: unlike the old direct-read version, modifier *press* scancodes
+/// (`0x1D` Ctrl) are state-only and never surface as raw bytes — the old
+/// `try_next_key`/`try_sc` pair disagreed about `0x1D`; `feed` unifies on the
+/// `try_next_key` semantics (state update, no event).
 pub fn try_sc() -> Option<u8> {
-
-    // Status bit 0 = output buffer full = data ready.
-    if unsafe { inb(STATUS_PORT) } & 0x01 == 0 {
-        return None;
+    unsafe {
+        if RAW_QLEN == 0 { return None; }
+        let sc = RAW_Q[RAW_QHEAD];
+        RAW_QHEAD = (RAW_QHEAD + 1) % KBD_QUEUE_CAP;
+        RAW_QLEN -= 1;
+        Some(sc)
     }
-    let sc = unsafe { inb(DATA_PORT) };
-
-    match sc {
-        0x2A | 0x36 => { SHIFT.store(true,  Ordering::Relaxed); return None; }
-        0xAA | 0xB6 => { SHIFT.store(false, Ordering::Relaxed); return None; }
-        _ => {}
-    }
-    if sc & 0x80 != 0 { return None; } // key-release
-    return  Some(sc);
-
 }
 
 /// Map a scancode (set 1, make code only) to a Unicode character.

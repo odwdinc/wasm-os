@@ -19,6 +19,8 @@ pub fn run() {
     crate::println!("  task-run <name>    spawn a module as a task");
     crate::println!("  task-kill <id>     kill a task by ID (alias: kill)");
     crate::println!("  tasks              list all tasks");
+    crate::println!("  mouse              mouse cursor state;");
+    crate::println!("                     mouse <dx> <dy> <btn> injects a packet");
     crate::println!();
     crate::println!("Tip: Ctrl-C kills the running task (works even if it hangs).");
     crate::println!("     Ctrl-A X quits QEMU itself.");

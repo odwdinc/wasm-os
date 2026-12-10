@@ -127,6 +127,45 @@ extern "C" {
 }
 
 // ---------------------------------------------------------------------------
+// PS/2 mouse ISR (IRQ12 → vector 0x2C, i8042 aux)
+// ---------------------------------------------------------------------------
+//
+// Attribution only: the byte payload stays in the 8042 output buffer for
+// `mouse::pump()` to poll.  The ISR acks the cascaded PIC (slave first, then
+// master) and flags that a mouse packet is in flight, so pump() can tell
+// mouse bytes from keyboard bytes sharing the same 0x60 buffer.  Same
+// register-save contract as the other stubs.
+
+global_asm!(
+    ".global mouse_isr_stub",
+    "mouse_isr_stub:",
+    "push rax",
+    "push rcx",
+    "push rdx",
+    "push rsi",
+    "push rdi",
+    "push r8",
+    "push r9",
+    "push r10",
+    "push r11",
+    "call mouse_irq",
+    "pop r11",
+    "pop r10",
+    "pop r9",
+    "pop r8",
+    "pop rdi",
+    "pop rsi",
+    "pop rdx",
+    "pop rcx",
+    "pop rax",
+    "iretq",
+);
+
+extern "C" {
+    pub fn mouse_isr_stub();
+}
+
+// ---------------------------------------------------------------------------
 // CPU exception stubs (vectors 0–19)
 // ---------------------------------------------------------------------------
 //

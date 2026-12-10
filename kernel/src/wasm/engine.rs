@@ -602,6 +602,11 @@ fn host_read_char(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Resul
     if *vsp >= STACK_DEPTH { return Err(InterpError::StackOverflow); }
     use crate::drivers::keyboard::{try_sc};
 
+    // Pump the i8042 (sole reader of 0x60) so polling tasks see keys at
+    // full immediacy — a task that polls without yielding is otherwise only
+    // serviced between watchdog quanta.  Idle cost: one status-port read.
+    crate::drivers::mouse::pump();
+
     let code: i32 = if let Some(k) = try_sc() {
         k.into()
     } else {
@@ -635,6 +640,10 @@ fn host_read_line(vstack: &mut [i64], vsp: &mut usize, mem: &mut [u8]) -> Result
     use crate::drivers::keyboard::{try_next_key, Key};
     let mut len = 0usize;
     loop {
+        // Spin loop inside a task fiber: pump the i8042 here (the scheduler's
+        // periodic pump doesn't run while this task owns the CPU) so PS/2
+        // keys keep flowing into the keyboard queues.
+        crate::drivers::mouse::pump();
         if let Some(key) = try_next_key(){
             match key {
                 Key::Enter => {
@@ -860,6 +869,21 @@ fn host_fb_set_pixel(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Re
 
 /// `fb_present()` — present the framebuffer (no-op on this single-buffered display).
 fn host_fb_present(_vstack: &mut [i64], _vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
+    Ok(())
+}
+
+/// `mouse_state() → i64` — packed PS/2 cursor state (WM epic, Sprint 0):
+/// bits 0–15 = x, bits 16–31 = y (absolute framebuffer pixels, clamped to
+/// the screen), bits 32–34 = button mask (bit0 left, bit1 right, bit2
+/// middle).  Updated by the scheduler's `mouse::pump()` every iteration.
+fn host_mouse_state(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
+    if *vsp >= STACK_DEPTH { return Err(InterpError::StackOverflow); }
+    let (x, y, buttons, _packets) = crate::drivers::mouse::state();
+    let packed = (x as u32 as i64)
+        | ((y as u32 as i64) << 16)
+        | ((buttons as i64) << 32);
+    vstack[*vsp] = packed;
+    *vsp += 1;
     Ok(())
 }
 
@@ -1210,6 +1234,7 @@ pub fn init_host_fns() {
     register_host("env", "fb_blit",      host_fb_blit);
     register_host("env", "fb_blit_us",      host_fb_blit_us);
     register_host("env", "fb_blit_calls",   host_fb_blit_calls);
+    register_host("env", "mouse_state",  host_mouse_state);
 
     register_host("net", "listen",      host_net_listen);
     register_host("net", "connect",     host_net_connect);

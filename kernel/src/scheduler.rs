@@ -37,6 +37,13 @@ pub fn run() -> ! {
         // ── Network receive pump ──────────────────────────────────────────────
         crate::drivers::netstack::with_network(|s| { s.poll(); });
 
+        // ── PS/2 input pump ───────────────────────────────────────────────────
+        // Sole reader of the i8042 output buffer (0x60): IRQ12-attributed
+        // mouse bytes go to the mouse driver, everything else to the keyboard
+        // decode queues.  Runs before the shell's turn so keys typed since the
+        // last iteration are already queued (see drivers::mouse).
+        crate::drivers::mouse::pump();
+
         // ── Shell turn ────────────────────────────────────────────────────────
         let _had_input = crate::shell::input::poll_once(&mut shell);
 

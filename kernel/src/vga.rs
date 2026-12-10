@@ -656,6 +656,15 @@ pub fn clear_screen() {
     }
 }
 
+/// Framebuffer dimensions in pixels.  Returns `(0, 0)` if not initialised.
+pub fn dims() -> (i32, i32) {
+    if let Some(w) = WRITER.lock().as_ref() {
+        (w.info.width as i32, w.info.height as i32)
+    } else {
+        (0, 0)
+    }
+}
+
 /// Blit a packed pixel buffer to the top-left of the framebuffer.
 ///
 /// `buf` contains `width * height` little-endian u32 pixels, each packed as
