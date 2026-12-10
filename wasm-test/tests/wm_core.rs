@@ -464,13 +464,13 @@ fn menu_bar_hit_rects() {
 #[test]
 fn menu_dropdown_geometry() {
     let f = dropdown_rect(BAR_FILE);
-    assert_eq!(f, Rect::new(32, MENUBAR_H, 12 * 8 + 16, 2 * 16 + 16)); // "Close Window"
+    assert_eq!(f, Rect::new(32, MENUBAR_H, 12 * 8 + 16, 3 * 16 + 16)); // "Close Window" widest; 3 rows
     let e = dropdown_rect(BAR_EDIT);
     assert_eq!(e, Rect::new(112, MENUBAR_H, 5 * 8 + 16, 3 * 16 + 16));
     let a = dropdown_rect(BAR_APPLE);
     assert_eq!(a, Rect::new(0, MENUBAR_H, 13 * 8 + 16, 1 * 16 + 16));
     assert_eq!(drop_row_rect(BAR_FILE, 0), Some(Rect::new(32, MENUBAR_H + 8, 112, 16)));
-    assert_eq!(drop_row_rect(BAR_FILE, 2), None);
+    assert_eq!(drop_row_rect(BAR_FILE, 3), None); // 3 rows: 0,1,2 valid
 }
 
 #[test]
@@ -498,7 +498,9 @@ fn menu_hover_rows_and_padding() {
     assert_eq!(s.hover_item, 0);
     s.move_to(d.x + 20, d.y + 8 + 16 + 4); // row 1
     assert_eq!(s.hover_item, 1);
-    s.move_to(d.x + 20, d.y + 8 + 32 + 4); // bottom padding
+    s.move_to(d.x + 20, d.y + 8 + 32 + 4); // row 2 (Test Alert)
+    assert_eq!(s.hover_item, 2);
+    s.move_to(d.x + 20, d.y + 8 + 48 + 4); // bottom padding
     assert_eq!(s.hover_item, MENU_NONE);
     s.move_to(900, 600); // desktop
     assert_eq!(s.hover_item, MENU_NONE);
@@ -574,4 +576,107 @@ fn menu_disabled_items_are_no_ops() {
         assert_eq!(s.open_menu, BAR_EDIT, "row {row} must stay open");
         assert_eq!(s.window_count(), 2); // Cut/Copy/Paste actions never fired
     }
+}
+
+// ── Sprint 5: modal alerts ───────────────────────────────────────────────────
+
+#[test]
+fn alert_geometry_and_buttons() {
+    // Centered on a 1280×720 screen.
+    let r = alert_rect(1280, 720);
+    assert_eq!(r, Rect::new((1280 - ALERT_W) / 2, (720 - ALERT_H) / 2, ALERT_W, ALERT_H));
+    // Info: one button, centered along the bottom edge.
+    let (b1, n1) = alert_button_rects(AlertKind::Info, r);
+    assert_eq!(n1, 1);
+    assert!(r.contains(b1[0].x, b1[0].y), "OK button inside panel");
+    assert!(r.contains(b1[0].right() - 1, b1[0].bottom() - 1));
+    // Confirm: two buttons, laid out left→right with the standard gap.
+    let (b2, n2) = alert_button_rects(AlertKind::Confirm, r);
+    assert_eq!(n2, 2);
+    assert_eq!(b2[1].x - b2[0].x, ALERT_BTN_W + ALERT_BTN_GAP);
+    assert_eq!(b2[0].y, b2[1].y);
+    assert!(r.contains(b2[0].x, b2[0].y) && r.contains(b2[1].right() - 1, b2[1].bottom() - 1));
+    // The button group is horizontally centered in the panel.
+    let left_pad = b2[0].x - r.x;
+    let right_pad = r.right() - b2[1].right();
+    assert_eq!(left_pad, right_pad);
+}
+
+#[test]
+fn alert_blocks_windows_and_menus() {
+    let mut s = WmState::new(1280, 720);
+    s.layout(Layout::Selftest); // win1 (100,100), win2 front
+    let before = s.windows[0].unwrap().rect();
+    let z = s.windows[0].unwrap().z;
+    s.open_alert(AlertKind::Confirm);
+    assert!(s.alert.is_some());
+    // Press "on" win1's title bar (outside the alert) → ignored, no drag.
+    s.press(150, 110);
+    s.move_to(300, 300);
+    assert_eq!(s.windows[0].unwrap().rect(), before);
+    assert_eq!(s.windows[0].unwrap().z, z);
+    // The menu bar cannot open a dropdown while the alert is up.
+    s.press(60, 12);
+    assert_eq!(s.open_menu, MENU_NONE);
+    s.press(150, 12);
+    assert_eq!(s.open_menu, MENU_NONE);
+    // Alert survives all of the above.
+    assert!(s.alert.is_some());
+    // release() is a no-op while modal (never clears a drag — there is none).
+    s.release();
+    assert!(s.alert.is_some());
+}
+
+#[test]
+fn alert_button_dismiss_and_result() {
+    let mut s = WmState::new(1280, 720);
+    s.open_alert(AlertKind::Confirm);
+    let a = s.alert.unwrap();
+    let (btns, _) = alert_button_rects(a.kind, a.rect);
+    // Press inside the panel but off both buttons → stays open, no result.
+    s.press(a.rect.x + 5, a.rect.y + 5);
+    assert!(s.alert.is_some());
+    assert_eq!(s.alert_result, ALERT_NONE);
+    // Press Cancel (button index 1) → dismiss, result = ALERT_CANCEL.
+    s.press(btns[1].x + 5, btns[1].y + 5);
+    assert!(s.alert.is_none());
+    assert_eq!(s.alert_result, ALERT_CANCEL);
+    // Only one alert at a time: opening Info then Confirm leaves Confirm.
+    s.open_alert(AlertKind::Info);
+    s.open_alert(AlertKind::Confirm);
+    assert_eq!(s.alert.unwrap().kind, AlertKind::Confirm);
+    // OK dismisses and records ALERT_OK.
+    let a = s.alert.unwrap();
+    let (btns, _) = alert_button_rects(a.kind, a.rect);
+    s.press(btns[0].x + 5, btns[0].y + 5);
+    assert!(s.alert.is_none());
+    assert_eq!(s.alert_result, ALERT_OK);
+}
+
+#[test]
+fn menu_alert_triggers() {
+    let mut s = WmState::new(1280, 720);
+    s.layout(Layout::Selftest);
+    // Apple ▸ About This WM → Info alert; opening it closes the menu.
+    s.press(10, 12);
+    assert_eq!(s.open_menu, BAR_APPLE);
+    let a = dropdown_rect(BAR_APPLE);
+    s.press(a.x + 20, a.y + DROP_PAD + 4); // row 0: About This WM
+    assert_eq!(s.open_menu, MENU_NONE);
+    assert_eq!(s.alert.map(|a| a.kind), Some(AlertKind::Info));
+    // Info has a single button; dismiss with it.
+    let (btns, n) = alert_button_rects(AlertKind::Info, s.alert.unwrap().rect);
+    assert_eq!(n, 1);
+    s.press(btns[0].x + 5, btns[0].y + 5);
+    assert_eq!(s.alert_result, ALERT_OK);
+    // File ▸ Test Alert (row 2) → Confirm alert.
+    s.press(60, 12);
+    let f = dropdown_rect(BAR_FILE);
+    s.press(f.x + 20, f.y + DROP_PAD + 2 * DROP_ROW_H + 4); // row 2: Test Alert
+    assert_eq!(s.alert.map(|a| a.kind), Some(AlertKind::Confirm));
+    // Dismiss via Cancel to exercise both branches end-to-end.
+    let (btns, n) = alert_button_rects(AlertKind::Confirm, s.alert.unwrap().rect);
+    assert_eq!(n, 2);
+    s.press(btns[1].x + 5, btns[1].y + 5);
+    assert_eq!(s.alert_result, ALERT_CANCEL);
 }

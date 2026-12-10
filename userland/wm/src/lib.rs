@@ -156,6 +156,75 @@ fn draw_menu(s: &WmState) {
     }
 }
 
+/// Open modal alert (Sprint 5): white panel + 1 px black border + a 2 px
+/// shadow offset down-right, centered message text, and one or two buttons
+/// along the bottom edge.  The default button (index 0, `OK`) renders
+/// inverted — black bg / white text — the System-1 "return" look; the
+/// secondary `Cancel` button is a plain white button with black text.
+fn draw_alert(s: &WmState) {
+    let a = match s.alert {
+        Some(a) => a,
+        None => return,
+    };
+    let r = a.rect;
+    unsafe {
+        // Shadow: offset down-right by [`wm_core::ALERT_SHADOW_PX`], dark.
+        // Drawn first so the panel covers everything except the offset edge.
+        let sh = wm_core::ALERT_SHADOW_PX;
+        fb_rect(r.x + sh, r.y + sh, r.w, r.h, ALERT_SHADOW as i32);
+        // Panel: 1 px border + white interior.
+        fb_rect(r.x, r.y, r.w, r.h, draw::WIN_LINE as i32);
+        fb_rect(r.x + 1, r.y + 1, r.w - 2, r.h - 2, draw::WIN_BG as i32);
+
+        // Message lines, centered horizontally.  Each kind carries its own
+        // static text; scale 1 (8 px) glyphs, spaced down from the top.
+        let (lines, n) = alert_lines(a.kind);
+        let mut y = r.y + 16;
+        for i in 0..n {
+            let ln = lines[i];
+            let tx = r.x + (r.w - ln.len() as i32 * 8) / 2;
+            fb_text(tx, y, ln.as_ptr() as i32, ln.len() as i32, draw::WIN_FG as i32, draw::WIN_BG as i32, 1);
+            y += 16;
+        }
+
+        // Buttons along the bottom edge; index 0 inverted (default).
+        for i in 0..a.n_buttons as usize {
+            let b = a.buttons[i];
+            let label: &[u8] = if i == 0 { b"OK" } else { b"Cancel" };
+            let (bg, fg) = if i == 0 {
+                (HI_BG, HI_FG)
+            } else {
+                (draw::WIN_BG, draw::WIN_FG)
+            };
+            // 1 px border, then fill interior with bg.
+            fb_rect(b.x, b.y, b.w, b.h, draw::WIN_LINE as i32);
+            fb_rect(b.x + 1, b.y + 1, b.w - 2, b.h - 2, bg as i32);
+            let tx = b.x + (b.w - label.len() as i32 * 8) / 2;
+            let ty = b.y + (b.h - 8) / 2;
+            fb_text(tx, ty, label.as_ptr() as i32, label.len() as i32, fg as i32, bg as i32, 1);
+        }
+    }
+}
+
+/// Alert shadow color — near-black, reads as a drop shadow on gray desktop.
+const ALERT_SHADOW: u32 = 0x22_22_22;
+
+/// Message lines for an alert kind, returned as a static slice plus count.
+/// Centered by the caller; kept in one place so selftest and draw agree.
+fn alert_lines(kind: wm_core::AlertKind) -> (&'static [&'static [u8]], usize) {
+    match kind {
+        wm_core::AlertKind::Info => (
+            &[
+                b"About This WM" as &[u8],
+                b"Sprint 5 complete" as &[u8],
+                b"drag / resize / zoom" as &[u8],
+            ],
+            3,
+        ),
+        wm_core::AlertKind::Confirm => (&[b"Test Alert" as &[u8]], 1),
+    }
+}
+
 /// Restore whatever was underneath a dirty rect: gray desktop below the menu
 /// bar, and the menu-bar strip (idempotent full redraw) if the rect touches it.
 /// Windows are repainted wholesale afterwards by [`paint_windows`], so this
@@ -188,12 +257,14 @@ fn paint_windows(s: &WmState) {
 }
 
 /// Full deterministic repaint: desktop, menu bar, windows, open dropdown,
-/// cursor.
+/// open alert, cursor.  The alert sits above windows and menus (top of the
+/// z-order), the cursor above everything.
 fn paint_all(s: &WmState) {
     draw_desktop(s.screen_w, s.screen_h);
     draw_menubar(s.screen_w);
     paint_windows(s);
     draw_menu(s);
+    draw_alert(s);
     draw_cursor(&s.cursor);
 }
 
@@ -397,6 +468,68 @@ fn selftest(w: i32, h: i32) {
     check(s.open_menu == MENU_NONE, b"bar toggle close");
     s.release();
 
+    // Sprint 5 — alerts: File ▸ Test Alert opens a modal Confirm; input
+    // underneath is dropped; golden pixels; OK dismisses.  Apple ▸ About
+    // opens the single-button Info alert.
+    s.press(60, 12); // File
+    let dr = dropdown_rect(wm_core::BAR_FILE);
+    s.press(
+        dr.x + 20,
+        dr.y + wm_core::DROP_PAD + 2 * wm_core::DROP_ROW_H + 4,
+    ); // row 2: Test Alert
+    check(
+        s.alert.map_or(false, |a| a.kind == wm_core::AlertKind::Confirm),
+        b"test alert open",
+    );
+    check(s.open_menu == MENU_NONE, b"menu closes under alert");
+    let ar = s.alert.unwrap().rect;
+    let (btns, nbtn) = wm_core::alert_button_rects(wm_core::AlertKind::Confirm, ar);
+    check(nbtn == 2, b"confirm has 2 buttons");
+    // Modal: press + motion "on" win1 underneath must not drag or raise it.
+    let before = s.windows[0].unwrap().rect();
+    let z = s.windows[0].unwrap().z;
+    s.press(150, 95); // over win1's title bar (100, 80, 96, 220)
+    s.move_to(400, 400);
+    check(s.windows[0].unwrap().rect() == before, b"alert blocks drag");
+    check(s.windows[0].unwrap().z == z, b"alert blocks raise");
+    // The menu bar is blocked too.
+    s.press(60, 12);
+    check(s.open_menu == MENU_NONE, b"alert blocks menus");
+    // Paint with the alert open: border, panel, inverted OK, plain Cancel.
+    paint_all(&mut s);
+    unsafe {
+        check(fb_pixel(ar.x, ar.y) == draw::WIN_LINE as i32, b"alert border pixel");
+        check(
+            fb_pixel(ar.x + 40, ar.y + 40) == draw::WIN_BG as i32,
+            b"alert panel pixel",
+        );
+        check(fb_pixel(btns[0].x + 4, btns[0].y + 4) == HI_BG as i32, b"OK inverted");
+        check(
+            fb_pixel(btns[1].right() - 5, btns[1].bottom() - 5) == draw::WIN_BG as i32,
+            b"Cancel plain",
+        );
+    }
+    // Dismiss with OK.
+    s.press(btns[0].x + 10, btns[0].y + 10);
+    check(s.alert.is_none(), b"alert dismissed");
+    check(s.alert_result == wm_core::ALERT_OK, b"ok result");
+    // Apple ▸ About This WM → Info alert, one button, dismisses with OK.
+    s.press(10, 12);
+    let ap = dropdown_rect(wm_core::BAR_APPLE);
+    s.press(ap.x + 20, ap.y + wm_core::DROP_PAD + 4); // row 0: About This WM
+    check(
+        s.alert.map_or(false, |a| a.kind == wm_core::AlertKind::Info),
+        b"about alert open",
+    );
+    check(s.open_menu == MENU_NONE, b"apple menu closes under alert");
+    let (btns1, n1) =
+        wm_core::alert_button_rects(wm_core::AlertKind::Info, s.alert.unwrap().rect);
+    check(n1 == 1, b"info has 1 button");
+    s.press(btns1[0].x + 10, btns1[0].y + 10);
+    check(s.alert.is_none(), b"info dismissed");
+    check(s.alert_result == wm_core::ALERT_OK, b"info ok result");
+    s.release();
+
     // Golden pixels after a full repaint.  Final geometry: win1 at
     // (100, 80, 96, 220) — right 196, bottom 300.
     paint_all(&mut s);
@@ -482,6 +615,7 @@ pub extern "C" fn main() {
             state.dirty.clear();
             paint_windows(&state);
             draw_menu(&state);
+            draw_alert(&state);
             draw_cursor(&state.cursor);
         }
 

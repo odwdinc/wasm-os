@@ -74,16 +74,17 @@ pub const BAR_ITEMS: [BarItem; 3] = [
     BarItem { id: BAR_EDIT, x: 112, w: 80, label: b"Edit", glyph: false },
 ];
 
-/// What a dropdown item does when clicked.  `About` is a placeholder until
-/// Sprint 5 wires the info alert.
+/// What a dropdown item does when clicked.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MenuAction {
     /// Spawn a cascaded window.
     NewWindow,
     /// Close the frontmost window.
     CloseWindow,
-    /// Apple menu placeholder — inert until Sprint 5.
+    /// Apple ▸ About This WM — opens the info alert (Sprint 5).
     About,
+    /// File ▸ Test Alert — opens the OK/Cancel confirm alert (Sprint 5).
+    AlertTest,
 }
 
 /// One dropdown entry.
@@ -96,6 +97,80 @@ pub struct MenuItem {
     pub enabled: bool,
 }
 
+// ── Alert model (Sprint 5) ───────────────────────────────────────────────────
+
+/// Alert panel size — fixed for the milestone, centered on screen.
+pub const ALERT_W: i32 = 320;
+pub const ALERT_H: i32 = 120;
+/// Button metrics: width/height, gap between buttons, margin from the
+/// panel's bottom edge.
+pub const ALERT_BTN_W: i32 = 80;
+pub const ALERT_BTN_H: i32 = 20;
+pub const ALERT_BTN_GAP: i32 = 8;
+pub const ALERT_BTN_BOTTOM: i32 = 12;
+/// Drop-shadow offset (down-right).  The shadow overhangs the panel by this
+/// many pixels, so every damage rect for an alert must be expanded by it or
+/// the shadow edge lingers on screen after the alert is dismissed.
+pub const ALERT_SHADOW_PX: i32 = 2;
+
+/// The alert's full visual footprint (panel + shadow overhang) — the rect to
+/// add to the dirty set so a dismiss repaints everything the alert touched.
+pub fn alert_footprint(r: Rect) -> Rect {
+    Rect::new(r.x, r.y, r.w + ALERT_SHADOW_PX, r.h + ALERT_SHADOW_PX)
+}
+
+/// Alert flavors: `Info` has a single OK button; `Confirm` has OK + Cancel.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AlertKind {
+    Info,
+    Confirm,
+}
+
+/// Button indices (also the recorded result: 1 = OK, 2 = Cancel).
+pub const ALERT_NONE: u32 = 0;
+pub const ALERT_OK: u32 = 1;
+pub const ALERT_CANCEL: u32 = 2;
+
+/// An open alert: flavor, centered panel rect, and its button hit rects
+/// (computed once on open so draw and hit-testing agree).
+#[derive(Clone, Copy, Debug)]
+pub struct Alert {
+    pub kind: AlertKind,
+    pub rect: Rect,
+    pub buttons: [Rect; 2],
+    pub n_buttons: u32,
+}
+
+/// The centered alert panel for a screen.
+pub fn alert_rect(screen_w: i32, screen_h: i32) -> Rect {
+    Rect::new(
+        (screen_w - ALERT_W) / 2,
+        (screen_h - ALERT_H) / 2,
+        ALERT_W,
+        ALERT_H,
+    )
+}
+
+/// Button hit rects for a kind inside panel `r`, centered as a group along
+/// the panel's bottom edge.  Returns the rects (unused slots empty) and the
+/// button count.
+pub fn alert_button_rects(kind: AlertKind, r: Rect) -> ([Rect; 2], u32) {
+    let n = if kind == AlertKind::Confirm { 2 } else { 1 };
+    let total = n as i32 * ALERT_BTN_W + (n as i32 - 1) * ALERT_BTN_GAP;
+    let start = r.x + (r.w - total) / 2;
+    let y = r.y + r.h - ALERT_BTN_BOTTOM - ALERT_BTN_H;
+    let mut btns = [Rect::new(0, 0, 0, 0); 2];
+    for i in 0..n {
+        btns[i] = Rect::new(
+            start + i as i32 * (ALERT_BTN_W + ALERT_BTN_GAP),
+            y,
+            ALERT_BTN_W,
+            ALERT_BTN_H,
+        );
+    }
+    (btns, n as u32)
+}
+
 /// The dropdown contents of a menu-bar item.
 pub fn menu_items(menu: u32) -> &'static [MenuItem] {
     match menu {
@@ -103,6 +178,7 @@ pub fn menu_items(menu: u32) -> &'static [MenuItem] {
         BAR_FILE => &[
             MenuItem { action: MenuAction::NewWindow, label: b"New Window", enabled: true },
             MenuItem { action: MenuAction::CloseWindow, label: b"Close Window", enabled: true },
+            MenuItem { action: MenuAction::AlertTest, label: b"Test Alert", enabled: true },
         ],
         BAR_EDIT => &[
             MenuItem { action: MenuAction::CloseWindow, label: b"Cut", enabled: false },
@@ -444,6 +520,12 @@ pub struct WmState {
     pub open_menu: u32,
     /// Hovered dropdown item index (highlight), or [`MENU_NONE`].
     pub hover_item: u32,
+    /// The open modal alert, if any (Sprint 5).  Only one at a time; while
+    /// `Some`, all input except its buttons is ignored.
+    pub alert: Option<Alert>,
+    /// Result of the last dismissed alert: [`ALERT_NONE`], [`ALERT_OK`] or
+    /// [`ALERT_CANCEL`].
+    pub alert_result: u32,
 }
 
 impl WmState {
@@ -468,6 +550,8 @@ impl WmState {
             resize_edges: 0,
             open_menu: MENU_NONE,
             hover_item: MENU_NONE,
+            alert: None,
+            alert_result: ALERT_NONE,
         }
     }
 
@@ -708,16 +792,59 @@ impl WmState {
                     self.close(i);
                 }
             }
-            MenuAction::About => {} // wired in Sprint 5 (info alert)
+            MenuAction::About => self.open_alert(AlertKind::Info),
+            MenuAction::AlertTest => self.open_alert(AlertKind::Confirm),
         }
     }
 
-    /// Left-button press at `(x, y)`: with a menu open the menu captures
-    /// input; otherwise the menu bar opens dropdowns, and window regions
-    /// close-box closes, zoom box raises + toggles maximize, an edge resize
-    /// zone raises + grabs for resizing, the title bar raises + grabs for
-    /// dragging, content raises.
+    /// Open a modal alert of the given kind, centered on the screen (Sprint
+    /// 5).  Only one alert exists at a time — opening a second replaces the
+    /// first.  Closes any open menu: a dropdown under an alert must not
+    /// survive the modal.
+    pub fn open_alert(&mut self, kind: AlertKind) {
+        self.close_menu();
+        let r = alert_rect(self.screen_w, self.screen_h);
+        let (buttons, n_buttons) = alert_button_rects(kind, r);
+        self.alert = Some(Alert {
+            kind,
+            rect: r,
+            buttons,
+            n_buttons,
+        });
+        self.alert_result = ALERT_NONE;
+        self.dirty.add(alert_footprint(r));
+    }
+
+    /// Index of the alert button under `(x, y)`, or `None` if no button
+    /// (alert closed or point outside all buttons).
+    pub fn alert_button_at(&self, x: i32, y: i32) -> Option<u32> {
+        let a = self.alert.as_ref()?;
+        for i in 0..a.n_buttons as usize {
+            if a.buttons[i].contains(x, y) {
+                return Some(i as u32);
+            }
+        }
+        None
+    }
+
+    /// Left-button press at `(x, y)`: an open alert captures *all* input —
+    /// a button hit records the result ([`ALERT_OK`]/[`ALERT_CANCEL`]) and
+    /// dismisses, anything else is ignored (modal blocking, Sprint 5).
+    /// Otherwise, with a menu open the menu captures input; else the menu bar
+    /// opens dropdowns, and window regions close-box closes, zoom box raises +
+    /// toggles maximize, an edge resize zone raises + grabs for resizing, the
+    /// title bar raises + grabs for dragging, content raises.
     pub fn press(&mut self, x: i32, y: i32) {
+        if self.alert.is_some() {
+            if let Some(i) = self.alert_button_at(x, y) {
+                self.alert_result = i + 1; // 0-based button → 1=OK, 2=Cancel
+                if let Some(a) = self.alert {
+                    self.dirty.add(alert_footprint(a.rect));
+                    self.alert = None;
+                }
+            }
+            return;
+        }
         if self.open_menu != MENU_NONE {
             self.menu_press(x, y);
             return;
@@ -755,11 +882,15 @@ impl WmState {
         }
     }
 
-    /// Cursor motion: with a menu open the menu captures input — motion only
-    /// updates the hover highlight, windows never move.  Otherwise motion
-    /// dispatches to [`WmState::drag_to`] (move) or [`WmState::resize_to`]
-    /// depending on what the last press grabbed.
+    /// Cursor motion: an open alert blocks all motion (modal, Sprint 5);
+    /// with a menu open the menu captures input — motion only updates the
+    /// hover highlight, windows never move.  Otherwise motion dispatches to
+    /// [`WmState::drag_to`] (move) or [`WmState::resize_to`] depending on what
+    /// the last press grabbed.
     pub fn move_to(&mut self, x: i32, y: i32) {
+        if self.alert.is_some() {
+            return;
+        }
         if self.open_menu != MENU_NONE {
             let new = self.row_hit(self.open_menu, x, y).unwrap_or(MENU_NONE);
             if new != self.hover_item {
@@ -886,8 +1017,12 @@ impl WmState {
     /// menu system* cancels the open dropdown (press-open-then-release-
     /// elsewhere is the System-1 cancel gesture); releasing inside the
     /// dropdown — or back on the bar, which is the click-to-open gesture —
-    /// keeps it open.
+    /// keeps it open.  While an alert is open the alert swallows input, so
+    /// release is a no-op (modal blocking, Sprint 5).
     pub fn release(&mut self) {
+        if self.alert.is_some() {
+            return;
+        }
         self.drag_id = NO_DRAG;
         self.resize_id = NO_DRAG;
         self.resize_edges = 0;
