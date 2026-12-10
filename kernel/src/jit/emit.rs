@@ -593,9 +593,8 @@ impl<'a> CodeBuf<'a> {
         self.emit_u8(0x00 | (dst.enc() << 3) | Reg::Rax.enc()); // ModRM mod=0, dst, [rax]
     }
 
-    /// Emit a 64-bit absolute store: `mov [imm64], src` via scratch RAX.
-    /// Emits: `push rax; mov rax, addr; mov [rax], src; pop rax`  (clobbers nothing if src≠rax)
-    /// For Sprint 4 use only (simple, not optimized).
+    /// Emit a 64-bit absolute store: `mov [addr], src` via scratch R11.
+    /// Emits: `mov r11, addr; mov [r11], src` (clobbers R11).
     pub fn emit_store_abs64_via_rax(&mut self, addr: u64, src: Reg) {
         // Use R11 as scratch (caller-saved)
         self.emit_mov_ri64(Reg::R11, addr);
@@ -630,17 +629,8 @@ impl<'a> CodeBuf<'a> {
     ///   push r14
     ///   push r15
     ///   sub  rsp, 8        ; padding → 16-byte stack alignment
+    ///   xor  rax, rax      ; initialize return value to 0
     /// ```
-    // pub fn emit_prologue(&mut self) {
-    //     self.emit_push(Reg::Rbp);
-    //     self.emit_mov_rr(Reg::Rbp, Reg::Rsp);
-    //     self.emit_push(Reg::Rbx);
-    //     self.emit_push(Reg::R12);
-    //     self.emit_push(Reg::R13);
-    //     self.emit_push(Reg::R14);
-    //     self.emit_push(Reg::R15);
-    //     self.emit_sub_rsp_i8(8);
-    // }
     pub fn emit_prologue(&mut self) {
         self.emit_push(Reg::Rbp);
         self.emit_mov_rr(Reg::Rbp, Reg::Rsp);

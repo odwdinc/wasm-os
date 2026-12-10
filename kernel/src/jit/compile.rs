@@ -1,4 +1,6 @@
-// jit/compile.rs — Sprint 4 JIT compiler: control flow + calls + comparisons.
+// jit/compile.rs — WASM→x86-64 JIT compiler: function bodies, control flow,
+// calls, and memory ops.  Functions using unsupported opcodes are not
+// compiled; the interpreter runs those as a per-function fallback.
 //
 // Calling convention (System V AMD64):
 //   RDI → R15 = linear memory base   (*mut u8)
@@ -32,7 +34,7 @@ use crate::wasm::interp::{read_i32_leb128, read_i64_leb128, HostFn, InterpError,
 use crate::wasm::opcode;
 use core::ptr::addr_of_mut;
 
-// ── Sprint 4 runtime statics ──────────────────────────────────────────────────
+// ── Runtime statics ───────────────────────────────────────────────────────────
 
 /// Marshalling stack for JIT → host calls.  Args are popped from the WASM x86
 /// stack into this buffer; the result (if any) is read from here after the call.
@@ -51,13 +53,17 @@ pub static mut JIT_EXITED: bool = false;
 pub static mut JIT_REJECT_OPS: [u32; 256] = [0u32; 256];
 /// Functions rejected because result_count > 1.
 pub static mut JIT_REJECT_MULTIRET: u32 = 0;
-/// Functions rejected because OP_CALL_INDIRECT was encountered.
+/// Rejection counter for OP_CALL_INDIRECT.  Not incremented: call_indirect
+/// is compiled and dispatched at runtime through `jit_call_indirect_dispatch`.
 pub static mut JIT_REJECT_CALL_INDIRECT: u32 = 0;
-/// Functions rejected because a direct callee was not yet JIT-compiled.
+/// Rejection counter for direct calls to not-yet-compiled callees.  Not
+/// incremented: forward calls compile — the call loads the callee from
+/// JIT_FN_TABLE at runtime, and an empty slot is diagnosed via
+/// `jit_null_slot_dbg`.
 pub static mut JIT_REJECT_FWD_CALL: u32 = 0;
 /// Functions rejected because n_params + n_declared_locals > MAX_LOCALS.
-/// Caller-side locals area is fixed at MAX_LOCALS slots; exceeding it would
-/// have caused the prologue's zero-init loop to scribble over the caller's
+/// The caller-side locals area is fixed at MAX_LOCALS slots; exceeding it
+/// would let the prologue's zero-init loop scribble over the caller's
 /// saved-regs / return-address slots.
 pub static mut JIT_REJECT_TOO_MANY_LOCALS: u32 = 0;
 
@@ -287,7 +293,6 @@ pub unsafe extern "C" fn jit_call_indirect_dispatch(
 pub unsafe extern "C" fn jit_memory_grow(delta: u64, mem_ptr: *mut u8) -> i64 {
     let delta = delta as u32;
     let old   = JIT_CURRENT_PAGES as u32;
-    // crate::println!("[jit_memory_grow] delta={} old={} max={}", delta, old, JIT_MAX_PAGES);
     if (old as u64).saturating_add(delta as u64) <= JIT_MAX_PAGES {
         let old_bytes = old as usize * 65536;
         let new_bytes = (old + delta) as usize * 65536;
@@ -295,7 +300,6 @@ pub unsafe extern "C" fn jit_memory_grow(delta: u64, mem_ptr: *mut u8) -> i64 {
         core::slice::from_raw_parts_mut(mem_ptr.add(old_bytes), new_bytes - old_bytes).fill(0);
         JIT_CURRENT_PAGES = (old + delta) as u64;
         JIT_MEM_LEN       = new_bytes;
-        // crate::println!("[jit_memory_grow] grew to {} pages ({}B)", JIT_CURRENT_PAGES, JIT_MEM_LEN);
         old as i64
     } else {
         crate::println!("[jit_memory_grow] FAIL: {} + {} > max {}", old, delta, JIT_MAX_PAGES);
@@ -436,13 +440,13 @@ pub static mut JIT_NULL_SLOT_COUNT: u64 = 0;
 ///
 /// Used to answer "does this function return early, or return a wrong value?"
 /// without guessing — the trace prints RSP at entry and RAX/RSP at exit.
-pub static mut JIT_TRACE_FN: u32 = u32::MAX; // disabled — br_table fix confirmed
+pub static mut JIT_TRACE_FN: u32 = u32::MAX; // disabled
 
 /// When this holds a function's absolute index, `interp.rs` prints that
 /// function's WASM body bytes and signature before compiling it.  `u32::MAX`
 /// disables the dump.  Pair with `JIT_TRACE_FN` to relate emitted behaviour
 /// back to the source bytecode.
-pub static mut JIT_DUMP_FN: u32 = u32::MAX; // disabled — fn 58/84 verified; fn 53 dumped, see docs §4f
+pub static mut JIT_DUMP_FN: u32 = u32::MAX; // disabled
 
 /// Cap on trace lines.  The traced function is usually called in the inner
 /// loop, so uncapped printing would bury the run in serial output.
@@ -480,11 +484,10 @@ pub extern "C" fn jit_trace_ret(fn_idx: u64, rsp: u64, rax: u64) {
 
 /// Diagnostic: called from the JIT's out-of-bounds memory-access trap path.
 ///
-/// The trap path returns 0 without printing anything, which is
-/// indistinguishable from a callee that legitimately returns 0 — exactly the
-/// symptom under investigation.  This reports the failing effective address
-/// and the current linear-memory length so a spuriously-trapping load can be
-/// told apart from a genuinely out-of-range one.
+/// The trap path returns 0, which is indistinguishable from a callee that
+/// legitimately returns 0.  This prints the failing effective address and the
+/// current linear-memory length (first 20 occurrences) so a trapping load can
+/// be identified from the serial log.
 static mut JIT_OOB_TRACE_COUNT: u64 = 0;
 
 #[no_mangle]
@@ -907,18 +910,9 @@ pub fn jit_compile_body(
                 let callee = callee as usize;
                 if callee >= targets.len() { return false; }
                 let tgt = targets[callee];
-                // if tgt.fn_ptr == 0 && !tgt.is_host {
-                //     // Not yet JIT'd: allow if it's a self-recursive call (this
-                //     // function's own slot — JIT_FN_TABLE is populated after
-                //     // compilation completes so the runtime call will resolve).
-                //     // Reject anything else (callee not yet JIT compiled).
-                //     if callee != func_abs_idx {
-                //         unsafe { JIT_REJECT_FWD_CALL += 1; }
-                //         return false;
-                //     }
-                // }
 
-                // Just emit the call - it will load from JIT_FN_TABLE at runtime
+                // Emit the call; the callee pointer is loaded from
+                // JIT_FN_TABLE at runtime.
                 if tgt.is_host {
                     emit_host_call(buf, callee, tgt.n_params, tgt.n_results, tgt.fn_ptr);
                     // Check for yield/trap after host call.
@@ -1660,14 +1654,6 @@ pub fn jit_compile_body(
             // ── Memory loads ──────────────────────────────────────────────
 
             // i32.load / f32.load — 4 bytes, zero-extends to i64
-            // opcode::OP_I32_LOAD | opcode::OP_F32_LOAD => {
-            //     let offset = read_memarg!(body, ip);
-            //     buf.emit_pop(Reg::Rax);
-            //     emit_mem_bounds_and_ea(buf, offset, 4);
-            //     buf.emit_u8(0x8B); buf.emit_u8(0x00); // MOV EAX, [RAX]
-            //     buf.emit_push(Reg::Rax);
-            // }
-
             opcode::OP_I32_LOAD | opcode::OP_F32_LOAD => {
                 let offset = read_memarg!(body, ip);
                 buf.emit_pop(Reg::Rax);
@@ -1976,48 +1962,12 @@ pub fn jit_compile_body(
 
 /// Emit effective-address computation + bounds check for a memory access.
 ///
-/// On entry : RAX = WASM base address (i64, treated as u32).
+/// On entry : RAX = WASM base address, zero-extended to 64 bits by the caller.
 /// On exit  : RAX = absolute host pointer (R15 + ea).
 /// On fault : emits an early-return trap (function returns 0 immediately).
 ///
 /// `offset`      — static WASM memarg immediate (added to base addr).
 /// `access_size` — bytes accessed (1, 2, 4, or 8); must be ≤ 8.
-// fn emit_mem_bounds_and_ea(buf: &mut CodeBuf, offset: u32, access_size: u32) {
-//     // 1. Zero-extend to 64 bits (WASM addresses are u32).
-//     buf.emit_u8(0x89); buf.emit_u8(0xC0); // MOV EAX, EAX  (clears upper 32 bits)
-
-//     // 2. Add static offset (if any).
-//     if offset != 0 {
-//         if offset <= 127 {
-//             buf.emit_rex_w(); buf.emit_u8(0x83); buf.emit_u8(0xC0); buf.emit_u8(offset as u8);
-//         } else {
-//             buf.emit_rex_w(); buf.emit_u8(0x05); buf.emit_u32(offset); // ADD RAX, imm32
-//         }
-//     }
-
-//     // 3. rcx = JIT_MEM_LEN - access_size  (highest valid ea for this width)
-//     buf.emit_load_abs64_via_r11(Reg::Rcx, jit_mem_len_addr());
-//     buf.emit_rex_w(); buf.emit_u8(0x83); buf.emit_u8(0xE9); buf.emit_u8(access_size as u8); // SUB rcx, imm8
-
-//     // 4. cmp rax, rcx; jbe .ok  (unsigned: ea in range iff ea ≤ mem_len - size)
-//     buf.emit_cmp_rr(Reg::Rax, Reg::Rcx);
-//     buf.emit_u8(0x76); // JBE rel8  (jump over trap if in-bounds)
-//     let ok_skip = buf.pos(); buf.emit_u8(0); // placeholder
-//     let trap_start = buf.pos();
-//     // 5. Out-of-bounds trap: increment JIT_OOB_COUNT, unwind WASM stack, return 0.
-//     // ADD QWORD PTR [R11], 1  (R11 = &JIT_OOB_COUNT)
-//     buf.emit_mov_ri64(Reg::R11, jit_oob_count_addr());
-//     buf.emit_u8(0x49); buf.emit_u8(0x83); buf.emit_u8(0x03); buf.emit_u8(0x01); // ADD QWORD [R11], 1
-//     buf.emit_mov_rr(Reg::Rsp, Reg::R12);
-//     buf.emit_mov_ri32(Reg::Rax, 0);
-//     buf.emit_epilogue();
-//     let trap_end = buf.pos();
-//     buf.patch_byte(ok_skip, (trap_end - trap_start) as u8);
-
-//     // 6. Compute absolute pointer: rax += R15 (mem base).
-//     buf.emit_add_rr(Reg::Rax, Reg::R15);
-// }
-
 fn emit_mem_bounds_and_ea(buf: &mut CodeBuf, offset: u32, access_size: u32) {
     // 1. Zero-extend to 64 bits (already done by caller now)
     // 2. Add static offset
@@ -2126,18 +2076,9 @@ fn emit_icmp(buf: &mut CodeBuf, cond: Cond) {
 /// This is not a micro-optimisation — it is a correctness fix.  The JIT keeps
 /// i32 values *zero-extended* into 64-bit registers; `OP_I32_LOAD8_S` states it
 /// outright ("sign-extend to 32, zero-extends to 64"), so a `u8` field holding
-/// `0x80` is materialised as `0x0000_0000_FFFF_FFF80`.  Comparing that against 0
+/// `0x80` is materialised as `0x0000_0000_FFFF_FF80`.  Comparing that against 0
 /// with a 64-bit *signed* `cmp` yields "greater than", but true i32 semantics
-/// say `0xFFFF_FFF80` is `-128`, i.e. less than zero.
-///
-/// The NES emulator hit exactly this.  LLVM compiles
-/// `PPU::try_nmi() = get_flag_vblank() && get_flag_nmi()` — both of which test
-/// bit 7 — by sign-extending the two registers with `i32.load8_s` and then
-/// emitting `(ppuctl & ppustatus) < 0` as a *signed* `i32.lt_s`.  Under the
-/// 64-bit `cmp` the AND of `0x80` and `0xa8` looked positive, so `try_nmi()`
-/// returned false every frame even with vblank set and NMI enabled.  No NMI was
-/// ever delivered, the 6502 wedged in its `$A81E` wait loop, and the framebuffer
-/// stayed black.  The interpreter (which wraps to 32 bits) was unaffected.
+/// say `0xFFFF_FF80` is `-128`, i.e. less than zero.
 ///
 /// Using 32-bit operands is correct regardless of how the upper half is
 /// populated, because the comparison only ever reads the low 32 bits.
@@ -2293,9 +2234,7 @@ fn emit_br_to_frame_and_patch(
             // entry falls through the taken path's `jmp` and transfers
             // control anyway, which makes every entry after the first
             // unreachable: the table then always dispatches to entry 0's
-            // target.  That is what made `CPUMemory::VMem::read` return 0 for
-            // every address — its `br_table` default (the mapper read) is
-            // entry 6, but every lookup fell into entry 0's block.
+            // target.
             buf.emit_u8(0xE9); // JMP rel32 → next
             let skip_pp = buf.pos();
             buf.emit_u32(0);
@@ -2485,68 +2424,26 @@ fn emit_call_indirect(buf: &mut CodeBuf, n_params: usize, n_results: usize, expe
 /// Emit a JIT→JIT call to absolute function index `callee_idx`.
 ///
 /// The callee's fn pointer is loaded at runtime from JIT_FN_TABLE[callee_idx]
-/// so recursive calls work after the table is populated.
-///
-/// If the table slot is 0 (not compiled), we do a no-op (result = 0 / void).
-/// This is safe for Sprint 4 because we reject functions whose callees didn't compile.
+/// so recursion works regardless of compilation order.  If the slot is 0
+/// (callee not compiled), the call is diverted to `jit_null_slot_dbg`, which
+/// counts and prints the event; the call site then yields 0.
 fn emit_jit_call(
     buf: &mut CodeBuf,
     callee_idx: usize,
     n_params: usize,
     n_results: usize,
 ) {
-    // 1. Pop n_params from WASM stack, saving to temp locals on x86 stack.
-    //    We'll allocate space for total_locals later — for now just pop params
-    //    and push them in the right order by using a fixed-size scratch area.
+    // The WASM operand stack IS the x86 stack: params sit at the top, with
+    // param[n_params-1] (TOS) at the lowest address and param[0] highest.
+    // The callee wants locals laid out in parameter order at its RDX base.
     //
-    //    Simplest correct approach: params are on WASM stack (TOS = param[n-1]).
-    //    We need locals[0]=param[0]...locals[n-1]=param[n-1].
-    //    So the params are in REVERSED order on the stack vs what we need.
+    // Strategy: sub RSP by a fixed MAX_LOCALS*8 locals area first, then copy
+    // the params from their old stack position (now above RSP) into
+    // locals[0..n_params], zeroing the remainder.  The callee only reads
+    // locals[0..total_locals], so the fixed size is harmless.  Works for any
+    // n_params up to MAX_LOCALS (callers pre-validate; see the OP_CALL arm
+    // in jit_compile_body).
     //
-    //    Strategy: pop all params into registers/stack, then store into a
-    //    sub-allocated area in the right order.
-    //
-    //    For n_params <= 6: pop into r8..r13 scratch, store.
-    //    For general case: pop all into temporary area below current RSP,
-    //    then move RSP down further and copy in correct order.
-    //
-    //    Simplest for Sprint 4: We pop params into RAX, store to [RSP-8*i].
-    //    Since we pop from TOS→bottom: pop→locals[n-1], pop→locals[n-2],...
-    //    But we need the locals area to be contiguous AND below our current WASM stack.
-    //    After popping params, RSP is back at "below params" position.
-    //    We then allocate declared-locals space + params space.
-
-    // Allocate locals area: we'll use a fixed MAX_LOCALS sized area.
-    // For correctness, we sub rsp by total_locals*8 and store params in reverse.
-    //
-    // The calling convention requires RDX = &locals[0].
-    //
-    // Since we don't know n_declared_locals here (only the compile ctx has it),
-    // we reserve MAX_LOCALS slots = 64 * 8 = 512 bytes.
-    // The callee only reads locals[0..total_locals], so extra space is harmless.
-
-    let locals_size = MAX_LOCALS * 8; // conservative; callee ignores extras
-
-    // 1. Pop params from WASM stack into scratch registers then into locals area.
-    //    We use up to 6 scratch registers: R8..R11 and RCX/RDX (but RDX is arg).
-    //    For Sprint 4 simplicity: use a save area below RSP.
-
-    // Pop params into temporary save area: [RSP - n_params*8 .. RSP)
-    // (we haven't sub'd rsp yet, so this is "above" current stack frames in x86 terms
-    //  but below current RSP — safe as scratch).
-    // Actually, it IS safe to write below RSP on x86 (red zone is 128 bytes on SysV).
-    // But we're in a kernel — red zone may not be available. Use registers instead.
-
-    // Use sub-RSP + memory-copy approach: allocate the locals area first, then
-    // read params directly from the WASM stack above it.  Works for any n_params
-    // up to MAX_LOCALS (callers must pre-validate; see jit_compile_body OP_CALL).
-    //
-    // MUCH simpler than register-based passing: just sub RSP by locals_size FIRST
-    // (allocating the locals area), then write params into locals[i] slots directly
-    // from the WASM stack above.
-    // The WASM stack is just above our new RSP, so params are at [RSP + locals_size + 0],
-    // [RSP + locals_size + 8], etc. We can read them without popping!
-
     // After sub rsp, locals_size:
     //   [RSP + 0]                    = locals[0] (to be filled)
     //   [RSP + 8]                    = locals[1]
@@ -2562,13 +2459,8 @@ fn emit_jit_call(
     // So: locals[i] should = param[i].
     //     param[i] is at [RSP + locals_size + (n_params-1-i)*8]   (reversed on stack)
     //
-    // Copy from WASM stack area into locals:
-    //   for i in 0..n_params:
-    //     mov rax, [rsp + locals_size + (n_params-1-i)*8]
-    //     mov [rsp + i*8], rax
-
-    // Sub RSP to allocate locals area.
-    // sub rsp, locals_size (>= 128, so need imm32 form):
+    let locals_size = MAX_LOCALS * 8; // conservative; callee ignores extras
+    // SUB rsp, imm32 (locals_size ≥ 128 requires the imm32 form):
     buf.emit_rex_w();
     buf.emit_u8(0x81); buf.emit_u8(0xEC); // SUB rsp, imm32
     buf.emit_u32(locals_size as u32);
@@ -2593,10 +2485,9 @@ fn emit_jit_call(
     let table_slot_addr = jit_fn_table_addr() + (callee_idx as u64) * 8;
     buf.emit_load_abs64_via_r11(Reg::Rax, table_slot_addr);
 
-    // If RAX == 0 (not compiled), the old code silently returned 0 — which is
-    // indistinguishable from a callee that legitimately returns 0.  Route it
-    // through a diagnostic stub so a missing table slot is visible instead of
-    // masquerading as a zero result.
+    // An empty slot (RAX == 0) would be indistinguishable from a callee that
+    // legitimately returns 0, so divert through a diagnostic stub that makes
+    // the missing table slot visible in the serial log.
     buf.emit_test_rr(Reg::Rax);
     buf.emit_u8(0x0F); buf.emit_u8(0x84); // JZ rel32 → .null_slot
     let skip_pp = buf.pos(); buf.emit_u32(0);
@@ -2606,8 +2497,7 @@ fn emit_jit_call(
     buf.emit_mov_rr(Reg::Rsi, Reg::R14);
     buf.emit_mov_rr(Reg::Rdx, Reg::Rsp);  // locals base = current RSP
 
-    // 4. Call the JIT function (using RBX to save RSP is not needed — see design notes).
-    //    RBX is callee-saved so it's preserved across this call.
+    // 4. Call through the loaded pointer; the result comes back in RAX.
     buf.emit_call_r(Reg::Rax);
     // Result in RAX.
     buf.emit_u8(0xE9); // JMP rel32 → .done

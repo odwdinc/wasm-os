@@ -1,9 +1,9 @@
-//! Sprint F — JIT code-generation infrastructure.
+//! JIT code-generation infrastructure.
 //!
 //! # Overview
 //!
-//! A single static 512 KiB buffer (`JIT_BUF`) holds all generated x86-64
-//! machine code.  [`make_jit_executable`] walks the x86-64 page tables for
+//! A single static 8 MiB buffer (`JIT_BUF`, `JIT_BUF_SIZE`) holds all
+//! generated x86-64 machine code.  [`make_jit_executable`] walks the x86-64 page tables for
 //! every 4 KiB page in the buffer, clears the NX bit (bit 63), and ensures
 //! the writable bit (bit 1) is set, then flushes the TLB with `invlpg`.
 //!
@@ -29,6 +29,7 @@
 //!   push r14
 //!   push r15
 //!   sub  rsp, 8       ; keep 16-byte stack alignment (5 pushes + rbp = 6 → +8 pad)
+//!   xor  rax, rax     ; initialize return value to 0
 //! ```
 //! The matching epilogue:
 //! ```text
@@ -45,12 +46,13 @@
 pub mod emit;
 pub mod compile;
 
-// ── Sprint 4 runtime tables ───────────────────────────────────────────────────
+// ── Runtime tables ───────────────────────────────────────────────────────────
 //
 // JIT_FN_TABLE: absolute-function-index → JIT function pointer (as usize, 0 = not compiled).
-// Populated by `compile_jit` after all functions are compiled.
-// JIT code indexes this at runtime for JIT→JIT calls so that recursive functions
-// work correctly (the table is fully populated before any JIT'd function runs).
+// Populated per function as `compile_jit` (called from `spawn`) compiles each
+// body.  JIT code indexes this table at runtime for JIT→JIT calls, so recursion
+// and forward calls work; compilation finishes inside `spawn`, so every
+// compiled callee's slot is filled before any task can run it.
 pub const JIT_TABLE_SIZE: usize = 512; // must equal MAX_FUNCS
 pub static mut JIT_FN_TABLE: [usize; JIT_TABLE_SIZE] = [0usize; JIT_TABLE_SIZE];
 
@@ -104,7 +106,8 @@ pub fn make_jit_executable() {
 /// Allocate `len` bytes from [`JIT_BUF`] and return a mutable pointer to the
 /// start of the allocation, or `None` if the buffer is full.
 ///
-/// The returned pointer is 16-byte aligned when `len` is a multiple of 16.
+/// The returned pointer is always 16-byte aligned (the fill cursor is rounded
+/// up before each allocation).
 pub fn jit_alloc(len: usize) -> Option<*mut u8> {
     unsafe {
         let aligned = (JIT_FILL + 15) & !15;
