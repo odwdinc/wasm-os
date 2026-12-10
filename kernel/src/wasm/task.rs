@@ -9,6 +9,7 @@
 //! interpreter state is serialised or reset between yield/resume cycles.
 
 use super::engine::{self, RunError, TaskResult, MAX_INSTANCES};
+use super::ipc;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 // ── Capacity ──────────────────────────────────────────────────────────────────
@@ -231,15 +232,50 @@ pub fn task_step(id: usize) -> Option<Result<TaskResult, RunError>> {
 
 /// Return `true` if task `id` exists and can be stepped right now.
 ///
-/// A `Sleeping` task becomes runnable once its wake tick is reached.
+/// A `Sleeping` task becomes runnable once its wake tick is reached.  A task
+/// blocked inside an `ipc.call` (waiting for another task's response,
+/// timeout, or death) is never runnable — see [`ipc::IpcState::is_blocked`].
 pub fn is_task_runnable(id: usize) -> bool {
     if id >= MAX_TASKS { return false; }
     unsafe {
-        match TASK_QUEUE[id].as_ref().map(|t| t.state) {
-            Some(TaskState::Ready) | Some(TaskState::Suspended) => true,
-            Some(TaskState::Sleeping(wake)) => crate::drivers::pit::ticks() >= wake,
+        let t = match TASK_QUEUE[id].as_ref() { Some(t) => t, None => return false };
+        let runnable = match t.state {
+            TaskState::Ready | TaskState::Suspended => true,
+            TaskState::Sleeping(wake) => crate::drivers::pit::ticks() >= wake,
             _ => false,
-        }
+        };
+        runnable && !ipc::is_blocked(t.instance)
+    }
+}
+
+/// Find a live task by name (as given to `task-run`); returns the task id.
+///
+/// Used by the IPC layer to resolve `ipc.call` callee names.  Names are
+/// stored truncated to [`MAX_NAME`](super::task::MAX_NAME) bytes at spawn.
+pub fn find_by_name(name: &[u8]) -> Option<usize> {
+    unsafe {
+        (*core::ptr::addr_of!(TASK_QUEUE)).iter().position(|t| {
+            t.as_ref().map_or(false, |t| &t.name[..t.name_len] == name)
+        })
+    }
+}
+
+/// Pool slot (engine instance handle) of task `id`, or `None` if the slot
+/// is empty.  The IPC layer keys mailboxes by pool slot.
+pub fn instance_of(id: usize) -> Option<usize> {
+    if id >= MAX_TASKS { return None; }
+    unsafe { TASK_QUEUE[id].as_ref().map(|t| t.instance) }
+}
+
+/// `true` if engine pool slot `instance` belongs to a registered task
+/// (spawned via [`task_spawn`]).  Foreground `engine::run` instances are not
+/// registered: the scheduler never steps them, so an `ipc.call` from that
+/// context could never be answered and is rejected with `ERR_FOREGROUND`.
+pub fn is_task_slot(instance: usize) -> bool {
+    unsafe {
+        (*core::ptr::addr_of!(TASK_QUEUE)).iter().any(|t| {
+            t.as_ref().map_or(false, |t| t.instance == instance)
+        })
     }
 }
 

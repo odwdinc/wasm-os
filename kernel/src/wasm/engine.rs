@@ -27,6 +27,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use super::loader::{load, find_export, read_memory_min_pages, for_each_func_import,
                     LoadError, read_u32_leb128};
 use super::interp::{Interpreter, InterpError, HostFn, MAX_FUNCS, STACK_DEPTH, read_i32_leb128};
+use super::ipc;
 use alloc::vec::Vec;
 
 // ── Per-task fiber stacks (cooperative coroutine switching) ───────────────────
@@ -1308,6 +1309,205 @@ fn host_net_udp_close(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> R
     Ok(())
 }
 
+// ── IPC host functions ("ipc" namespace) ──────────────────────────────────────
+//
+// Inter-task RPC (docs/IPC_Agile_plan.md).  The mailbox state machine lives
+// in `super::ipc` (pure, host-side testable); these wrappers add the kernel
+// couplings it deliberately avoids: bounds-checked copies out of the
+// caller's linear memory, task-name / export resolution, the PIT deadline,
+// and the fiber switch that blocks a caller.
+
+/// Mailboxes are keyed by pool slot, so the IPC slot count must match the
+/// engine pool.
+const _: () = assert!(ipc::IPC_SLOTS == MAX_INSTANCES);
+
+/// Bounds-checked `(ptr, len)` → slice of module linear memory.  Negative
+/// ptr/len, arithmetic overflow, and out-of-range all yield `None`.
+fn ipc_mem_slice<'a>(mem: &'a [u8], ptr: i64, len: i64) -> Option<&'a [u8]> {
+    if ptr < 0 || len < 0 { return None; }
+    let start = ptr as usize;
+    let end = start.checked_add(len as usize)?;
+    mem.get(start..end)
+}
+
+/// `ipc.call(callee_name_ptr, callee_name_len, func_name_ptr, func_name_len,
+///           args_ptr, argc, timeout_ms) → i64`
+///
+/// Blocking inter-task RPC.  Fast-path failures (foreground context, argc,
+/// bad pointers, unknown callee, self-call, missing export) return a
+/// negative error code without blocking.  Otherwise the request is copied
+/// into the callee's kernel mailbox and the task blocks through the same
+/// fiber switch `env.yield` uses; it resumes — with the callee's result, a
+/// timeout, or a dead-callee error — inside this host fn when the kernel
+/// unblocks it.  `timeout_ms ≤ 0` blocks forever.
+fn host_ipc_call(vstack: &mut [i64], vsp: &mut usize, mem: &mut [u8]) -> Result<(), InterpError> {
+    if *vsp < 7 { return Err(InterpError::StackUnderflow); }
+    let timeout_ms = vstack[*vsp - 1] as i32;
+    let argc       = vstack[*vsp - 2];
+    let args_ptr   = vstack[*vsp - 3];
+    let fn_len     = vstack[*vsp - 4];
+    let fn_ptr     = vstack[*vsp - 5];
+    let cl_len     = vstack[*vsp - 6];
+    let cl_ptr     = vstack[*vsp - 7];
+    *vsp -= 7;
+
+    let caller = unsafe { CURRENT_TASK_SLOT };
+
+    // Fast-path error: record the status (for `ipc.status`), push the code.
+    macro_rules! ipc_fail {
+        ($code:expr) => {{
+            ipc::note_error(caller, $code);
+            if *vsp >= STACK_DEPTH { return Err(InterpError::StackOverflow); }
+            vstack[*vsp] = $code as i64;
+            *vsp += 1;
+            return Ok(());
+        }};
+    }
+
+    // Only registered tasks can block: a foreground `engine::run` module
+    // executes inside the shell's poll turn, where the scheduler never steps
+    // the callee — an RPC from that context could never be answered.
+    if !crate::wasm::task::is_task_slot(caller) { ipc_fail!(ipc::ERR_FOREGROUND); }
+    if argc < 0 || argc > ipc::MAX_IPC_ARGS as i64 { ipc_fail!(ipc::ERR_ARGC); }
+
+    // Callee name → live task → pool slot.
+    let callee_name = match ipc_mem_slice(mem, cl_ptr, cl_len) {
+        Some(s) => s, None => ipc_fail!(ipc::ERR_BAD_PTR),
+    };
+    let callee = match crate::wasm::task::find_by_name(callee_name)
+        .and_then(crate::wasm::task::instance_of)
+    {
+        Some(h) => h, None => ipc_fail!(ipc::ERR_NO_TASK),
+    };
+    if callee == caller { ipc_fail!(ipc::ERR_SELF); }
+
+    // Function name + i32 arg array, copied out of caller memory.
+    let func_name = match ipc_mem_slice(mem, fn_ptr, fn_len) {
+        Some(s) => s, None => ipc_fail!(ipc::ERR_BAD_PTR),
+    };
+    let argc_us = argc as usize;
+    let args_mem = match ipc_mem_slice(mem, args_ptr, argc_us as i64 * 4) {
+        Some(s) => s, None => ipc_fail!(ipc::ERR_BAD_PTR),
+    };
+    let mut arg_vals = [0i32; ipc::MAX_IPC_ARGS];
+    for i in 0..argc_us {
+        arg_vals[i] = i32::from_le_bytes([
+            args_mem[i * 4], args_mem[i * 4 + 1], args_mem[i * 4 + 2], args_mem[i * 4 + 3],
+        ]);
+    }
+
+    // Validate the export against the callee module before blocking, so the
+    // callee never sees a request it can't dispatch (`start_task` re-parses
+    // exports the same way).
+    {
+        let bytes  = unsafe { POOL[callee].inst.assume_init_ref().bytes };
+        let module = match load(bytes) { Ok(m) => m, Err(_) => ipc_fail!(ipc::ERR_NO_EXPORT) };
+        let fname  = match core::str::from_utf8(func_name) {
+            Ok(s) => s, Err(_) => ipc_fail!(ipc::ERR_NO_EXPORT),
+        };
+        if find_export(&module, fname).is_none() { ipc_fail!(ipc::ERR_NO_EXPORT); }
+    }
+
+    // Deadline (absolute PIT tick; `sleep_ms`'s +1-tick slack convention).
+    let deadline = if timeout_ms > 0 {
+        crate::drivers::pit::ticks() + timeout_ms as u64 + 1
+    } else {
+        ipc::NO_DEADLINE
+    };
+
+    let status = ipc::submit(caller, callee, func_name, &arg_vals[..argc_us], deadline);
+    if status != ipc::OK { ipc_fail!(status); }
+
+    // Block: the exact `host_yield` mechanism.  The task's native stack —
+    // interpreter and JIT frames alike — freezes here and resumes inside
+    // this host fn when the kernel unblocks it.
+    unsafe {
+        FIBER_DONE = false;
+        task_context_switch(&raw mut TASK_RSP[caller], ENGINE_RSP);
+    }
+
+    // Resumed: callee responded, deadline expired, or callee died.
+    if *vsp >= STACK_DEPTH { return Err(InterpError::StackOverflow); }
+    let (status, result) = ipc::take_response(caller);
+    vstack[*vsp] = if status == ipc::OK { result } else { status as i64 };
+    *vsp += 1;
+    Ok(())
+}
+
+/// `ipc.recv() → i32` — `1` if a request is pending for this task, `0` if
+/// none.  Peek; the request survives until `ipc.respond`.  The callee
+/// dispatches via normal wasm calls (name via `ipc.func_name`).
+fn host_ipc_recv(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
+    if *vsp >= STACK_DEPTH { return Err(InterpError::StackOverflow); }
+    let r = if ipc::recv_pending(unsafe { CURRENT_TASK_SLOT }) { 1 } else { 0 };
+    vstack[*vsp] = r as i64;
+    *vsp += 1;
+    Ok(())
+}
+
+/// `ipc.argc() → i32` — arg count of the pending request (`0` if none).
+fn host_ipc_argc(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
+    if *vsp >= STACK_DEPTH { return Err(InterpError::StackOverflow); }
+    vstack[*vsp] = ipc::argc(unsafe { CURRENT_TASK_SLOT }) as i64;
+    *vsp += 1;
+    Ok(())
+}
+
+/// `ipc.arg(i) → i32` — arg `i` of the pending request (`0` if out of range).
+fn host_ipc_arg(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
+    if *vsp < 1 { return Err(InterpError::StackUnderflow); }
+    let i = vstack[*vsp - 1];
+    *vsp -= 1;
+    if *vsp >= STACK_DEPTH { return Err(InterpError::StackOverflow); }
+    vstack[*vsp] = if i < 0 { 0 } else { ipc::arg(unsafe { CURRENT_TASK_SLOT }, i as usize) } as i64;
+    *vsp += 1;
+    Ok(())
+}
+
+/// `ipc.func_name(dst, cap) → i32` — copy the pending request's function
+/// name into callee memory `(dst, cap)`; returns bytes copied (truncated to
+/// `cap`), or `-1` if no request is pending or `dst` is out of bounds.
+fn host_ipc_func_name(vstack: &mut [i64], vsp: &mut usize, mem: &mut [u8]) -> Result<(), InterpError> {
+    if *vsp < 2 { return Err(InterpError::StackUnderflow); }
+    let cap = vstack[*vsp - 1];
+    let dst = vstack[*vsp - 2];
+    *vsp -= 2;
+    if *vsp >= STACK_DEPTH { return Err(InterpError::StackOverflow); }
+    let r = if dst < 0 || cap < 0 {
+        -1
+    } else {
+        let start = dst as usize;
+        match start.checked_add(cap as usize).and_then(|end| mem.get_mut(start..end)) {
+            Some(slice) => ipc::copy_func_name(unsafe { CURRENT_TASK_SLOT }, slice),
+            None => -1,
+        }
+    };
+    vstack[*vsp] = r as i64;
+    *vsp += 1;
+    Ok(())
+}
+
+/// `ipc.respond(result) → i32` — complete the pending request with `result`
+/// and unblock the caller.  `0` on success, `-1` if no request is pending.
+fn host_ipc_respond(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
+    if *vsp < 1 { return Err(InterpError::StackUnderflow); }
+    let result = vstack[*vsp - 1];
+    *vsp -= 1;
+    if *vsp >= STACK_DEPTH { return Err(InterpError::StackOverflow); }
+    vstack[*vsp] = ipc::respond(unsafe { CURRENT_TASK_SLOT }, result) as i64;
+    *vsp += 1;
+    Ok(())
+}
+
+/// `ipc.status() → i32` — the last `ipc.call` status for this task (`0` ok,
+/// negative error code).  Disambiguates a legitimately-negative result.
+fn host_ipc_status(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
+    if *vsp >= STACK_DEPTH { return Err(InterpError::StackOverflow); }
+    vstack[*vsp] = ipc::last_status(unsafe { CURRENT_TASK_SLOT }) as i64;
+    *vsp += 1;
+    Ok(())
+}
+
 /// Register the kernel's built-in host functions.  Call once at boot before
 /// running any module.
 pub fn init_host_fns() {
@@ -1366,6 +1566,15 @@ pub fn init_host_fns() {
     register_host("net", "udp_send",    host_net_udp_send);
     register_host("net", "udp_recv",    host_net_udp_recv);
     register_host("net", "udp_close",   host_net_udp_close);
+
+    // IPC epic: inter-task RPC (docs/IPC_Agile_plan.md).
+    register_host("ipc", "call",      host_ipc_call);
+    register_host("ipc", "status",    host_ipc_status);
+    register_host("ipc", "recv",      host_ipc_recv);
+    register_host("ipc", "argc",      host_ipc_argc);
+    register_host("ipc", "arg",       host_ipc_arg);
+    register_host("ipc", "func_name", host_ipc_func_name);
+    register_host("ipc", "respond",   host_ipc_respond);
 }
 
 /// Print an i32 as decimal followed by a newline, without heap allocation.
@@ -1666,6 +1875,11 @@ pub fn destroy(handle: usize) {
             // prompt redraws on a clean terminal instead of ghost pixels.
             crate::vga::clear_screen();
         }
+        // Unblock tasks waiting on this slot's response (IPC epic) — same
+        // funnel logic as the GUI auto-release: a killed callee can never
+        // strand a blocked caller, and a killed caller's outgoing request
+        // can never be answered into a reused slot.
+        crate::wasm::ipc::cancel_waiters_for(handle);
         s.inst.assume_init_drop();
         s.active = false;
         SLOT_MEM[handle].fill(0);

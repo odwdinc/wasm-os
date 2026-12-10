@@ -1,0 +1,289 @@
+//! Host-side unit tests for the IPC mailbox state machine (IPC epic,
+//! Sprint 0 — docs/IPC_Agile_plan.md).
+//!
+//! `kernel/src/wasm/ipc.rs` is included directly via `#[path]` — the same
+//! trick `wasm-test/tests/mouse.rs` uses — so these tests exercise the real
+//! kernel code.  The module is deliberately pure (no kernel deps): the
+//! kernel couplings (PIT ticks, task-name lookup, the fiber switch) live in
+//! the engine/task/scheduler wrappers and are covered by the QEMU E2E
+//! checks (Sprint 2).
+//!
+//! Run: cd wasm-test && cargo test --test ipc
+
+#[path = "../../kernel/src/wasm/ipc.rs"]
+mod ipc;
+
+use ipc::{IpcState, OK, ERR_SELF, ERR_BUSY, ERR_ARGC, ERR_TIMEOUT, ERR_DEAD,
+          ERR_NO_TASK, MAX_IPC_ARGS, MAX_IPC_NAME, NO_DEADLINE};
+
+const CALLER: usize = 0;
+const CALLEE: usize = 1;
+
+fn state_with_request(deadline: u64) -> IpcState {
+    let mut s = IpcState::new();
+    assert_eq!(s.submit(CALLER, CALLEE, b"add", &[3, 4], deadline), OK);
+    s
+}
+
+// ── Happy path ────────────────────────────────────────────────────────────────
+
+#[test]
+fn submit_round_trip() {
+    let mut s = state_with_request(NO_DEADLINE);
+
+    // Caller is blocked; callee sees a pending request.
+    assert!(s.is_blocked(CALLER));
+    assert!(!s.is_blocked(CALLEE));
+    assert!(s.recv_pending(CALLEE));
+    assert!(!s.recv_pending(CALLER));
+
+    // Callee reads the request.
+    assert_eq!(s.argc(CALLEE), 2);
+    assert_eq!(s.arg(CALLEE, 0), 3);
+    assert_eq!(s.arg(CALLEE, 1), 4);
+    assert_eq!(s.arg(CALLEE, 2), 0); // out of range reads zero
+
+    let mut name = [0u8; MAX_IPC_NAME];
+    assert_eq!(s.copy_func_name(CALLEE, &mut name), 3);
+    assert_eq!(&name[..3], b"add");
+
+    // Respond → caller unblocked with the result.
+    assert_eq!(s.respond(CALLEE, 7), OK);
+    assert!(!s.recv_pending(CALLEE));
+    assert!(!s.is_blocked(CALLER));
+
+    let (status, result) = s.take_response(CALLER);
+    assert_eq!(status, OK);
+    assert_eq!(result, 7);
+    assert_eq!(s.last_status(CALLER), OK); // status persists for ipc.status()
+}
+
+#[test]
+fn negative_results_survive() {
+    let mut s = state_with_request(NO_DEADLINE);
+    s.respond(CALLEE, -42);
+    let (status, result) = s.take_response(CALLER);
+    // status is OK (the call succeeded); the result is legitimately negative.
+    assert_eq!(status, OK);
+    assert_eq!(result, -42);
+}
+
+// ── Caller-side rejection ─────────────────────────────────────────────────────
+
+#[test]
+fn self_call_rejected() {
+    let mut s = IpcState::new();
+    assert_eq!(s.submit(CALLER, CALLER, b"add", &[], NO_DEADLINE), ERR_SELF);
+    assert!(!s.is_blocked(CALLER));
+    assert_eq!(s.last_status(CALLER), ERR_SELF); // recorded for ipc.status()
+}
+
+#[test]
+fn busy_rejects_resubmit_while_request_outstanding() {
+    // With IPC_SLOTS == 2 there is only ever one caller, so the busy window
+    // is: the caller timed out (unblocked) but the callee hasn't responded
+    // yet — the request is still outstanding, so a fresh submit to the same
+    // callee hits ERR_BUSY until the callee responds to it.
+    let mut s = IpcState::new();
+    assert_eq!(s.submit(CALLER, CALLEE, b"add", &[1], 100), OK);
+    s.expire(100);                   // caller unblocked with timeout…
+    assert!(!s.is_blocked(CALLER));
+    assert!(s.recv_pending(CALLEE)); // …but the request is still outstanding.
+    assert_eq!(s.submit(CALLER, CALLEE, b"add", &[1], NO_DEADLINE), ERR_BUSY);
+    // Once the callee answers the stale request, submissions work again.
+    assert_eq!(s.respond(CALLEE, 1), OK);
+    assert_eq!(s.submit(CALLER, CALLEE, b"add", &[1], NO_DEADLINE), OK);
+}
+
+#[test]
+fn argc_overflow_rejected() {
+    let mut s = IpcState::new();
+    let args = [1i32; MAX_IPC_ARGS + 1];
+    assert_eq!(s.submit(CALLER, CALLEE, b"add", &args, NO_DEADLINE), ERR_ARGC);
+    assert!(!s.is_blocked(CALLER));
+    // Exactly MAX_IPC_ARGS is fine.
+    let args = [1i32; MAX_IPC_ARGS];
+    assert_eq!(s.submit(CALLER, CALLEE, b"add", &args, NO_DEADLINE), OK);
+}
+
+#[test]
+fn unknown_slot_rejected() {
+    let mut s = IpcState::new();
+    assert_eq!(s.submit(CALLER, 99, b"add", &[], NO_DEADLINE), ERR_NO_TASK);
+    assert_eq!(s.submit(99, CALLEE, b"add", &[], NO_DEADLINE), ERR_NO_TASK);
+}
+
+#[test]
+fn func_name_truncated_to_buffer() {
+    let mut s = IpcState::new();
+    let long = b"a_very_long_function_name_exceeding_the_buffer";
+    assert!(long.len() > MAX_IPC_NAME);
+    assert_eq!(s.submit(CALLER, CALLEE, long, &[], NO_DEADLINE), OK);
+    let mut name = [0u8; MAX_IPC_NAME];
+    assert_eq!(s.copy_func_name(CALLEE, &mut name), MAX_IPC_NAME as i32);
+    assert_eq!(&name[..], &long[..MAX_IPC_NAME]);
+}
+
+// ── Callee-side edge cases ────────────────────────────────────────────────────
+
+#[test]
+fn respond_without_request_fails() {
+    let mut s = IpcState::new();
+    assert_eq!(s.respond(CALLEE, 0), -1);
+    assert!(!s.is_blocked(CALLER)); // nothing was touched
+}
+
+#[test]
+fn accessors_on_empty_mailbox_are_inert() {
+    let s = IpcState::new();
+    assert!(!s.recv_pending(CALLEE));
+    assert_eq!(s.argc(CALLEE), 0);
+    assert_eq!(s.arg(CALLEE, 0), 0);
+    let mut name = [0u8; 8];
+    assert_eq!(s.copy_func_name(CALLEE, &mut name), -1);
+}
+
+#[test]
+fn copy_func_name_caps_at_dst() {
+    let mut s = IpcState::new();
+    s.submit(CALLER, CALLEE, b"multiply", &[], NO_DEADLINE);
+    let mut small = [0u8; 4];
+    assert_eq!(s.copy_func_name(CALLEE, &mut small), 4);
+    assert_eq!(&small, b"mult");
+}
+
+// ── Deadlines ─────────────────────────────────────────────────────────────────
+
+#[test]
+fn deadline_expires_caller() {
+    let mut s = IpcState::new();
+    assert_eq!(s.submit(CALLER, CALLEE, b"add", &[], 1000), OK);
+    s.expire(999);
+    assert!(s.is_blocked(CALLER)); // not yet
+    s.expire(1000);
+    assert!(!s.is_blocked(CALLER)); // now >= deadline
+    let (status, _) = s.take_response(CALLER);
+    assert_eq!(status, ERR_TIMEOUT);
+    assert_eq!(s.last_status(CALLER), ERR_TIMEOUT);
+}
+
+#[test]
+fn no_deadline_never_expires() {
+    let mut s = state_with_request(NO_DEADLINE);
+    s.expire(u64::MAX);
+    assert!(s.is_blocked(CALLER));
+}
+
+#[test]
+fn late_respond_after_timeout_is_dropped() {
+    let mut s = IpcState::new();
+    s.submit(CALLER, CALLEE, b"add", &[], 100);
+    s.expire(100); // caller unblocked with timeout
+    // The callee finally responds — the mailbox clears, but the caller's
+    // record (already unblocked, status=TIMEOUT) must not be overwritten.
+    assert_eq!(s.respond(CALLEE, 7), OK);
+    assert!(!s.recv_pending(CALLEE));
+    let (status, _) = s.take_response(CALLER);
+    assert_eq!(status, ERR_TIMEOUT);
+}
+
+// ── Task death (engine::destroy → cancel_waiters) ─────────────────────────────
+
+#[test]
+fn dead_callee_unblocks_waiters() {
+    let mut s = state_with_request(NO_DEADLINE);
+    s.cancel_waiters(CALLEE);
+    assert!(!s.is_blocked(CALLER));
+    let (status, _) = s.take_response(CALLER);
+    assert_eq!(status, ERR_DEAD);
+    assert_eq!(s.last_status(CALLER), ERR_DEAD);
+}
+
+#[test]
+fn dead_callee_clears_its_own_records() {
+    let mut s = state_with_request(NO_DEADLINE);
+    s.cancel_waiters(CALLEE);
+    // Slot reused by a new task: no phantom request, no stale block.
+    assert!(!s.recv_pending(CALLEE));
+    assert!(!s.is_blocked(CALLEE));
+    assert_eq!(s.argc(CALLEE), 0);
+}
+
+#[test]
+fn dead_caller_sweeps_its_request_from_living_callee() {
+    // Caller A (slot 0) requests from B (slot 1) and blocks.  A is killed:
+    // B's mailbox must be swept so a late respond — or slot reuse — can't
+    // corrupt A's new occupant.
+    let mut s = state_with_request(NO_DEADLINE);
+    s.cancel_waiters(CALLER); // A died
+    assert!(!s.recv_pending(CALLEE)); // request swept from B
+    // B responds to the swept request: no-op, and nothing touches slot 0.
+    assert_eq!(s.respond(CALLEE, 99), -1);
+    assert!(!s.is_blocked(CALLER));
+}
+
+#[test]
+fn dead_caller_that_was_itself_blocked() {
+    // A blocks on B; B blocks on A can't happen with 2 slots without a
+    // timeout (Sprint 2 cycle detection), but a killed A that was blocked
+    // on B must have its own record cleared and B unblocked with DEAD.
+    let mut s = IpcState::new();
+    s.submit(CALLEE, CALLER, b"sub", &[1], NO_DEADLINE); // B → A
+    s.submit(CALLER, CALLEE, b"add", &[2], NO_DEADLINE); // A → B (busy? no:
+    // different mailboxes — A's request sits in CALLEE's mailbox, B's in
+    // CALLER's; both blocked.  This is the A→B→A wedge the timeout/cycle
+    // guards exist for; cancel_waiters must clean both sides.
+    assert!(s.is_blocked(CALLER) && s.is_blocked(CALLEE));
+    s.cancel_waiters(CALLER); // A killed
+    // A was waiting on B → B unblocked with DEAD.
+    assert!(!s.is_blocked(CALLEE));
+    let (status, _) = s.take_response(CALLEE);
+    assert_eq!(status, ERR_DEAD);
+    // A's own blocked record cleared; A's request swept from B's mailbox.
+    assert!(!s.is_blocked(CALLER));
+    assert!(!s.recv_pending(CALLEE));
+}
+
+// ── Status bookkeeping ────────────────────────────────────────────────────────
+
+#[test]
+fn note_error_records_fast_path_failures() {
+    let mut s = IpcState::new();
+    assert_eq!(s.note_error(CALLER, ERR_NO_TASK), ERR_NO_TASK);
+    assert_eq!(s.last_status(CALLER), ERR_NO_TASK);
+    // A later successful call resets the recorded status.
+    s.submit(CALLER, CALLEE, b"add", &[], NO_DEADLINE);
+    s.respond(CALLEE, 1);
+    let (status, _) = s.take_response(CALLER);
+    assert_eq!(status, OK);
+}
+
+#[test]
+fn take_response_is_idempotent_after_unblock() {
+    let mut s = state_with_request(NO_DEADLINE);
+    s.respond(CALLEE, 5);
+    let (st1, r1) = s.take_response(CALLER);
+    let (st2, r2) = s.take_response(CALLER); // engine takes exactly once,
+    assert_eq!((st1, r1), (st2, r2));        // but repeated reads are safe.
+    assert_eq!((st1, r1), (OK, 5));
+}
+
+// ── Kernel wrappers compile on the host too ───────────────────────────────────
+// (smoke: the #[path]-included module's kernel-facing API exists; the
+// global STATE is untouched by these tests.)
+
+#[test]
+fn kernel_wrappers_are_present() {
+    assert_eq!(ipc::is_blocked(0), false);
+    assert_eq!(ipc::last_status(0), OK);
+    assert_eq!(ipc::argc(1), 0);
+    assert_eq!(ipc::arg(1, 0), 0);
+    assert_eq!(ipc::recv_pending(1), false);
+    let mut buf = [0u8; 4];
+    assert_eq!(ipc::copy_func_name(1, &mut buf), -1);
+    assert_eq!(ipc::respond(1, 0), -1);
+    ipc::pump(0); // no-op on empty state
+    ipc::cancel_waiters_for(0); // no-op on empty state
+    assert_eq!(ipc::submit(9, 9, b"x", &[], 0), ERR_NO_TASK);
+    ipc::note_error(0, OK);
+}

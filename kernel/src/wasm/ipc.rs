@@ -1,0 +1,424 @@
+//! Kernel-mediated inter-task RPC (IPC) — mailbox state machine.
+//!
+//! One [`IpcMailbox`] per engine pool slot (keyed by *callee*) plus one
+//! [`IpcBlocked`] record per slot (keyed by *caller*).  The caller side
+//! submits a request and becomes blocked; the callee polls its own mailbox
+//! (`recv_pending` / `argc` / `arg` / `copy_func_name`), dispatches via
+//! normal wasm calls, and completes with `respond`.  The scheduler's
+//! [`pump`] expires deadlines; [`cancel_waiters`] (called from
+//! `engine::destroy`) unblocks everyone waiting on a dead slot with
+//! [`ERR_DEAD`].
+//!
+//! # Purity
+//!
+//! This file deliberately has **no dependencies on other kernel modules** —
+//! every kernel coupling (PIT ticks, task-name lookup, export validation,
+//! the fiber switch that actually blocks a caller) lives in the thin host-fn
+//! wrappers in `engine.rs`, `task.rs`, and `scheduler.rs`.  The state
+//! machine below is therefore unit-testable host-side: `wasm-test/tests/ipc.rs`
+//! includes it via `#[path]` and drives `IpcState` directly.
+//!
+//! Design and rationale: `docs/IPC_Agile_plan.md`.
+
+// ── Capacity ──────────────────────────────────────────────────────────────────
+
+/// Number of IPC slots — must match `engine::MAX_INSTANCES` (asserted there).
+pub const IPC_SLOTS: usize = 2;
+
+/// Max i32 arguments per request (mirrors `task::MAX_TASK_ARGS`).
+pub const MAX_IPC_ARGS: usize = 8;
+
+/// Max function-name length in bytes (mirrors `task::MAX_NAME`).  Longer
+/// names are truncated at [`IpcState::submit`]; the callee's export check in
+/// `engine.rs` then rejects the truncated name with [`ERR_NO_EXPORT`].
+pub const MAX_IPC_NAME: usize = 32;
+
+// ── Status codes ──────────────────────────────────────────────────────────────
+
+/// Success.
+pub const OK: i32 = 0;
+/// No live task with that name (callee side of `ipc.call`).
+pub const ERR_NO_TASK: i32 = -1;
+/// The callee name resolves to the calling task itself.
+pub const ERR_SELF: i32 = -2;
+/// The deadline elapsed before the callee responded.
+pub const ERR_TIMEOUT: i32 = -3;
+/// The callee task died while the caller was blocked.
+pub const ERR_DEAD: i32 = -4;
+/// The callee mailbox already holds an outstanding request (one request per
+/// callee in v1; the request stays until the callee responds to it or dies).
+pub const ERR_BUSY: i32 = -5;
+/// A `(ptr, len)` argument fell outside the caller's linear memory.
+pub const ERR_BAD_PTR: i32 = -6;
+/// `argc` was negative or exceeded [`MAX_IPC_ARGS`].
+pub const ERR_ARGC: i32 = -7;
+/// The requested function is not exported by the callee module.
+pub const ERR_NO_EXPORT: i32 = -8;
+/// Call cycle (A→B→A) — reserved for the Sprint 2 blocked-chain walk.
+#[allow(dead_code)]
+pub const ERR_CYCLE: i32 = -9;
+/// `ipc.call` from a foreground `run` context: only `task-run` tasks are
+/// registered in the task queue, and only they can be blocked/unblocked by
+/// the scheduler (a foreground module's RPC could never be answered — the
+/// scheduler doesn't run while the shell is inside `engine::run`).
+pub const ERR_FOREGROUND: i32 = -10;
+
+/// Sentinel deadline meaning "block forever".
+pub const NO_DEADLINE: u64 = u64::MAX;
+
+// ── State ─────────────────────────────────────────────────────────────────────
+
+/// One request/response slot, keyed by *callee* pool slot.
+#[derive(Clone, Copy)]
+pub struct IpcMailbox {
+    /// `true` while a request is outstanding (the callee should poll).
+    pub req_valid:  bool,
+    /// Pool slot of the blocked caller.
+    pub caller_slot: usize,
+    /// Requested export name (truncated to [`MAX_IPC_NAME`]).
+    pub func_name:  [u8; MAX_IPC_NAME],
+    pub func_len:   usize,
+    /// i32 arguments, zero-padded to [`MAX_IPC_ARGS`].
+    pub args:       [i32; MAX_IPC_ARGS],
+    pub argc:       usize,
+    /// Response payload written by [`IpcState::respond`].
+    pub result:     i64,
+    /// Always [`OK`] for a delivered request (errors happen before submit).
+    /// Read by the `ipc dump` debug command (IPC epic, Sprint 2).
+    #[allow(dead_code)]
+    pub status:     i32,
+}
+
+/// Per-caller blocked record, keyed by *caller* pool slot.
+#[derive(Clone, Copy)]
+pub struct IpcBlocked {
+    /// `true` while the caller task must stay out of the scheduler's run
+    /// queue (`task::is_task_runnable` consults [`IpcState::is_blocked`]).
+    pub blocked:     bool,
+    /// Pool slot of the callee this caller is waiting on.
+    pub callee_slot: usize,
+    /// Absolute PIT tick at which the wait expires ([`NO_DEADLINE`] = forever).
+    pub deadline:    u64,
+    /// Last `ipc.call` status: the unblock reason (ok / timeout / dead) or a
+    /// fast-path error code.  Persists after unblock — this is what the
+    /// `ipc.status` host fn reads to disambiguate negative results.
+    pub status:      i32,
+    /// Result payload delivered by `respond` (valid when `status == OK`).
+    pub result:      i64,
+}
+
+impl IpcMailbox {
+    /// An empty mailbox (no outstanding request).
+    pub const fn blank() -> Self {
+        IpcMailbox {
+            req_valid:   false,
+            caller_slot: usize::MAX,
+            func_name:   [0u8; MAX_IPC_NAME],
+            func_len:    0,
+            args:        [0i32; MAX_IPC_ARGS],
+            argc:        0,
+            result:      0,
+            status:      OK,
+        }
+    }
+}
+
+impl IpcBlocked {
+    /// A clear record (task not blocked; status resets to [`OK`]).
+    pub const fn blank() -> Self {
+        IpcBlocked {
+            blocked:     false,
+            callee_slot: usize::MAX,
+            deadline:    NO_DEADLINE,
+            status:      OK,
+            result:      0,
+        }
+    }
+}
+
+/// All IPC state: one mailbox plus one blocked record per pool slot.
+#[derive(Clone, Copy)]
+pub struct IpcState {
+    mailboxes: [IpcMailbox; IPC_SLOTS],
+    blocked:   [IpcBlocked;  IPC_SLOTS],
+}
+
+impl IpcState {
+    /// Zeroed state (no requests, nobody blocked).
+    pub const fn new() -> Self {
+        IpcState {
+            mailboxes: [IpcMailbox::blank(); IPC_SLOTS],
+            blocked:   [IpcBlocked::blank();  IPC_SLOTS],
+        }
+    }
+
+    // ── Caller side ───────────────────────────────────────────────────────────
+
+    /// Submit a request from `caller` to `callee` and block the caller.
+    ///
+    /// `func_name` is truncated to [`MAX_IPC_NAME`]; `args` must have at
+    /// most [`MAX_IPC_ARGS`] entries.  `deadline` is an absolute PIT tick
+    /// ([`NO_DEADLINE`] blocks forever).  On success the caller's blocked
+    /// record is armed and [`OK`] is returned; on failure the error code is
+    /// recorded as the caller's last status (so `ipc.status` reports it)
+    /// and returned — nothing is blocked.
+    pub fn submit(&mut self, caller: usize, callee: usize, func_name: &[u8],
+                  args: &[i32], deadline: u64) -> i32 {
+        if caller >= IPC_SLOTS || callee >= IPC_SLOTS {
+            return ERR_NO_TASK;
+        }
+        if caller == callee {
+            return self.note_error(caller, ERR_SELF);
+        }
+        if self.mailboxes[callee].req_valid {
+            return self.note_error(caller, ERR_BUSY);
+        }
+        if args.len() > MAX_IPC_ARGS {
+            return self.note_error(caller, ERR_ARGC);
+        }
+
+        let len = func_name.len().min(MAX_IPC_NAME);
+        let mut name = [0u8; MAX_IPC_NAME];
+        name[..len].copy_from_slice(&func_name[..len]);
+
+        let mut mbox_args = [0i32; MAX_IPC_ARGS];
+        mbox_args[..args.len()].copy_from_slice(args);
+
+        self.mailboxes[callee] = IpcMailbox {
+            req_valid:   true,
+            caller_slot: caller,
+            func_name:   name,
+            func_len:    len,
+            args:        mbox_args,
+            argc:        args.len(),
+            result:      0,
+            status:      OK,
+        };
+        self.blocked[caller] = IpcBlocked {
+            blocked:     true,
+            callee_slot: callee,
+            deadline,
+            status:      OK,
+            result:      0,
+        };
+        OK
+    }
+
+    /// Record a fast-path error as the caller's last status (the caller
+    /// keeps running — nothing was blocked).  Returns the code.
+    pub fn note_error(&mut self, caller: usize, status: i32) -> i32 {
+        if caller < IPC_SLOTS {
+            self.blocked[caller].status = status;
+        }
+        status
+    }
+
+    /// Last `ipc.call` status for this slot — the `ipc.status` host fn.
+    pub fn last_status(&self, caller: usize) -> i32 {
+        if caller >= IPC_SLOTS { return ERR_NO_TASK; }
+        self.blocked[caller].status
+    }
+
+    /// Take the outcome of a completed / unblocked call: clears the blocked
+    /// flag but keeps `status`/`result` recorded for `ipc.status`.
+    ///
+    /// `status == OK` → the callee responded and `result` is its payload;
+    /// otherwise `status` is the error code (timeout / dead) to surface.
+    pub fn take_response(&mut self, caller: usize) -> (i32, i64) {
+        if caller >= IPC_SLOTS { return (ERR_NO_TASK, 0); }
+        let b = &mut self.blocked[caller];
+        b.blocked = false;
+        (b.status, b.result)
+    }
+
+    /// `true` while the slot's task must stay out of the run queue.
+    pub fn is_blocked(&self, slot: usize) -> bool {
+        slot < IPC_SLOTS && self.blocked[slot].blocked
+    }
+
+    // ── Callee side ───────────────────────────────────────────────────────────
+
+    /// `true` if a request is pending for this slot (`ipc.recv`).  Peek;
+    /// the request survives until [`IpcState::respond`] or the callee dies.
+    pub fn recv_pending(&self, slot: usize) -> bool {
+        slot < IPC_SLOTS && self.mailboxes[slot].req_valid
+    }
+
+    /// Arg count of the pending request (`0` if none) — `ipc.argc`.
+    pub fn argc(&self, slot: usize) -> usize {
+        if slot >= IPC_SLOTS { return 0; }
+        let mb = &self.mailboxes[slot];
+        if mb.req_valid { mb.argc } else { 0 }
+    }
+
+    /// Arg `i` of the pending request; `0` if out of range — `ipc.arg`.
+    pub fn arg(&self, slot: usize, i: usize) -> i32 {
+        if slot >= IPC_SLOTS { return 0; }
+        let mb = &self.mailboxes[slot];
+        if mb.req_valid && i < mb.argc { mb.args[i] } else { 0 }
+    }
+
+    /// Copy the pending request's function name into `dst`; returns bytes
+    /// copied (truncated to `dst.len()`), or `-1` if no request — the
+    /// `ipc.func_name` host fn.  Identity for dispatch is the *name*, not a
+    /// numeric export index, so it can't break when the callee's module
+    /// layout changes.
+    pub fn copy_func_name(&self, slot: usize, dst: &mut [u8]) -> i32 {
+        if slot >= IPC_SLOTS { return -1; }
+        let mb = &self.mailboxes[slot];
+        if !mb.req_valid { return -1; }
+        let n = mb.func_len.min(dst.len());
+        dst[..n].copy_from_slice(&mb.func_name[..n]);
+        n as i32
+    }
+
+    /// Complete the pending request in this slot with `result` and unblock
+    /// the caller.  Returns `0` on success, `-1` if no request is pending.
+    ///
+    /// A response that arrives *after* the caller was unblocked (timeout) or
+    /// killed is dropped: the mailbox is cleared, but the caller's blocked
+    /// record is only touched while it is actually blocked on this callee.
+    pub fn respond(&mut self, slot: usize, result: i64) -> i32 {
+        if slot >= IPC_SLOTS { return -1; }
+        let mb = &mut self.mailboxes[slot];
+        if !mb.req_valid { return -1; }
+        mb.req_valid = false;
+        mb.result    = result;
+        let caller   = mb.caller_slot;
+        if caller < IPC_SLOTS {
+            let b = &mut self.blocked[caller];
+            if b.blocked && b.callee_slot == slot {
+                b.blocked = false;
+                b.status  = OK;
+                b.result  = result;
+            }
+        }
+        OK
+    }
+
+    // ── Scheduler / lifecycle ─────────────────────────────────────────────────
+
+    /// Unblock every caller whose deadline has passed (`now >= deadline`).
+    /// Called from the scheduler loop with the current PIT tick.
+    pub fn expire(&mut self, now: u64) {
+        for b in self.blocked.iter_mut() {
+            if b.blocked && b.deadline != NO_DEADLINE && now >= b.deadline {
+                b.blocked = false;
+                b.status  = ERR_TIMEOUT;
+                b.result  = 0;
+            }
+        }
+    }
+
+    /// A pool slot has died (`engine::destroy`).  Three cleanups, in order:
+    ///
+    /// 1. Callers blocked on the dead slot are unblocked with [`ERR_DEAD`].
+    /// 2. Requests the dead task sent *as a caller* are swept out of living
+    ///    callees' mailboxes — the dead slot may be reused, and a late
+    ///    `respond` must never touch the new occupant's blocked record.
+    /// 3. The dead slot's own records are cleared (it may itself have been a
+    ///    blocked caller, and may have had an outstanding incoming request).
+    pub fn cancel_waiters(&mut self, dead: usize) {
+        for b in self.blocked.iter_mut() {
+            if b.blocked && b.callee_slot == dead {
+                b.blocked = false;
+                b.status  = ERR_DEAD;
+                b.result  = 0;
+            }
+        }
+        for mb in self.mailboxes.iter_mut() {
+            if mb.req_valid && mb.caller_slot == dead {
+                *mb = IpcMailbox::blank();
+            }
+        }
+        if dead < IPC_SLOTS {
+            self.blocked[dead]   = IpcBlocked::blank();
+            self.mailboxes[dead] = IpcMailbox::blank();
+        }
+    }
+}
+
+// ── Kernel-global state and thin wrappers ─────────────────────────────────────
+//
+// The kernel owns exactly one [`IpcState`]; the wrappers below are the only
+// entry points used by `engine.rs` / `task.rs` / `scheduler.rs`.  Host-side
+// tests drive `IpcState` directly and never touch these.
+//
+// SAFETY: single-core cooperative kernel.  Mutations happen from one context
+// at a time: host fns run on the caller's fiber (between scheduler steps),
+// `pump` runs in scheduler context, `cancel_waiters` runs inside `destroy`
+// (scheduler/task_step context).  No ISR touches this state.
+
+static mut STATE: IpcState = IpcState::new();
+
+/// See [`IpcState::submit`].
+#[allow(dead_code)] // unused in host-test builds
+pub fn submit(caller: usize, callee: usize, func_name: &[u8], args: &[i32], deadline: u64) -> i32 {
+    unsafe { STATE.submit(caller, callee, func_name, args, deadline) }
+}
+
+/// See [`IpcState::note_error`].
+#[allow(dead_code)] // unused in host-test builds
+pub fn note_error(caller: usize, status: i32) {
+    unsafe { STATE.note_error(caller, status); }
+}
+
+/// See [`IpcState::last_status`].
+#[allow(dead_code)] // unused in host-test builds
+pub fn last_status(caller: usize) -> i32 {
+    unsafe { STATE.last_status(caller) }
+}
+
+/// See [`IpcState::take_response`].
+#[allow(dead_code)] // unused in host-test builds
+pub fn take_response(caller: usize) -> (i32, i64) {
+    unsafe { STATE.take_response(caller) }
+}
+
+/// See [`IpcState::is_blocked`].
+#[allow(dead_code)] // unused in host-test builds
+pub fn is_blocked(slot: usize) -> bool {
+    unsafe { STATE.is_blocked(slot) }
+}
+
+/// See [`IpcState::recv_pending`].
+#[allow(dead_code)] // unused in host-test builds
+pub fn recv_pending(slot: usize) -> bool {
+    unsafe { STATE.recv_pending(slot) }
+}
+
+/// See [`IpcState::argc`].
+#[allow(dead_code)] // unused in host-test builds
+pub fn argc(slot: usize) -> usize {
+    unsafe { STATE.argc(slot) }
+}
+
+/// See [`IpcState::arg`].
+#[allow(dead_code)] // unused in host-test builds
+pub fn arg(slot: usize, i: usize) -> i32 {
+    unsafe { STATE.arg(slot, i) }
+}
+
+/// See [`IpcState::copy_func_name`].
+#[allow(dead_code)] // unused in host-test builds
+pub fn copy_func_name(slot: usize, dst: &mut [u8]) -> i32 {
+    unsafe { STATE.copy_func_name(slot, dst) }
+}
+
+/// See [`IpcState::respond`].
+#[allow(dead_code)] // unused in host-test builds
+pub fn respond(slot: usize, result: i64) -> i32 {
+    unsafe { STATE.respond(slot, result) }
+}
+
+/// Scheduler hook: expire IPC deadlines (see [`IpcState::expire`]).
+#[allow(dead_code)] // unused in host-test builds
+pub fn pump(now: u64) {
+    unsafe { STATE.expire(now); }
+}
+
+/// Death hook: unblock waiters on a dead slot (see [`IpcState::cancel_waiters`]).
+#[allow(dead_code)] // unused in host-test builds
+pub fn cancel_waiters_for(dead: usize) {
+    unsafe { STATE.cancel_waiters(dead); }
+}

@@ -44,6 +44,12 @@ pub fn run() -> ! {
         // last iteration are already queued (see drivers::mouse).
         crate::drivers::mouse::pump();
 
+        // ── IPC deadline pump ─────────────────────────────────────────────────
+        // Unblock tasks whose `ipc.call` deadline has passed (IPC epic;
+        // docs/IPC_Agile_plan.md).  Runs every iteration so a timed-out
+        // caller resumes without waiting for a full round-robin pass.
+        crate::wasm::ipc::pump(crate::drivers::pit::ticks());
+
         // ── Shell turn ────────────────────────────────────────────────────────
         let _had_input = crate::shell::input::poll_once(&mut shell);
 
