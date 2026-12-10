@@ -32,6 +32,7 @@ extern "C" {
     fn fb_text(x: i32, y: i32, ptr: i32, len: i32, fg: i32, bg: i32, scale: i32);
     fn fb_pixel(x: i32, y: i32) -> i32;
     fn sleep_ms(ms: i32);
+    fn uptime_ms() -> i32;
     fn args_get(ptr: i32, cap: i32) -> i32;
     fn print(ptr: i32, len: i32);
     fn print_int(x: i32);
@@ -282,6 +283,9 @@ fn arg_mode() -> Layout {
     for tok in buf[..n].split(|&b| b == 0) {
         if tok == b"selftest" {
             return Layout::Selftest;
+        }
+        if tok == b"perf" {
+            return Layout::Perf;
         }
         if let Some(k) = parse_uint(tok) {
             if (1..=MAX_WINDOWS as u32).contains(&k) {
@@ -552,6 +556,72 @@ fn selftest(w: i32, h: i32) {
     }
 }
 
+// ── Performance audit (Sprint 6) ──────────────────────────────────────────────
+
+/// `wm perf` — time full repaints and damage-only frames at the real screen
+/// size, print µs/op to serial.  A *full repaint* is [`paint_all`] (desktop +
+/// menu bar + every window + menu + alert + cursor); a *damage frame* is one
+/// dirty rect drained exactly like the main loop (restore underneath →
+/// window layer → menu → alert → cursor).  Timings are loop averages off
+/// `env.uptime_ms` (ms resolution), so per-op precision is ~µs.  Run under
+/// the MCP QEMU (KVM) for meaningful numbers — sandbox-launched QEMU is TCG.
+fn perf(w: i32, h: i32) {
+    let mut s = WmState::new(w, h);
+    s.layout(Layout::Perf);
+    paint_all(&mut s); // warm the frame
+
+    const FULL_N: i32 = 100;
+    const DMG_N: i32 = 1000;
+    let win_rect = s.windows[0].unwrap().rect();
+
+    // Yield every iteration (sleep_ms(0)), exactly like the real main loop:
+    // without it the 50 ms PIT watchdog force-suspends a non-yielding task
+    // mid-measurement and the suspend gap inflates every timing.
+    let t0 = unsafe { uptime_ms() };
+    for _ in 0..FULL_N {
+        paint_all(&mut s);
+        unsafe { sleep_ms(0) };
+    }
+    let t1 = unsafe { uptime_ms() };
+
+    let t2 = unsafe { uptime_ms() };
+    for _ in 0..DMG_N {
+        s.dirty.add(win_rect);
+        let n = s.dirty.len();
+        for i in 0..n {
+            if let Some(r) = s.dirty.get(i) {
+                restore_rect(r, w, h);
+            }
+        }
+        s.dirty.clear();
+        paint_windows(&s);
+        draw_menu(&s);
+        draw_alert(&s);
+        draw_cursor(&s.cursor);
+        unsafe { sleep_ms(0) };
+    }
+    let t3 = unsafe { uptime_ms() };
+
+    let full_us = (t1 - t0) as i32 * 1000 / FULL_N;
+    let dmg_us = (t3 - t2) as i32 * 1000 / DMG_N;
+    unsafe {
+        let m = b"perf: full repaint ";
+        print(m.as_ptr() as i32, m.len() as i32);
+        print_int(full_us);
+        let m = b" us/op over ";
+        print(m.as_ptr() as i32, m.len() as i32);
+        print_int(FULL_N);
+        let m = b" full repaints; damage frame ";
+        print(m.as_ptr() as i32, m.len() as i32);
+        print_int(dmg_us);
+        let m = b" us/op over ";
+        print(m.as_ptr() as i32, m.len() as i32);
+        print_int(DMG_N);
+        let m = b" damage frames\n";
+        print(m.as_ptr() as i32, m.len() as i32);
+    }
+}
+
 // ── Main loop ──────────────────────────────────────────────────────────────────
 
 #[no_mangle]
@@ -571,6 +641,10 @@ pub extern "C" fn main() {
     let mode = arg_mode();
     if mode == Layout::Selftest {
         selftest(w, h);
+        return; // GUI auto-release brings the shell back
+    }
+    if mode == Layout::Perf {
+        perf(w, h);
         return; // GUI auto-release brings the shell back
     }
 

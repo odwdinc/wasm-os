@@ -495,6 +495,8 @@ pub enum Layout {
     Cascade(u32),
     /// Fixed positions for the deterministic selftest.
     Selftest,
+    /// Performance-audit layout (same windows as [`Layout::Selftest`]).
+    Perf,
 }
 
 /// The complete window-manager state: cursor, window list with z-order and
@@ -1059,7 +1061,7 @@ impl WmState {
                     self.add_window(win);
                 }
             }
-            Layout::Selftest => {
+            Layout::Selftest | Layout::Perf => {
                 self.add_window(win_at(self.blank_window(1), 100, 100, b"Alpha"));
                 self.add_window(win_at(self.blank_window(2), 200, 180, b"Beta"));
             }
