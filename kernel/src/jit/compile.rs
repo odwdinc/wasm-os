@@ -568,6 +568,232 @@ fn jit_memory_fill_fn_addr() -> u64 {
     jit_memory_fill as *const () as usize as u64
 }
 
+// ── Saturating float→int truncation (0xFC sub 0–7) ────────────────────────────
+
+/// Emit code for the `0xFC` trunc_sat family.
+///
+/// Sub-opcode map (verified against the spec and `wat2wasm`):
+///   0 `i32.trunc_sat_f32_s`  1 `i32.trunc_sat_f32_u`
+///   2 `i32.trunc_sat_f64_s`  3 `i32.trunc_sat_f64_u`
+///   4 `i64.trunc_sat_f32_s`  5 `i64.trunc_sat_f32_u`
+///   6 `i64.trunc_sat_f64_s`  7 `i64.trunc_sat_f64_u`
+///
+/// Boundary classification runs in the integer domain on the IEEE-754 bit
+/// pattern (monotonic for same-sign values), matching the interpreter
+/// bit-for-bit:
+///   s variants: NaN→0, ≥+T→MAX, <−T→MIN, else truncate toward zero
+///   u variants: NaN or <0→0, ≥2·T→unsigned MAX, else truncate
+/// with T = 2^31/2^63 (result width).  The in-range truncation is a single
+/// `cvttss2si`/`cvttsd2si`.  For the u64 variants an input in
+/// [2^63, 2^64) overflows the 64-bit convert (INT64_MIN sentinel); the
+/// fixup computes `a − 2^63` — exact in both formats — converts it, and
+/// re-sets the top bit.
+///
+/// Registers: rax (bits → result), rdx (bits), rcx (magnitude), r8/r9
+/// (constants), xmm0 (convert), xmm1 + edi/rcx (u64 fixup).  R12–R15
+/// (WASM stack base, locals, globals, memory) are untouched.
+fn emit_trunc_sat(buf: &mut CodeBuf, sub: u32) {
+    let is_f32 = matches!(sub, 0 | 1 | 4 | 5);
+    let is_u   = sub & 1 == 1;
+    let res64  = sub >= 4;
+
+    // IEEE-754 bit patterns for the classification thresholds.
+    let (mag_mask, nan_thresh) = if is_f32 {
+        (0x0000_0000_7FFF_FFFFu64, 0x0000_0000_7F80_0000u64) // |bits| mask, +inf
+    } else {
+        (0x7FFF_FFFF_FFFF_FFFFu64, 0x7FF0_0000_0000_0000u64)
+    };
+    // s variants: +T / −T as raw bit patterns (T = 2^31/2^63).
+    let (t_pos, t_neg) = match sub {
+        0 => (0x4F00_0000u64, 0xCF00_0000u64),                     // ±2^31 as f32
+        2 => (0x41E0_0000_0000_0000u64, 0xC1E0_0000_0000_0000u64), // ±2^31 as f64
+        4 => (0x5F00_0000u64, 0xDF00_0000u64),                     // ±2^63 as f32
+        6 => (0x43E0_0000_0000_0000u64, 0xC3E0_0000_0000_0000u64), // ±2^63 as f64
+        _ => (0, 0),
+    };
+    // u variants: upper bound 2·T as a raw bit pattern.
+    let t_u = match sub {
+        1 => 0x4F80_0000u64,            // 2^32 as f32
+        3 => 0x41F0_0000_0000_0000u64,  // 2^32 as f64
+        5 => 0x5F80_0000u64,            // 2^64 as f32
+        7 => 0x43F0_0000_0000_0000u64,  // 2^64 as f64
+        _ => 0,
+    };
+
+    // Forward-jump patch sites: (rel32 operand offset, label id).
+    const L_ZERO: u8 = 0; // NaN / negative → 0
+    const L_MAX:  u8 = 1; // signed MAX or unsigned MAX
+    const L_NEG:  u8 = 2; // negative-overflow check (s variants)
+    const L_MIN:  u8 = 3; // signed MIN (s variants)
+    const L_FIX:  u8 = 4; // u64 bias fixup (sub 5/7)
+    const L_END:  u8 = 5; // end of the constant blocks (skip target)
+    let mut ppos = [usize::MAX; 5];
+    let mut plab = [0u8; 5];
+    let mut pn = 0usize;
+    // Block start positions, captured during emission and patched at the end.
+    // l_zero/l_max are assigned unconditionally; the rest only on their arm.
+    let l_zero: usize;
+    let l_max: usize;
+    let mut l_neg = 0usize;
+    let mut l_min = 0usize;
+    let mut l_fix = 0usize;
+    macro_rules! fwd_jcc {
+        ($cc:expr, $lab:expr) => {{
+            buf.emit_u8(0x0F);
+            buf.emit_u8($cc);
+            ppos[pn] = buf.pos();
+            buf.emit_u32(0);
+            plab[pn] = $lab;
+            pn += 1;
+        }};
+    }
+    // `cmp dst, src` (CMP r64, r/m64 — reg field is dst; REX.R/REX.B must
+    // match, so this is emitted directly rather than via emit_cmp_rr).
+    macro_rules! cmp64 {
+        ($dst:expr, $src:expr) => {{
+            buf.emit_rex_rr($dst, $src);
+            buf.emit_u8(0x3B);
+            buf.emit_modrm_rr($dst, $src);
+        }};
+    }
+
+    // Pop the value; copy the bits for the sign test and the conversion.
+    buf.emit_pop(Reg::Rax);
+    buf.emit_mov_rr(Reg::Rdx, Reg::Rax);
+    buf.emit_mov_rr(Reg::Rcx, Reg::Rax);
+
+    // NaN test: |bits| > +inf bits (quiet and signaling, both signs).
+    buf.emit_mov_ri64(Reg::R8, mag_mask);
+    buf.emit_and_rr(Reg::Rcx, Reg::R8);
+    buf.emit_mov_ri64(Reg::R9, nan_thresh);
+    cmp64!(Reg::Rcx, Reg::R9);
+    fwd_jcc!(0x87, L_ZERO); // ja zero
+
+    // Sign bit: f32 in bit 31 (upper slot half is zero), f64 in bit 63.
+    if is_f32 {
+        buf.emit_u8(0x85); // test edx, edx (32-bit)
+        buf.emit_modrm_rr(Reg::Rdx, Reg::Rdx);
+    } else {
+        buf.emit_test_rr(Reg::Rdx);
+    }
+
+    if is_u {
+        fwd_jcc!(0x88, L_ZERO); // js zero (negative → 0; -0.0 included)
+        buf.emit_mov_ri64(Reg::R9, t_u);
+        cmp64!(Reg::Rdx, Reg::R9);
+        fwd_jcc!(0x83, L_MAX); // jae umax (≥ 2^32/2^64)
+    } else {
+        fwd_jcc!(0x88, L_NEG); // js neg
+        buf.emit_mov_ri64(Reg::R9, t_pos);
+        cmp64!(Reg::Rdx, Reg::R9);
+        fwd_jcc!(0x83, L_MAX); // jae max (≥ +2^31/2^63)
+        l_neg = buf.pos();
+        buf.emit_mov_ri64(Reg::R9, t_neg);
+        cmp64!(Reg::Rdx, Reg::R9);
+        fwd_jcc!(0x87, L_MIN); // ja min (< −2^31/2^63)
+        // In-range negatives fall through to the conversion below.
+    }
+
+    // ── Conversion (reached only for in-range values) ──
+    // Always the 64-bit form.  The 32-bit cvttss2si/cvttsd2si store the
+    // integer indefinite value (80000000h) when the source overflows the
+    // signed destination — which i32.trunc_sat_*_u hits for inputs in
+    // [2^31, 2^32) that the classification above lets through.  The 64-bit
+    // form is exact for every in-range input and already yields the
+    // sign-/zero-extended i64 the interpreter pushes, so no extension is
+    // needed after it.
+    if is_f32 {
+        buf.emit_u8(0x66); buf.emit_u8(0x0F); buf.emit_u8(0x6E); buf.emit_u8(0xC2); // movd xmm0, edx
+        buf.emit_u8(0xF3); buf.emit_u8(0x48); buf.emit_u8(0x0F); buf.emit_u8(0x2C); buf.emit_u8(0xC0); // cvttss2si rax, xmm0
+    } else {
+        buf.emit_u8(0x66); buf.emit_u8(0x48); buf.emit_u8(0x0F); buf.emit_u8(0x6E); buf.emit_u8(0xC2); // movq xmm0, rdx
+        buf.emit_u8(0xF2); buf.emit_u8(0x48); buf.emit_u8(0x0F); buf.emit_u8(0x2C); buf.emit_u8(0xC0); // cvttsd2si rax, xmm0
+    }
+    if sub == 5 || sub == 7 {
+        // u64: an input ≥ 2^63 overflows the signed 64-bit convert → the
+        // integer indefinite value (negative) → take the bias-fixup path.
+        buf.emit_test_rr(Reg::Rax);
+        fwd_jcc!(0x88, L_FIX);
+    }
+
+    let l_done = buf.pos();
+    buf.emit_push(Reg::Rax);
+    // The conversion path falls through here — skip the constant blocks
+    // (patched to l_end below).  Without this it would run into the ZERO
+    // block and push a second time.
+    buf.emit_u8(0xE9);
+    ppos[pn] = buf.pos();
+    buf.emit_u32(0);
+    plab[pn] = L_END;
+    pn += 1;
+    macro_rules! jmp_done {
+        () => {{
+            let rel = (l_done as i64 - (buf.pos() as i64 + 5)) as i32;
+            buf.emit_jmp_rel32(rel);
+        }};
+    }
+
+    // ── Constant-result blocks ──
+    l_zero = buf.pos();
+    buf.emit_xor_rr(Reg::Rax, Reg::Rax); // NaN / negative → 0
+    jmp_done!();
+
+    l_max = buf.pos();
+    if is_u {
+        if res64 { buf.emit_mov_ri64(Reg::Rax, 0xFFFF_FFFF_FFFF_FFFFu64); } // u64::MAX
+        else     { buf.emit_mov_ri32(Reg::Rax, 0xFFFF_FFFF); }              // u32::MAX
+    } else {
+        if res64 { buf.emit_mov_ri64(Reg::Rax, 0x7FFF_FFFF_FFFF_FFFFu64); } // i64::MAX
+        else     { buf.emit_mov_ri32(Reg::Rax, 0x7FFF_FFFF); }              // i32::MAX
+    }
+    jmp_done!();
+
+    if !is_u {
+        l_min = buf.pos();
+        if res64 {
+            buf.emit_mov_ri64(Reg::Rax, 0x8000_0000_0000_0000u64); // i64::MIN
+        } else {
+            buf.emit_mov_ri32(Reg::Rdi, 0x8000_0000);       // i32::MIN bits
+            buf.emit_movsxd_r64_r32(Reg::Rax, Reg::Rdi);    // sign-extend
+        }
+        jmp_done!();
+    }
+
+    if sub == 5 || sub == 7 {
+        // u64 fixup: (a − 2^63) is exact for a ∈ [2^63, 2^64) in both
+        // formats; convert it and re-set the top bit.
+        l_fix = buf.pos();
+        if is_f32 {
+            buf.emit_mov_ri32(Reg::Rdi, 0x5F00_0000); // +2^63 as f32
+            buf.emit_u8(0x66); buf.emit_u8(0x0F); buf.emit_u8(0x6E); buf.emit_u8(0xCF);       // movd xmm1, edi
+            buf.emit_u8(0xF3); buf.emit_u8(0x0F); buf.emit_u8(0x5C); buf.emit_u8(0xC1);       // subss xmm0, xmm1
+            buf.emit_u8(0xF3); buf.emit_u8(0x48); buf.emit_u8(0x0F); buf.emit_u8(0x2C); buf.emit_u8(0xC0); // cvttss2si rax
+        } else {
+            buf.emit_mov_ri64(Reg::Rcx, 0x43E0_0000_0000_0000u64); // +2^63 as f64
+            buf.emit_u8(0x66); buf.emit_u8(0x48); buf.emit_u8(0x0F); buf.emit_u8(0x6E); buf.emit_u8(0xC9); // movq xmm1, rcx
+            buf.emit_u8(0xF2); buf.emit_u8(0x0F); buf.emit_u8(0x5C); buf.emit_u8(0xC1);       // subsd xmm0, xmm1
+            buf.emit_u8(0xF2); buf.emit_u8(0x48); buf.emit_u8(0x0F); buf.emit_u8(0x2C); buf.emit_u8(0xC0); // cvttsd2si rax
+        }
+        buf.emit_mov_ri64(Reg::Rcx, 0x8000_0000_0000_0000u64);
+        buf.emit_or_rr(Reg::Rax, Reg::Rcx);
+        jmp_done!();
+    }
+
+    // ── Resolve forward jumps ──
+    let l_end = buf.pos();
+    for i in 0..pn {
+        let target = match plab[i] {
+            L_ZERO => l_zero,
+            L_MAX  => l_max,
+            L_NEG  => l_neg,
+            L_MIN  => l_min,
+            L_FIX  => l_fix,
+            _      => l_end,
+        };
+        buf.patch_rel32(ppos[i], ppos[i] + 4, target);
+    }
+}
+
 // ── Main compile function ─────────────────────────────────────────────────────
 
 /// JIT-compile one WASM function body.
@@ -1902,8 +2128,8 @@ pub fn jit_compile_body(
                 let Some((sub, n)) = read_u32_leb128(&body[ip..]) else { return false; };
                 ip += n;
                 match sub {
-                    // trunc_sat (0–7): float→int, treat as no-op (value already on stack as bits)
-                    0..=7 => {}
+                    // trunc_sat (0–7): float→int with saturation — emit_trunc_sat.
+                    0..=7 => emit_trunc_sat(buf, sub),
                     // data.drop (9): skip data segment index LEB128
                     9 => {
                         let Some((_, n2)) = read_u32_leb128(&body[ip..]) else { return false; };
