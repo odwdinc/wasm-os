@@ -315,3 +315,70 @@ injection moves the cursor.  So detection's enable/ID step is timing out
 (likely under fast KVM boots) while the driver keeps functioning.  Not a
 Sprint 1 blocker (the damage path is injection- and IRQ-driven), but the
 detection timeout deserves a look before Sprint 2 relies on buttons.
+
+---
+
+## 2026-12-10 — Sprint 2: window model + dragging
+
+Overlapping System-1 windows: chrome, title-bar drag, raise-on-press,
+close box, z-order, deterministic launch layouts, and the golden-pixel
+selftest.
+
+### `core.rs` — window model (pure, host-tested)
+
+`Window { id, x, y, w, h, z, title }` with a fixed `[u8; 16]` title (no
+allocator); `z` is the stacking order, `z_top` the counter.  Pure input API:
+`hit(x, y)` → frontmost `(index, HitRegion)` (CloseBox / ZoomBox / TitleBar /
+Content), `press` (close · raise+grab · raise), `move_to` (grab offset,
+clamped to `[0, W-w] × [MENUBAR_H, H-h]`), `release`.  `paint_order()`
+returns indices back-to-front by z (insertion sort over ≤8 windows).
+`layout()` builds Demo (centred), Cascade(n) (24 px steps), Selftest (fixed)
+arrangements.  Damage: raise/close damage the window rect; a drag step
+damages old + new rects.  The renderer restores damaged rects (desktop /
+menu bar) and then repaints the whole window layer back-to-front — idempotent
+outside the damage region, so a damage frame is always consistent without
+needing per-window damage bookkeeping.
+
+### `draw.rs` — chrome
+
+1 px black border, 24 px title bar (close box left, zoom box right — inert
+until Sprint 3), centred title, separator line, white content area with the
+window name.  Immediate mode via `fb_rect`/`fb_text` only.  The optional 2 px
+drop shadow is a stretch item — skipped.
+
+### Launch + selftest
+
+`wm` / `wm N` / `wm selftest` via `env.args_get` (NUL-separated argv).
+`wm selftest` feeds a scripted event sequence through the core (raise → slide
+aside → close → drag-clamp), asserts state, then repaints and checks golden
+pixels with `fb_pixel` (menubar, desktop, window border, title bar, content,
+closed-window area) — prints `SELFTEST PASS/FAIL: <why>` on serial, then
+returns so GUI mode auto-releases.  Verified on the live kernel: `SELFTEST
+PASS` + `[task 0] done` + prompt redraw.
+
+One ordering bug caught while tracing the script before shipping: after a
+raise, the raised window's rect can cover *another* window's close box at a
+higher z, so a close press there raises instead of closing.  The script now
+slides the raised window aside first; the frontmost-hit rule itself is
+covered by a unit test.
+
+### E2E (headless, MCP QEMU + screenshots)
+
+- Demo window centred with full chrome; injected drag (press title → move →
+  release) moved it exactly, old position restored cleanly.
+- Close-box press removed the window with no residue.
+- `wm 3`: three cascaded windows, correct initial z-order; content-press
+  raise re-stacked them visibly (Window 1 front, Window 2 reduced to its zoom
+  box + a tab).
+- `wm selftest` → `SELFTEST PASS`, auto-release, clean terminal.
+- Host sweep: 47 tests (i32_ops 9, keyboard 7, mouse 6, userland 10,
+  wm_core 15).  The QEMU suite was not re-run this sprint — the kernel is
+  unchanged; its Sprint-1 green run still stands.
+
+### Observation
+
+One QMP `mouse_move` with `repeat=5` landed as clamped/extra packets (cursor
+ended at (0,50) instead of (60,100), packet count +5 over expected); single-
+packet moves and shell `mouse` injection are exact (verified repeatedly).
+Not chased — the injection path is the E2E source of record; if the repeat
+path matters later, re-test against the QMP `input-send-event` semantics.

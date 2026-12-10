@@ -1,6 +1,7 @@
 # Epic: Window Manager — a System 1.0-style GUI in userland WASM
 
-> **Status (2026-12-10).** Planned, not started. This epic adds the three
+> **Status (2026-12-10).** In progress — Sprints 0–1 complete (work log:
+> [`wm_work.md`](wm_work.md)); Sprints 2–6 remaining. This epic adds the three
 > pieces a GUI needs on top of the current text OS: a **PS/2 mouse driver**
 > (kernel), **graphics fast-path host functions** (kernel), and the **window
 > manager itself** — a WASM task in `userland/wm/` that owns the screen and
@@ -132,9 +133,10 @@ listings, `edit` output) still flows to the **serial** console via the
 (shell `clear`) is gated so it can't wipe the GUI. Registration binds to the
 calling task's `CURRENT_TASK_SLOT` and is **auto-released on every
 task-exit path** (kill, trap, `env.exit`), at which point the prompt
-redraws. A killed or crashing WM can never strand the shell. The WM's
-~4 Hz periodic full repaint is kept only as cheap insurance; it is no
-longer load-bearing.
+redraws. A killed or crashing WM can never strand the shell. (The ~4 Hz
+periodic full repaint this plan originally kept as cheap insurance was
+**removed after Sprint 1 E2E**: erasing the whole framebuffer to redraw it
+flickered at 4 Hz. The shipped model is damage-only redraw.)
 
 ### Scheduling & screen ownership
 
@@ -251,38 +253,46 @@ moves the cursor (manual check, recorded in the work log).
 that follows the mouse — with the WM running as a well-behaved task.
 
 ### Deliverables:
-* [ ] Kernel graphics fast paths in `vga.rs` + host fns: `fb_rect` (row
+* [x] Kernel graphics fast paths in `vga.rs` + host fns: `fb_rect` (row
   writes under one lock, clipped, BGR-aware), `fb_text` (existing FONT,
   `scale` param, bg fill per cell), `fb_dims`, `fb_pixel`. Register all in
   `init_host_fns`; raise `MAX_HOST_FUNCS` to 64.
-* [ ] Kernel **GUI mode** (exclusive screen ownership):
-  - `GUI_TASK_SLOT` state next to `CURRENT_TASK_SLOT` in `engine.rs`;
+  — *shipped; registry now 33 `env` + 14 `net` = 47.*
+* [x] Kernel **GUI mode** (exclusive screen ownership):
+  - [x] `GUI_TASK_SLOT` state next to `CURRENT_TASK_SLOT` in `engine.rs`;
     `env.gui_acquire()` binds it to the calling task's slot (returns -1 if
     the screen is already owned); `env.gui_release()` clears it (owner
     only).
-  - Suppression while registered: `vga::_print` becomes a no-op (the
+  - [x] Suppression while registered: `vga::_print` becomes a no-op (the
     `print!` macro's serial half is untouched — prompt echo, task messages
     and autocomplete listings all still reach the serial console);
     `vga::clear_screen` is gated so shell `clear` can't wipe the GUI.
-  - **Auto-release on every task-exit path**: `task_step` completion/error,
+  - [x] **Auto-release on every task-exit path**: `task_step` completion/error,
     `task_kill` (Ctrl+C and `task-kill`), and `env.exit` — if the dying
     slot owns the screen, clear the registration and `request_render()` so
     the prompt returns.
-* [ ] WM calls `gui_acquire()` once at boot (after `fb_dims`); no explicit
+    — *shipped via one chokepoint: `engine::destroy(handle)` — every exit
+    path funnels through it.  Release sites also `clear_screen()`: without
+    it the prompt redrew over the frozen WM frame at the stale text-cursor
+    row (Sprint 1 bug fix).*
+* [x] WM calls `gui_acquire()` once at boot (after `fb_dims`); no explicit
   release needed in practice thanks to auto-release.
-* [ ] `userland/wm/` crate: `Cargo.toml` (cdylib, `name = "wm"`,
+* [x] `userland/wm/` crate: `Cargo.toml` (cdylib, `name = "wm"`,
   wasm32-unknown-unknown, `opt-level = 'z'`, **no dependencies** — fixed
   arrays, no allocator), built automatically by `tools/wasm-pack.sh`, packed
   to disk by the image pipeline → the `wm` shell command appears via the
   existing `.wasm` command discovery.
-* [ ] WM host declarations (`#[link(wasm_import_module = "env")]`) for
+* [x] WM host declarations (`#[link(wasm_import_module = "env")]`) for
   `mouse_state`, `fb_rect`, `fb_text`, `fb_dims`, `fb_pixel`, `sleep_ms`,
   `uptime_ms`, `args_get`.
-* [ ] `userland/wm/src/core.rs` — pure state machine scaffold (events in →
+  — *shipped as a bare `extern "C"` block: on wasm32-unknown-unknown that
+  defaults to the `"env"` import module (verified in the emitted imports),
+  so no link attribute is needed.*
+* [x] `userland/wm/src/core.rs` — pure state machine scaffold (events in →
   state out, no host calls): cursor position/buttons, dirty-rect set,
   window list (empty for now). This file is the unit-test surface for
   Sprints 2–5.
-* [ ] WM main loop: query `fb_dims` at boot; draw **desktop** (solid 50 %
+* [x] WM main loop: query `fb_dims` at boot; draw **desktop** (solid 50 %
   gray `0x555555` for milestone 1; 2×2 dither is a stretch item — doable
   with alternating `fb_rect` stripes or a later `fb_pattern`); draw the
   **menu bar strip** (24 px, dark, placeholder items: apple glyph, `File`,
@@ -291,9 +301,16 @@ that follows the mouse — with the WM running as a well-behaved task.
   `sleep_ms(0)` yield every frame; periodic full repaint every ~250 ms
   (insurance only — GUI mode already prevents clobbering); damage-rect
   redraw on mouse movement.
-* [ ] Cursor hygiene: each frame, damage the old and new cursor rects so no
+  — *deviation: the periodic full repaint was **removed** after Sprint 1
+  E2E.  Erasing the whole framebuffer to redraw it produced 4 Hz flicker
+  windows, stretched to tens of ms when a PIT preemption landed mid-fill
+  while holding the `WRITER` lock.  Damage-only redraw ships; idle frames
+  cost zero host calls.  GUI mode already prevents clobbering, so the
+  insurance pass was not load-bearing.*
+* [x] Cursor hygiene: each frame, damage the old and new cursor rects so no
   ghost trail accumulates.
-* [ ] `cargo test` for the core scaffold (host-side, no wasm needed).
+* [x] `cargo test` for the core scaffold (host-side, no wasm needed).
+  — *9 tests in `wasm-test/tests/wm_core.rs`.*
 
 ### Success:
 MCP screenshot shows the gray desktop, menu bar strip, and an arrow that
@@ -313,25 +330,38 @@ golden checksum still passes (no kernel regression).
 close — the core of the milestone.
 
 ### Deliverables:
-* [ ] `core.rs`: `Window { id, x, y, w, h, z, title }`, z-ordering (raise on
+* [x] `core.rs`: `Window { id, x, y, w, h, z, title }`, z-ordering (raise on
   click), `MAX_WINDOWS = 8`; deterministic initial layout (`wm` → one demo
   window centred; `wm N` → N cascaded windows; `wm selftest` → fixed
   positions).
-* [ ] `draw.rs`: window chrome — 1 px black border, title bar (24 px) with
+  — *shipped; title is a fixed `[u8; 16]` (no allocator), launch arg parsed
+  via `env.args_get` (NUL-separated argv).*
+* [x] `draw.rs`: window chrome — 1 px black border, title bar (24 px) with
   **close box** (left), centred title via `fb_text`, **zoom box** (right,
   inert until Sprint 3), white content area with the window's name; optional
   2 px drop shadow (stretch).
-* [ ] Input handling in `core.rs` (pure): press inside title bar (outside
+  — *shipped; the 2 px drop shadow stretch item was skipped.*
+* [x] Input handling in `core.rs` (pure): press inside title bar (outside
   the boxes) → raise + begin drag with grab offset; motion → move window,
   clamped to screen and to `y ≥ MENUBAR_H`; release → end drag. Press
   elsewhere in a window → raise only. Press on close box → close window.
   Dirty-rect redraw of old + new window rect while dragging.
-* [ ] `core.rs` unit tests: hit-test regions, drag clamping (screen edges +
+  — *shipped; the renderer repaints the window layer back-to-front after
+  restoring damaged rects, so a damage frame is always consistent.*
+* [x] `core.rs` unit tests: hit-test regions, drag clamping (screen edges +
   menu bar), raise ordering, close-box hit.
-* [ ] Selftest scaffold: `wm selftest` runs a scripted event sequence
+  — *6 new tests (15 wm_core total): hit regions + frontmost priority,
+  close-box press, raise + grab, drag move/clamp/release, damage rects,
+  layout modes.*
+* [x] Selftest scaffold: `wm selftest` runs a scripted event sequence
   through the core and asserts state + golden pixels via `fb_pixel`
   (deterministic, no timing dependence), printing `SELFTEST PASS/FAIL` on
   serial — the NES golden-checksum pattern applied to the GUI.
+  — *shipped and verified on the live kernel (`SELFTEST PASS`); normal
+  completion auto-releases GUI mode.  One ordering bug caught while tracing
+  the script (a raised window can cover another window's close box — the
+  script slides the raised window aside before closing); the hit-test
+  frontmost rule is covered by a unit test.*
 
 ### Success:
 Injected-mouse drag moves a window smoothly (screenshot shows correct
