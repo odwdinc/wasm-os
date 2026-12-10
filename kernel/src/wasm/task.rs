@@ -4,9 +4,9 @@
 //! carries a [`TaskState`] that drives the round-robin scheduler in
 //! [`crate::scheduler`].
 //!
-//! The interpreter's own stacks (value, call, control) are the saved
-//! execution state — no separate snapshot is needed because the
-//! interpreter is never reset between yield/resume cycles.
+//! A task's execution state is its private fiber stack in the engine:
+//! yielding switches away from it and resuming switches back, so no
+//! interpreter state is serialised or reset between yield/resume cycles.
 
 use super::engine::{self, RunError, TaskResult, MAX_INSTANCES};
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -54,7 +54,8 @@ pub enum TaskState {
     /// Called `env.sleep_ms`; will become [`TaskState::Suspended`] once
     /// [`crate::drivers::pit::ticks`] reaches the stored wake tick.
     Sleeping(u64),
-    /// Ran to completion or was killed via [`task_kill`].
+    /// Never constructed: completed and killed tasks are removed from the
+    /// queue instead (see [`task_step`] and [`task_kill`]).
     #[allow(dead_code)]
     Done,
 }

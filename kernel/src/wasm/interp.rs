@@ -1,15 +1,13 @@
 //! WASM stack-machine interpreter.
 //!
 //! State lives in fixed-size arrays.  The single exception is the
-//! per-call-frame storage (`frames`), which is heap-boxed via `alloc::boxed`
-//! to keep the [`Interpreter`] struct small enough to construct on a
-//! conventional thread stack — embedding `[Frame; CALL_DEPTH]` inline would
-//! put ~`MAX_LOCALS * 8 * CALL_DEPTH` bytes on the stack during
-//! `Interpreter::new`, which overflowed once `MAX_LOCALS` had to grow to
-//! accommodate rustc-generated WASM with 200+ locals per function.
-//! Construction uses `alloc::vec![BLANK_FRAME; CALL_DEPTH].into_boxed_slice()`
-//! so the big array is built directly on the heap and never lands on the
-//! stack at all.
+//! per-call-frame storage (`frames`), which is heap-boxed via `alloc::boxed`:
+//! each [`Frame`] embeds `[i64; MAX_LOCALS]`, so an inline `[Frame; CALL_DEPTH]`
+//! would put ~`MAX_LOCALS * 8 * CALL_DEPTH` bytes in every copy of the
+//! [`Interpreter`] value (including the `Result<Self, _>` built by
+//! `Interpreter::new`).  Construction uses
+//! `alloc::vec![BLANK_FRAME; CALL_DEPTH].into_boxed_slice()` so the big array
+//! is built directly on the heap.
 //!
 //! # Execution model
 //!
@@ -18,10 +16,12 @@
 //! - Host imports are resolved at instantiation time and stored as raw
 //!   function pointers in `host_fns`, so there is no name-lookup overhead
 //!   at call sites.
-//! - Cooperative yielding is implemented by returning
-//!   [`InterpError::Yielded`] from a host function; the call stack is
-//!   left intact so [`Interpreter::resume`] can continue exactly where
-//!   execution paused.
+//! - Cooperative yielding happens in the engine, not here: `env.yield` and
+//!   `env.sleep_ms` switch from the task's fiber stack to the engine stack
+//!   and return `Ok(())`, so the native call chain is preserved verbatim.
+//!   The dispatch loop returns [`InterpError::Yielded`] only when the
+//!   `yield_requested` flag is set or a JIT-compiled host call reported a
+//!   yield through the JIT yield flag.
 
 use super::loader::{Module, read_u32_leb128};
 use super::opcode;
@@ -55,20 +55,18 @@ pub const MAX_FUNCS:      usize = 512;
 pub const MAX_TYPES:      usize = 128;
 /// Maximum locals per function frame (parameters + declared locals).
 ///
-/// rustc-generated WASM (e.g. complex match expansions in `runes`) can hit
-/// 200+ locals in a single function; 64 was insufficient.  Note the cost:
-/// each interpreter [`Frame`] embeds `[i64; MAX_LOCALS]` and there are
-/// `CALL_DEPTH` frames per [`Interpreter`], so every +N here costs
-/// `CALL_DEPTH * MAX_INSTANCES * 8 * N` bytes of static memory.
-/// The JIT also zero-initialises this many slots per call site at runtime.
+/// Each interpreter [`Frame`] embeds `[i64; MAX_LOCALS]`; frames are
+/// heap-boxed, so this costs `CALL_DEPTH * 8 * MAX_LOCALS` bytes of heap per
+/// instance.  The JIT also zero-initialises this many slots per call site.
 pub const MAX_LOCALS:     usize = 128;
 /// Maximum number of global variables.
 pub const MAX_GLOBALS:    usize = 32;
 /// Maximum number of function-table entries (for `call_indirect`).
 ///
-/// rustc/lld emit one active element segment per module with a **base offset
-/// of 1** (slot 0 is left uninitialised), and the table it declares grows with
-/// the number of `dyn Trait` vtables.  Measured requirements:
+/// Element segments can start at a base offset > 0 (rustc/lld emit a base
+/// offset of 1, leaving slot 0 uninitialised), so the limit must cover
+/// offset + entry count.  Measured `table_size` requirements of the current
+/// userland modules:
 ///
 /// | module     | table entries |
 /// |------------|---------------|
@@ -78,10 +76,7 @@ pub const MAX_GLOBALS:    usize = 32;
 /// | doom.wasm  |            63 |
 /// | nes.wasm   |           111 |
 ///
-/// 64 was too small: `nes.wasm`'s segment (offset 1, 110 entries) was silently
-/// truncated to indices 1..63 while `table_size` still reported 110, so every
-/// `call_indirect` at index >= 64 fell through to `IndirectCallNull` (and
-/// indices 64..109 would have read out of bounds).  256 leaves ~2.3x headroom.
+/// 256 leaves ~2.3x headroom over the largest module.
 pub const MAX_TABLE:      usize = 256;
 
 
@@ -100,9 +95,9 @@ const NO_ELSE: usize = usize::MAX;
 // ── jit_shadow snapshot buffers ───────────────────────────────────────────────
 // Snapshotting is needed because malloc/free mutate wasm linear memory; without
 // save/restore the shadow interpreter sees post-JIT state and returns wrong values.
-// Must be sized to MAX_MEM_PAGES (128 = 8 MiB) because malloc-style callees can
-// grow memory beyond the initial page count; any smaller window lets post-JIT
-// state leak past the snapshot window and corrupts the shadow's view.
+// The window must cover memory growth beyond the initial page count (malloc-style
+// callees can grow it); any smaller window lets post-JIT state leak past the
+// snapshot and corrupts the shadow's view.  128 pages = 8 MiB.
 #[cfg(feature = "jit_shadow")]
 const SHADOW_SNAP_MAX_PAGES: usize = 128;
 #[cfg(feature = "jit_shadow")]
@@ -125,14 +120,12 @@ pub static mut SHADOW_TRACE_COUNT: u32 = 0;
 // of a NES CPU emulator) causes a catastrophic slowdown — effectively O(n)
 // byte-scan overhead per structural opcode hit, millions of times per second.
 //
-// The fix: at instantiation time, pre-scan every function body once and store
-// all `(body_idx, scan_start) → (end_pc, else_pc)` results in an open-
-// addressing hash table.  The dispatch loop then does a O(1) hash lookup
+// Instead, at instantiation time, every function body is pre-scanned once and
+// all `(body_idx, scan_start) → (end_pc, else_pc)` results are stored in an
+// open-addressing hash table.  The dispatch loop then does a O(1) hash lookup
 // instead of a repeated linear scan.
 
 /// Size of the jump-table hash map.  Must be a power of two.
-/// 4096 slots keep the load factor ≤ 50 % for typical WASM modules
-/// (nes.wasm has 144 functions and ~1500 structural opcodes).
 const JUMP_SLOTS: usize = 4096;
 
 #[derive(Clone, Copy)]
@@ -176,7 +169,9 @@ pub static mut LAST_JIT_LOCALS: usize = 0;
 /// A host function pops its arguments from the top of `vstack` (decrementing
 /// `vsp`) and, if it returns a value, pushes it back (incrementing `vsp`).
 ///
-/// Return `Err(InterpError::Yielded)` to suspend the task cooperatively.
+/// Return `Err(InterpError::Exited)` to end execution as a clean return.
+/// Cooperative yields do not travel through this signature: `env.yield` and
+/// `env.sleep_ms` switch to the engine's fiber stack and return `Ok(())`.
 pub type HostFn = fn(vstack: &mut [i64], vsp: &mut usize, mem: &mut [u8])
     -> Result<(), InterpError>;
 
@@ -229,8 +224,12 @@ pub enum InterpError {
     InvalidConversion,
     /// An opcode with the given byte value is not implemented.
     UnknownOpcode(u8),
-    /// Not a real error — the module called `env.yield` or `env.sleep_ms`.
-    /// The interpreter's state is intact; call [`Interpreter::resume`] to continue.
+    /// Not a real error — interpretation suspended.  Raised when the dispatch
+    /// loop observes the `yield_requested` flag, or when a JIT-compiled host
+    /// call sets the JIT yield flag (including indirect-call dispatch
+    /// failures).  `env.yield` / `env.sleep_ms` do not use this path: they
+    /// switch fiber stacks in the engine and return `Ok(())`.  Interpreter
+    /// state is intact; call [`Interpreter::resume`] to continue.
     Yielded,
     /// Not a real error — the module called `env.exit`.
     /// Treated as clean completion by the engine.
@@ -313,13 +312,12 @@ const BLANK_FRAME: Frame = Frame {
 
 /// WASM stack-machine interpreter.
 ///
-/// The struct is large (~120 KiB at MAX_LOCALS=256, dominated by the jump
-/// table and a few `MAX_FUNCS`-sized arrays) and is normally stack-allocated
-/// inside [`engine::spawn`](crate::wasm::engine::spawn).  The per-call frame
-/// storage — by far the biggest array, ~262 KiB on its own — lives on the
-/// heap behind a `Box<[Frame]>` (see the `frames` field) and is therefore
-/// not part of this on-stack footprint.  Borrows the module's body slices
-/// and the pool slot's linear memory for lifetime `'a`.
+/// The struct is large (~110 KiB, dominated by the 64 KiB jump table and the
+/// `MAX_FUNCS`-sized function tables) and is constructed on the stack inside
+/// [`engine::spawn`](crate::wasm::engine::spawn).  The per-call frame storage
+/// lives on the heap behind a `Box<[Frame]>` (see the `frames` field) and is
+/// therefore not part of this on-stack footprint.  Borrows the module's body
+/// slices and the pool slot's linear memory for lifetime `'a`.
 ///
 /// # Execution
 ///
@@ -347,11 +345,10 @@ pub struct Interpreter<'a> {
     pub vstack: [i64; STACK_DEPTH],
     pub vsp:    usize,
 
-    /// Per-call frame storage.  Heap-boxed (rather than inline `[Frame; CALL_DEPTH]`)
-    /// because each `Frame` embeds `[i64; MAX_LOCALS]` — at MAX_LOCALS=256 the
-    /// array is ~262 KiB, which would overflow the kernel stack during
-    /// `Interpreter::new` (Result<Self,_> + map_err + spawn's `interp` local
-    /// each get a full copy when NRVO can't see through the `?` chain).
+    /// Per-call frame storage.  Heap-boxed (rather than inline
+    /// `[Frame; CALL_DEPTH]`) because each `Frame` embeds `[i64; MAX_LOCALS]`:
+    /// ~134 KiB at the current constants, in every copy of the `Interpreter`
+    /// value.
     frames: boxed::Box<[Frame]>,
     fdepth: usize,
 

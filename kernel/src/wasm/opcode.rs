@@ -101,9 +101,7 @@ pub const OP_I64_LOAD32_S: u8 = 0x34;
 pub const OP_I64_LOAD32_U: u8 = 0x35;
 // narrow stores
 // Per the WASM spec: 0x3A i32.store8, 0x3B i32.store16, 0x3C i64.store8,
-// 0x3D i64.store16, 0x3E i64.store32. (An earlier "fix" here swapped 0x3B and
-// 0x3C, which routed every real i32.store16 to the 1-byte handler — that made
-// every u16 field in a WASM struct keep a stale high byte.)
+// 0x3D i64.store16, 0x3E i64.store32.
 pub const OP_I32_STORE8:  u8 = 0x3A;
 pub const OP_I32_STORE16: u8 = 0x3B;
 pub const OP_I64_STORE8:  u8 = 0x3C;

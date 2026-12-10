@@ -5,12 +5,13 @@
 //! | Module | Role |
 //! |--------|------|
 //! | [`loader`] | Zero-copy WASM binary parser; produces [`loader::Module`] |
-//! | [`interp`] | Stack-machine interpreter; all state in fixed-size arrays on the kernel stack |
-//! | [`engine`] | Instance pool, host-function registry, `spawn`/`call`/`destroy` API |
+//! | [`interp`] | Stack-machine interpreter; fixed-size arrays plus heap-boxed call frames |
+//! | [`engine`] | Instance pool, host-function registry, `spawn`/`start_task`/`resume_task`/`destroy` API |
 //! | [`task`]   | Cooperative task wrapper; feeds the round-robin [`crate::scheduler`] |
 //!
-//! No heap allocation occurs in the loader or interpreter.  The engine allocates
-//! static memory (via [`engine::SLOT_MEM`]) at compile time.
+//! The loader allocates nothing; the interpreter heap-boxes its call frames
+//! during `Interpreter::new`.  Pool memory and the JIT code buffer in the
+//! engine are static.
 
 pub mod engine;
 pub mod interp;

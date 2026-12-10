@@ -320,8 +320,8 @@ pub fn set_args(args: &str) {
 
 // ── Cooperative yield channel ─────────────────────────────────────────────────
 
-/// Set by `host_sleep_ms` before returning `Yielded`; consumed by `task_step`.
-/// Zero means plain yield (no sleep delay).
+/// Set by `host_sleep_ms` when a task yields via sleep; consumed by
+/// `task::task_step` to schedule the wake tick.  Zero means plain yield.
 static PENDING_SLEEP_MS: AtomicU32 = AtomicU32::new(0);
 
 /// Take the pending sleep duration (ms) set by the last `sleep_ms` call, if any.
@@ -430,9 +430,6 @@ fn host_print(vstack: &mut [i64], vsp: &mut usize, mem: &mut [u8]) -> Result<(),
     let ptr = vstack[*vsp - 2] as usize;
     *vsp -= 2;
     let end = ptr.saturating_add(len).min(mem.len());
-
-    // DEBUG: Always log the raw values
-    // crate::println!("[DEBUG] print called with ptr={}, len={}", ptr, len);
 
     if let Ok(s) = core::str::from_utf8(&mem[ptr..end]) {
         crate::print!("{}", s);
@@ -562,7 +559,8 @@ fn host_exit(_vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<()
     Err(InterpError::Exited)
 }
 
-/// `read_char() → i32` — checks if a key is pressed; returns its ASCII code.
+/// `read_char() → i32` — non-blocking: returns the raw PS/2 scancode of a
+/// pressed key, or 0 if no key is pending.
 fn host_read_char(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
     if *vsp >= STACK_DEPTH { return Err(InterpError::StackOverflow); }
     use crate::drivers::keyboard::{try_sc};
@@ -753,9 +751,11 @@ fn host_fs_write(vstack: &mut [i64], vsp: &mut usize, mem: &mut [u8]) -> Result<
 }
 
 /// `args_get(buf_ptr: i32, buf_cap: i32) → i32`
-/// Copy the current module's argument string into linear memory.
-/// Returns the number of bytes written, or -1 if the buffer is too small / out of bounds.
-/// The string is space-separated (e.g. `"10 hello"` for `run mod.wasm 10 hello`).
+/// Copy the current module's argument string into linear memory.  Each
+/// argument is NUL-terminated and the string ends with a second NUL (see
+/// [`set_args`]).  Returns the string's byte length; if the destination
+/// buffer is out of bounds or too small, nothing is copied but the length
+/// is still returned.
 fn host_args_get(vstack: &mut [i64], vsp: &mut usize, mem: &mut [u8]) -> Result<(), InterpError> {
     if *vsp < 2 { return Err(InterpError::StackUnderflow); }
     let cap = vstack[*vsp - 1] as usize;
@@ -1070,7 +1070,8 @@ fn host_net_udp_send(vstack: &mut [i64], vsp: &mut usize, mem: &mut [u8]) -> Res
 
 /// `net_udp_recv(handle: i32, ptr: i32, cap: i32) → i32`
 /// Non-blocking receive into linear memory.
-/// Returns bytes received (≥ 0), 0 if the buffer is empty, or -1 on error.
+/// Returns bytes received, or 0 if no datagram is pending or an error
+/// occurred.
 fn host_net_udp_recv(vstack: &mut [i64], vsp: &mut usize, mem: &mut [u8]) -> Result<(), InterpError> {
     if *vsp < 3 { return Err(InterpError::StackUnderflow); }
     let cap    = vstack[*vsp - 1] as usize;
@@ -1309,8 +1310,9 @@ pub fn count_func_imports(import_section: Option<&[u8]>) -> usize {
 // ── Instance ──────────────────────────────────────────────────────────────────
 
 /// A live, instantiated WASM module.
-/// The lifetime `'a` is tied to the byte slice the module was loaded from.
-/// For pool instances this is always `'static` (embedded modules via include_bytes!).
+/// The lifetime `'a` is tied to the byte slice the module was loaded from;
+/// for pool instances the bytes live in the filesystem's static buffers,
+/// so `'a` is `'static`.
 pub struct Instance<'a> {
     bytes:  &'a [u8],
     interp: Interpreter<'a>,
