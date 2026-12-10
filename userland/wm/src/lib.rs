@@ -1,22 +1,24 @@
 //! WM — a System 1.0-style window manager (WM epic).
 //!
 //! A userland WASM task that exclusively owns the screen ("GUI mode"): it
-//! draws a desktop pattern, a menu-bar strip, and a cursor arrow that follows
-//! the PS/2 mouse.  Sprint 1 is "first pixels"; windows, dragging, resize,
-//! menus and alerts land in Sprints 2–5.  Pure state lives in `core.rs`
-//! (host-testable); this file is the host-I/O + main loop.
+//! draws a desktop, a menu-bar strip, overlapping windows with System-1 title
+//! bars (drag, raise, close), and a cursor arrow that follows the PS/2 mouse.
+//! Pure state lives in `core.rs` (host-testable); chrome in `draw.rs`; this
+//! file is host-I/O, the main loop, and the `wm selftest` golden-pixel run.
 #![no_std]
-// Sprint 1 lands the WM scaffold (window list, button-mask constants, cursor
-// plumbing) that Sprints 2–5 fill in; until then those items are intentionally
-// unused.
+// Sprint 2 ships the window model; a few constants/regions stay ahead of the
+// renderer (zoom box is inert until Sprint 3) — intentionally unused for now.
 #![allow(dead_code)]
 
 // `core.rs` is aliased to `wm_core` so the module name doesn't collide with
 // the `core` crate (needed here for the panic handler and wasm intrinsics).
 #[path = "core.rs"]
 mod wm_core;
+mod draw;
 
-use wm_core::{Cursor, MENUBAR_H, Rect, WmState, CURSOR_SCALE};
+use wm_core::{
+    Cursor, Layout, MAX_WINDOWS, MENUBAR_H, NO_DRAG, Rect, WmState, BTN_LEFT, CURSOR_SCALE,
+};
 
 // ── Host function imports ──────────────────────────────────────────────────────
 extern "C" {
@@ -25,7 +27,11 @@ extern "C" {
     fn fb_dims() -> i64;
     fn fb_rect(x: i32, y: i32, w: i32, h: i32, rgb: i32);
     fn fb_text(x: i32, y: i32, ptr: i32, len: i32, fg: i32, bg: i32, scale: i32);
+    fn fb_pixel(x: i32, y: i32) -> i32;
     fn sleep_ms(ms: i32);
+    fn args_get(ptr: i32, cap: i32) -> i32;
+    fn print(ptr: i32, len: i32);
+    fn print_int(x: i32);
 }
 
 // ── Colors & layout ────────────────────────────────────────────────────────────
@@ -100,6 +106,8 @@ fn draw_cursor(c: &Cursor) {
 
 /// Restore whatever was underneath a dirty rect: gray desktop below the menu
 /// bar, and the menu-bar strip (idempotent full redraw) if the rect touches it.
+/// Windows are repainted wholesale afterwards by [`paint_windows`], so this
+/// never needs to know about them.
 fn restore_rect(r: Rect, w: i32, h: i32) {
     let r = match r.clipped(w, h) {
         Some(r) => r,
@@ -111,6 +119,135 @@ fn restore_rect(r: Rect, w: i32, h: i32) {
     }
     if r.y < MENUBAR_H {
         draw_menubar(w);
+    }
+}
+
+/// Repaint every window back-to-front (z-order).  Idempotent outside the
+/// damaged region, so calling it wholesale after a damage redraw is safe.
+fn paint_windows(s: &WmState) {
+    let order = s.paint_order();
+    for i in order {
+        if i != usize::MAX {
+            if let Some(win) = s.windows[i] {
+                draw::draw_window(&win);
+            }
+        }
+    }
+}
+
+/// Full deterministic repaint: desktop, menu bar, windows, cursor.
+fn paint_all(s: &WmState) {
+    draw_desktop(s.screen_w, s.screen_h);
+    draw_menubar(s.screen_w);
+    paint_windows(s);
+    draw_cursor(&s.cursor);
+}
+
+// ── Launch argument ────────────────────────────────────────────────────────────
+
+/// `wm` → one demo window; `wm N` → N cascaded windows; `wm selftest` → the
+/// deterministic golden-pixel run.  Args arrive NUL-separated via `args_get`.
+fn arg_mode() -> Layout {
+    let mut buf = [0u8; 64];
+    let n = unsafe { args_get(buf.as_mut_ptr() as i32, buf.len() as i32) };
+    if n <= 0 {
+        return Layout::Demo;
+    }
+    let n = (n as usize).min(buf.len());
+    for tok in buf[..n].split(|&b| b == 0) {
+        if tok == b"selftest" {
+            return Layout::Selftest;
+        }
+        if let Some(k) = parse_uint(tok) {
+            if (1..=MAX_WINDOWS as u32).contains(&k) {
+                return Layout::Cascade(k);
+            }
+        }
+    }
+    Layout::Demo
+}
+
+fn parse_uint(b: &[u8]) -> Option<u32> {
+    if b.is_empty() {
+        return None;
+    }
+    let mut n = 0u32;
+    for &c in b {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        n = n.wrapping_mul(10).wrapping_add((c - b'0') as u32);
+    }
+    Some(n)
+}
+
+// ── Selftest (golden pixels, deterministic) ───────────────────────────────────
+
+/// First-failure reason, printed with `SELFTEST FAIL`.
+static mut FAIL_MSG: [u8; 48] = [0u8; 48];
+static mut FAIL_LEN: u32 = 0;
+
+fn check(cond: bool, msg: &[u8]) {
+    if !cond {
+        unsafe {
+            if FAIL_LEN == 0 {
+                let n = msg.len().min(FAIL_MSG.len());
+                FAIL_MSG[..n].copy_from_slice(&msg[..n]);
+                FAIL_LEN = n as u32;
+            }
+        }
+    }
+}
+
+/// Scripted event sequence through the core (no live mouse), then golden
+/// `fb_pixel` assertions on the repaint — the NES golden-checksum pattern
+/// applied to the GUI.  Prints `SELFTEST PASS` / `SELFTEST FAIL: <why>`.
+fn selftest(w: i32, h: i32) {
+    let mut s = WmState::new(w, h);
+    s.layout(Layout::Selftest); // win1 (100,100) z1 "Alpha", win2 (200,180) z2 "Beta"
+    paint_all(&mut s);
+
+    // Raise win1 by pressing its title bar; z-order flips.
+    s.press(150, 110);
+    check(s.windows[0].map_or(false, |win| win.z == 3), b"raise z");
+    let order = s.paint_order();
+    check(order[0] == 1 && order[1] == 0, b"raise order");
+
+    // Slide win1 aside (grab offset 50,10 → (300,24)) so win2's close box is
+    // the frontmost hit there, then close win2 through it.
+    s.move_to(350, 34);
+    check(
+        s.windows[0].map_or(false, |win| win.x == 300 && win.y == MENUBAR_H),
+        b"slide aside",
+    );
+    s.press(210, 190);
+    check(s.window_count() == 1, b"close count");
+
+    // Drag win1 to the clamp corner: x=0, y=MENUBAR_H.
+    s.move_to(-100, -100);
+    check(
+        s.windows[0].map_or(false, |win| win.x == 0 && win.y == MENUBAR_H),
+        b"drag clamp",
+    );
+    s.release();
+
+    // Golden pixels after a full repaint.
+    paint_all(&mut s);
+    unsafe {
+        check(fb_pixel(5, 12) == MENUBAR_BG as i32, b"menubar pixel");
+        check(fb_pixel(900, 600) == DESKTOP_GRAY as i32, b"desktop pixel");
+        check(fb_pixel(0, MENUBAR_H) == draw::WIN_LINE as i32, b"window border pixel");
+        check(fb_pixel(100, MENUBAR_H + 10) == draw::WIN_BG as i32, b"title bar pixel");
+        check(fb_pixel(160, MENUBAR_H + 130) == draw::WIN_BG as i32, b"content pixel");
+        check(fb_pixel(250, 250) == DESKTOP_GRAY as i32, b"closed-window pixel");
+
+        if FAIL_LEN == 0 {
+            print(b"SELFTEST PASS\n".as_ptr() as i32, 14);
+        } else {
+            print(b"SELFTEST FAIL: ".as_ptr() as i32, 16);
+            print(FAIL_MSG.as_ptr() as i32, FAIL_LEN as i32);
+            print(b"\n".as_ptr() as i32, 1);
+        }
     }
 }
 
@@ -130,10 +267,15 @@ pub extern "C" fn main() {
         return;
     }
 
+    let mode = arg_mode();
+    if mode == Layout::Selftest {
+        selftest(w, h);
+        return; // GUI auto-release brings the shell back
+    }
+
     let mut state = WmState::new(w, h);
-    draw_desktop(w, h);
-    draw_menubar(w);
-    draw_cursor(&state.cursor);
+    state.layout(mode);
+    paint_all(&mut state);
 
     // Damage-only redraw: GUI mode already protects the framebuffer from the
     // kernel's text path, so idle frames cost nothing and the screen never
@@ -142,11 +284,22 @@ pub extern "C" fn main() {
     // model below is the plan's design.)
     loop {
         let ms = unsafe { mouse_state() };
-        state.update_cursor(ms);
+        let (pressed, released) = state.update_cursor(ms);
+
+        // Button edges drive the window state machine; motion moves the
+        // grabbed window while the left button is held.
+        if released & BTN_LEFT != 0 {
+            state.release();
+        }
+        if pressed & BTN_LEFT != 0 {
+            state.press(state.cursor.x, state.cursor.y);
+        } else if state.drag_id != NO_DRAG {
+            state.move_to(state.cursor.x, state.cursor.y);
+        }
 
         if !state.dirty.is_empty() {
-            // Damage redraw: restore each dirty rect's underlying content,
-            // then draw the cursor at its new position.
+            // Damage redraw: restore each dirty rect's underlying desktop /
+            // menu-bar content, then repaint the window layer and cursor.
             let n = state.dirty.len();
             for i in 0..n {
                 if let Some(r) = state.dirty.get(i) {
@@ -154,6 +307,7 @@ pub extern "C" fn main() {
                 }
             }
             state.dirty.clear();
+            paint_windows(&state);
             draw_cursor(&state.cursor);
         }
 

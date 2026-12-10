@@ -129,3 +129,116 @@ fn update_cursor_idle_frame_is_free() {
     s.update_cursor(packed);
     assert!(s.dirty.is_empty());
 }
+
+// ── Sprint 2: windows, hit-testing, drag, z-order ────────────────────────────
+
+#[test]
+fn hit_regions_and_frontmost_priority() {
+    let mut s = WmState::new(1280, 720);
+    s.layout(Layout::Selftest); // win1 (100,100,320,200) z=1; win2 (200,180,320,200) z=2
+    // Frontmost win2: close box (204..216, 184..196).
+    assert_eq!(s.hit(210, 190), Some((1, HitRegion::CloseBox)));
+    // win2 title bar, away from the boxes.
+    assert_eq!(s.hit(300, 190), Some((1, HitRegion::TitleBar)));
+    // win2 zoom box: (200+320-4-12=504..516, 184..196).
+    assert_eq!(s.hit(510, 190), Some((1, HitRegion::ZoomBox)));
+    // Inside both windows (overlap x 200..520, y 180..300) → frontmost win2.
+    assert_eq!(s.hit(300, 250), Some((1, HitRegion::Content)));
+    // Inside win1 only (above win2's top edge) → win1 title bar.
+    assert_eq!(s.hit(150, 110), Some((0, HitRegion::TitleBar)));
+    // Inside win1 only (left of win2) → win1 content.
+    assert_eq!(s.hit(150, 250), Some((0, HitRegion::Content)));
+    // Outside every window.
+    assert_eq!(s.hit(900, 600), None);
+}
+
+#[test]
+fn close_box_press_removes_window() {
+    let mut s = WmState::new(1280, 720);
+    s.layout(Layout::Selftest);
+    assert_eq!(s.window_count(), 2);
+    s.press(210, 190); // win2 close box
+    assert_eq!(s.window_count(), 1);
+    assert!(s.windows[1].is_none());
+    // The closed window's rect is damaged so the renderer restores underneath.
+    assert_eq!(s.dirty.get(0), Some(Rect::new(200, 180, 320, 200)));
+}
+
+#[test]
+fn title_bar_press_raises_and_grabs_for_drag() {
+    let mut s = WmState::new(1280, 720);
+    s.layout(Layout::Selftest); // win1 z=1 behind, win2 z=2 front
+    // Press win1's title bar (only win1 is there) → raise win1 above win2.
+    s.press(150, 110);
+    // z_top was 2 after layout; raise assigns z_top + 1 = 3.
+    assert_eq!(s.windows[0].unwrap().z, 3);
+    assert_eq!(s.windows[1].unwrap().z, 2);
+    // Drag is armed with the grab offset.
+    assert_eq!(s.drag_id, s.windows[0].unwrap().id);
+    assert_eq!(s.grab_dx, 50);
+    assert_eq!(s.grab_dy, 10);
+    // Paint order is back-to-front: win2 (z2) then win1 (z3).
+    let order = s.paint_order();
+    assert_eq!(order[0], 1);
+    assert_eq!(order[1], 0);
+}
+
+#[test]
+fn drag_moves_window_with_grab_offset_and_clamps() {
+    let mut s = WmState::new(640, 480);
+    s.layout(Layout::Cascade(1)); // win at (56, 56), 320x200
+    s.press(156, 66); // title bar; grab offset (100, 10)
+    s.move_to(-100, -100); // → clamped to (0, MENUBAR_H)
+    assert_eq!((s.windows[0].unwrap().x, s.windows[0].unwrap().y), (0, MENUBAR_H));
+    s.move_to(1000, 1000); // → clamped to (640-320, 480-200)
+    assert_eq!((s.windows[0].unwrap().x, s.windows[0].unwrap().y), (320, 280));
+    // Release ends the drag; further motion is ignored.
+    s.release();
+    assert_eq!(s.drag_id, NO_DRAG);
+    s.move_to(10, 10);
+    assert_eq!((s.windows[0].unwrap().x, s.windows[0].unwrap().y), (320, 280));
+}
+
+#[test]
+fn drag_damages_old_and_new_window_rects() {
+    let mut s = WmState::new(1280, 720);
+    s.layout(Layout::Selftest);
+    s.dirty.clear();
+    s.press(150, 110); // raise win1 → damages its old rect
+    let old = Rect::new(100, 100, 320, 200);
+    assert_eq!(s.dirty.get(0), Some(old));
+    s.dirty.clear();
+    s.move_to(250, 210); // grab (50,10) → window to (200, 200)
+    assert_eq!((s.windows[0].unwrap().x, s.windows[0].unwrap().y), (200, 200));
+    assert_eq!(s.dirty.get(0), Some(old));
+    assert_eq!(s.dirty.get(1), Some(Rect::new(200, 200, 320, 200)));
+    // Motion without an armed drag damages nothing.
+    s.dirty.clear();
+    s.release();
+    s.move_to(999, 999);
+    assert!(s.dirty.is_empty());
+}
+
+#[test]
+fn layout_modes() {
+    let mut s = WmState::new(1280, 720);
+    s.layout(Layout::Demo);
+    assert_eq!(s.window_count(), 1);
+    let w = s.windows[0].unwrap();
+    assert_eq!((w.x, w.y), ((1280 - 320) / 2, (720 - 200) / 2));
+    assert_eq!(w.title(), b"Demo Window");
+
+    s.layout(Layout::Cascade(3));
+    assert_eq!(s.window_count(), 3);
+    let a = s.windows[0].unwrap();
+    let b = s.windows[1].unwrap();
+    assert_eq!((b.x - a.x, b.y - a.y), (24, 24)); // cascade step
+
+    s.layout(Layout::Cascade(99));
+    assert_eq!(s.window_count(), MAX_WINDOWS); // clamped to the fixed array
+
+    s.layout(Layout::Selftest);
+    assert_eq!(s.window_count(), 2);
+    assert_eq!((s.windows[0].unwrap().x, s.windows[0].unwrap().y), (100, 100));
+    assert_eq!((s.windows[1].unwrap().x, s.windows[1].unwrap().y), (200, 180));
+}
