@@ -115,6 +115,13 @@ pub const OP_I64_REM_U: u8 = 0x82;
 // float constants
 pub const OP_F32_CONST: u8 = 0x43;
 pub const OP_F64_CONST: u8 = 0x44;
+// f32 comparisons (0x5B–0x60) — the f64 block below is the *next* six bytes
+pub const OP_F32_EQ: u8 = 0x5B;
+pub const OP_F32_NE: u8 = 0x5C;
+pub const OP_F32_LT: u8 = 0x5D;
+pub const OP_F32_GT: u8 = 0x5E;
+pub const OP_F32_LE: u8 = 0x5F;
+pub const OP_F32_GE: u8 = 0x60;
 // f64 comparisons
 pub const OP_F64_EQ: u8 = 0x61;
 pub const OP_F64_NE: u8 = 0x62;
@@ -122,6 +129,31 @@ pub const OP_F64_LT: u8 = 0x63;
 pub const OP_F64_GT: u8 = 0x64;
 pub const OP_F64_LE: u8 = 0x65;
 pub const OP_F64_GE: u8 = 0x66;
+// f32 unary (0x8B–0x91), then arithmetic (0x92–0x95)
+pub const OP_F32_ABS:     u8 = 0x8B;
+pub const OP_F32_NEG:     u8 = 0x8C;
+pub const OP_F32_CEIL:    u8 = 0x8D;
+pub const OP_F32_FLOOR:   u8 = 0x8E;
+pub const OP_F32_TRUNC:   u8 = 0x8F;
+pub const OP_F32_NEAREST: u8 = 0x90;
+pub const OP_F32_SQRT:    u8 = 0x91;
+pub const OP_F32_ADD:     u8 = 0x92;
+pub const OP_F32_SUB:     u8 = 0x93;
+pub const OP_F32_MUL:     u8 = 0x94;
+pub const OP_F32_DIV:     u8 = 0x95;
+// f32 min/max/copysign (0x96–0x98).  MIN and MAX are declared here so the
+// opcode map stays complete, but they are deliberately **not** wired into the
+// JIT: their NaN semantics are the one place where the WASM spec, Intel's
+// `minss`/`maxss`, and C99 `fminf`/`fmaxf` (which the interpreter uses) can
+// disagree, and a silently-wrong answer is exactly what epic E1 exists to
+// remove.  They fall through to the reject arm and trap loudly instead.
+// See the deferral note in `jit/compile.rs`.  COPYSIGN is unambiguous — a
+// pure sign-bit move — and *is* compiled.
+#[allow(dead_code)]
+pub const OP_F32_MIN: u8 = 0x96;
+#[allow(dead_code)]
+pub const OP_F32_MAX: u8 = 0x97;
+pub const OP_F32_COPYSIGN: u8 = 0x98;
 // f64 unary
 pub const OP_F64_ABS:     u8 = 0x99;
 pub const OP_F64_NEG:     u8 = 0x9A;
@@ -135,11 +167,20 @@ pub const OP_F64_ADD: u8 = 0xA0;
 pub const OP_F64_SUB: u8 = 0xA1;
 pub const OP_F64_MUL: u8 = 0xA2;
 pub const OP_F64_DIV: u8 = 0xA3;
+// f64 min/max/copysign — MIN/MAX deferred for the same reason as f32's above
+#[allow(dead_code)]
+pub const OP_F64_MIN: u8 = 0xA4;
+#[allow(dead_code)]
+pub const OP_F64_MAX: u8 = 0xA5;
+pub const OP_F64_COPYSIGN: u8 = 0xA6;
 // truncation conversions (float → int)
 pub const OP_I32_TRUNC_F64_S: u8 = 0xAA;
 pub const OP_I32_TRUNC_F64_U: u8 = 0xAB;
 pub const OP_I32_TRUNC_F32_S: u8 = 0xA8;
 pub const OP_I32_TRUNC_F32_U: u8 = 0xA9;
+// i64.trunc_f32/f64_{s,u} (0xAE–0xB1) — deferred; the interpreter traps on
+// NaN/out-of-range and the JIT's cvttsi2si path cannot trap, so wiring these
+// up needs the conversion-trap work recorded in the E1 plan.
 // type conversions
 pub const OP_I32_WRAP_I64:     u8 = 0xA7;
 pub const OP_I64_EXTEND_I32_S: u8 = 0xAC;
@@ -149,6 +190,18 @@ pub const OP_F64_CONVERT_I32_S: u8 = 0xB7;
 pub const OP_F64_CONVERT_I32_U: u8 = 0xB8;
 pub const OP_F64_CONVERT_I64_S: u8 = 0xB9;
 pub const OP_F64_CONVERT_I64_U: u8 = 0xBA;
+// f32 conversions from int, and the f32<->f64 pair
+pub const OP_F32_CONVERT_I32_S: u8 = 0xB2;
+pub const OP_F32_CONVERT_I32_U: u8 = 0xB3;
+pub const OP_F32_CONVERT_I64_S: u8 = 0xB4;
+pub const OP_F32_CONVERT_I64_U: u8 = 0xB5;
+pub const OP_F32_DEMOTE_F64:    u8 = 0xB6;
+pub const OP_F64_PROMOTE_F32:   u8 = 0xBB;
+// reinterpret (a pure type change — the slot's bits are already correct)
+pub const OP_I32_REINTERPRET_F32: u8 = 0xBC;
+pub const OP_I64_REINTERPRET_F64: u8 = 0xBD;
+pub const OP_F32_REINTERPRET_I32: u8 = 0xBE;
+pub const OP_F64_REINTERPRET_I64: u8 = 0xBF;
 // sign-extension
 pub const OP_I32_EXTEND8_S:  u8 = 0xC0;
 pub const OP_I32_EXTEND16_S: u8 = 0xC1;

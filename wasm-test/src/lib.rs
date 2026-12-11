@@ -38,7 +38,11 @@ impl std::fmt::Display for TestError {
 // ── run_wasm — pure-compute helper (no host imports) ─────────────────────────
 
 /// Instantiate `wasm`, call `func` with `args`, return the top-of-stack value.
-/// Use this for modules with no host imports (pure arithmetic / logic).
+///
+/// Pure-compute helper: host imports are **counted** so that `find_export`'s
+/// absolute index lines up with `Interpreter::call`, but they are never wired
+/// to an implementation, so calling one is an error rather than a silent wrong
+/// answer.  For a module that prints, use [`run_app`].
 pub fn run_wasm(wasm: &[u8], func: &str, args: &[i32]) -> Result<Option<i64>, TestError> {
     let module = load(wasm).map_err(|e| TestError::Load(e.as_str().to_string()))?;
 
@@ -46,9 +50,19 @@ pub fn run_wasm(wasm: &[u8], func: &str, args: &[i32]) -> Result<Option<i64>, Te
     let mem_size  = (min_pages as usize).max(1) * PAGE_SIZE;
     let mut mem_buf = vec![0u8; mem_size];
 
+    // Count the function imports.  This was hardcoded to 0, which silently ran
+    // the *wrong function* for any module with imports: `find_export` returns an
+    // absolute index and `Interpreter::call` subtracts `import_count` to get a
+    // body index, so with one import present export "c00" (absolute 1) landed on
+    // body index 1 — which is "c01".  The float fixture hit exactly that and
+    // reported `f32.ne(1.5, 1.5)` as the answer to `f32.eq(1.5, 1.5)`.
     let host_fns: [Option<HostFn>; MAX_FUNCS] = [None; MAX_FUNCS];
+    let mut import_count = 0usize;
+    if let Some(sec) = module.import_section {
+        loader::for_each_func_import(sec, &mut |_mod, _fn| { import_count += 1; });
+    }
 
-    let mut interp = Interpreter::new(&module, 0, &mut mem_buf, host_fns, min_pages)
+    let mut interp = Interpreter::new(&module, import_count, &mut mem_buf, host_fns, min_pages)
         .map_err(|e| TestError::Interp(e.as_str().to_string()))?;
 
     if let Some(data) = module.data_section {
@@ -57,6 +71,11 @@ pub fn run_wasm(wasm: &[u8], func: &str, args: &[i32]) -> Result<Option<i64>, Te
 
     let func_idx = find_export(&module, func)
         .ok_or_else(|| TestError::ExportNotFound(func.to_string()))? as usize;
+    if func_idx < import_count {
+        return Err(TestError::Interp(format!(
+            "{func} is a host import; run_wasm does not wire host functions (use run_app)"
+        )));
+    }
 
     interp.reset_for_call();
     for &arg in args {

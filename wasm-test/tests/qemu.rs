@@ -1,3 +1,5 @@
+mod common;
+
 use std::time::Duration;
 use expectrl::{spawn, Regex, Error, Session, Captures};
 use serial_test::serial;
@@ -235,6 +237,44 @@ fn qemu_test_jit_traps() -> Result<(), Error> {
     harness.expect_literal("-1")?;
     harness.expect_literal("1073741824")?;
     harness.expect_literal("142857142857")?;
+    harness.expect_literal("> ")?;
+
+    Ok(())
+}
+
+#[test]
+#[serial]
+fn qemu_test_f32() -> Result<(), Error> {
+    let mut guard = get_harness()?;
+    let harness = guard.as_mut().unwrap();
+
+    // ── E1 Sprint 2: the JIT's f32 coverage ──────────────────────────────────
+    // `f32.wasm` prints one decimal line per case between two sentinels.  The
+    // sentinels matter: the `[jit] compiled 48/48` banner and the shell prompt
+    // both contain digits, so without them a result line and a log line are
+    // indistinguishable.
+    //
+    // Every value is checked against `common::f32_expected` — the *same* table
+    // the host-side interpreter test (`f32_ops.rs`) uses, whose expectations are
+    // written as plain Rust `f32`/`f64` expressions rather than derived from
+    // either implementation.  Interpreter == table (host test) and JIT == table
+    // (this test) together give "JIT == interpreter", the epic's criterion.
+    harness.send_line("run f32.wasm")?;
+    harness.expect_literal("[jit] compiled")?;
+    harness.expect_literal("F32 BEGIN")?;
+
+    // A whole line at a time: `\d+` alone would happily match a fragment if the
+    // guest's output were ever split mid-number.
+    for (idx, desc, want) in common::f32_expected() {
+        let caps = harness.expect_capture(r"\n(-?\d+)\n")?;
+        let got: i64 = cap_str(&caps, 1)
+            .trim()
+            .parse()
+            .unwrap_or_else(|e| panic!("case {idx} ({desc}): not a number: {e}"));
+        assert_eq!(got, want, "case {idx} ({desc}): JIT disagrees with the table");
+    }
+
+    harness.expect_literal("F32 END")?;
     harness.expect_literal("> ")?;
 
     Ok(())

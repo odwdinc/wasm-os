@@ -1705,51 +1705,94 @@ pub fn jit_compile_body(
                 buf.emit_push(Reg::Rax);
             }
 
-            // ── f64 comparisons (SSE2) ───────────────────────────────────────
-            // WASM spec: all comparisons return 0 if either operand is NaN.
-            // After `ucomisd xmm0(lhs), xmm1(rhs)`:
-            //   lhs > rhs  → CF=0 ZF=0 PF=0
-            //   lhs = rhs  → CF=0 ZF=1 PF=0
-            //   lhs < rhs  → CF=1 ZF=0 PF=0
-            //   unordered  → CF=1 ZF=1 PF=1
-            // ge/gt can use a single setcc because NaN forces CF=1 (setae→0, seta→0).
-            // eq/ne/lt/le need setnp masking to zero-out the NaN case.
+            // ── f32 / f64 comparisons (SSE / SSE2) ────────────────────────────
+            // Both widths go through `emit_fcmp`, which carries the NaN rules in
+            // one place — in particular that `ne(NaN, NaN)` is **1**, not 0.
+            // The f64 arm used to mask `ne` with `setnp` like `eq`/`lt`/`le`,
+            // which returned 0 for that case and diverged from the interpreter
+            // (Rust's `!=` on floats, and the WASM spec, both say 1).
 
+            opcode::OP_F32_EQ | opcode::OP_F32_NE
+            | opcode::OP_F32_LT | opcode::OP_F32_GT
+            | opcode::OP_F32_LE | opcode::OP_F32_GE => {
+                emit_fcmp(buf, op, /*is64=*/ false);
+            }
             opcode::OP_F64_EQ | opcode::OP_F64_NE
             | opcode::OP_F64_LT | opcode::OP_F64_GT
             | opcode::OP_F64_LE | opcode::OP_F64_GE => {
+                emit_fcmp(buf, op, /*is64=*/ true);
+            }
+
+            // ── f32 unary ops ────────────────────────────────────────────────
+            // Same shape as the f64 arms below, at single precision: abs/neg are
+            // a sign-bit flip on bit **31** (not 63), rounding is SSE4.1
+            // `roundss` (`66 0F 3A 0A` — note `0A`, not `roundsd`'s `0B`), and
+            // sqrt is `sqrtss`.  Every move in and out is the 32-bit `movd`, so
+            // the result lands zero-extended in RAX, which is the f32 slot
+            // convention — no masking needed.
+
+            opcode::OP_F32_ABS => {
+                buf.emit_pop(Reg::Rax);
+                // btr eax, 31 — clear the sign bit  (0F BA F0 1F)
+                buf.emit_u8(0x0F); buf.emit_u8(0xBA);
+                buf.emit_u8(0xF0); buf.emit_u8(31);
+                buf.emit_push(Reg::Rax);
+            }
+
+            opcode::OP_F32_NEG => {
+                buf.emit_pop(Reg::Rax);
+                // btc eax, 31 — flip the sign bit  (0F BA F8 1F)
+                buf.emit_u8(0x0F); buf.emit_u8(0xBA);
+                buf.emit_u8(0xF8); buf.emit_u8(31);
+                buf.emit_push(Reg::Rax);
+            }
+
+            opcode::OP_F32_SQRT => {
+                buf.emit_pop(Reg::Rax);
+                xmm_ld_f32_a(buf);                                  // movd xmm0, eax
+                buf.emit_u8(0xF3); buf.emit_u8(0x0F); buf.emit_u8(0x51);
+                buf.emit_u8(0xC0);                                  // sqrtss xmm0, xmm0
+                xmm_st_f32_a(buf);                                  // movd eax, xmm0
+                buf.emit_push(Reg::Rax);
+            }
+
+            opcode::OP_F32_CEIL | opcode::OP_F32_FLOOR
+            | opcode::OP_F32_TRUNC | opcode::OP_F32_NEAREST => {
+                // roundss xmm0, xmm0, imm  (SSE4.1: 66 0F 3A 0A C0 imm)
+                // imm: 0 = nearest (uses MXCSR, which is left at its reset
+                // round-to-nearest-even), 1 = floor, 2 = ceil, 3 = trunc.
+                let imm: u8 = match op {
+                    opcode::OP_F32_NEAREST => 0,
+                    opcode::OP_F32_FLOOR   => 1,
+                    opcode::OP_F32_CEIL    => 2,
+                    _                      => 3, // OP_F32_TRUNC
+                };
+                buf.emit_pop(Reg::Rax);
+                xmm_ld_f32_a(buf);                                  // movd xmm0, eax
+                buf.emit_u8(0x66); buf.emit_u8(0x0F); buf.emit_u8(0x3A);
+                buf.emit_u8(0x0A); buf.emit_u8(0xC0); buf.emit_u8(imm);
+                xmm_st_f32_a(buf);                                  // movd eax, xmm0
+                buf.emit_push(Reg::Rax);
+            }
+
+            // ── f32 arithmetic (SSE, values carried as zero-extended bit patterns) ──
+
+            opcode::OP_F32_ADD | opcode::OP_F32_SUB
+            | opcode::OP_F32_MUL | opcode::OP_F32_DIV => {
                 buf.emit_pop(Reg::Rcx);  // rhs
                 buf.emit_pop(Reg::Rax);  // lhs
-                // movq xmm0, rax
-                buf.emit_u8(0x66); buf.emit_u8(0x48); buf.emit_u8(0x0F);
-                buf.emit_u8(0x6E); buf.emit_u8(0xC0);
-                // movq xmm1, rcx
-                buf.emit_u8(0x66); buf.emit_u8(0x48); buf.emit_u8(0x0F);
-                buf.emit_u8(0x6E); buf.emit_u8(0xC9);
-                // ucomisd xmm0, xmm1  (66 0F 2E C1)
-                buf.emit_u8(0x66); buf.emit_u8(0x0F); buf.emit_u8(0x2E);
-                buf.emit_u8(0xC1);
-                // set primary condition into al; for ge/gt one setcc suffices
-                let setcc_byte: u8 = match op {
-                    opcode::OP_F64_EQ => 0x94, // sete  (ZF=1)
-                    opcode::OP_F64_NE => 0x95, // setne (ZF=0)
-                    opcode::OP_F64_LT => 0x92, // setb  (CF=1)
-                    opcode::OP_F64_GT => 0x97, // seta  (CF=0 & ZF=0)
-                    opcode::OP_F64_LE => 0x96, // setbe (CF=1 | ZF=1)
-                    _                  => 0x93, // setae (CF=0)  — OP_F64_GE
+                xmm_ld_f32_a(buf);                                  // movd xmm0, eax
+                xmm_ld_f32_c(buf);                                  // movd xmm1, ecx
+                // scalar single op xmm0, xmm1  (F3 0F <op> C1)
+                let sse_op: u8 = match op {
+                    opcode::OP_F32_ADD => 0x58,
+                    opcode::OP_F32_SUB => 0x5C,
+                    opcode::OP_F32_MUL => 0x59,
+                    _                  => 0x5E, // OP_F32_DIV
                 };
-                buf.emit_u8(0x0F); buf.emit_u8(setcc_byte); buf.emit_u8(0xC0); // set* al
-                match op {
-                    opcode::OP_F64_EQ | opcode::OP_F64_NE
-                    | opcode::OP_F64_LT | opcode::OP_F64_LE => {
-                        // AND with setnp cl to clear result when PF=1 (NaN)
-                        buf.emit_u8(0x0F); buf.emit_u8(0x9B); buf.emit_u8(0xC1); // setnp cl
-                        buf.emit_u8(0x20); buf.emit_u8(0xC8); // and al, cl
-                    }
-                    _ => {} // gt/ge: NaN already forces setcc=0 via CF
-                }
-                // movzx rax, al
-                buf.emit_u8(0x0F); buf.emit_u8(0xB6); buf.emit_u8(0xC0);
+                buf.emit_u8(0xF3); buf.emit_u8(0x0F); buf.emit_u8(sse_op);
+                buf.emit_u8(0xC1);
+                xmm_st_f32_a(buf);                                  // movd eax, xmm0
                 buf.emit_push(Reg::Rax);
             }
 
@@ -1834,6 +1877,50 @@ pub fn jit_compile_body(
                 // movq rax, xmm0
                 buf.emit_u8(0x66); buf.emit_u8(0x48); buf.emit_u8(0x0F);
                 buf.emit_u8(0x7E); buf.emit_u8(0xC0);
+                buf.emit_push(Reg::Rax);
+            }
+
+            // ── copysign (f32 and f64) ───────────────────────────────────────
+            // `copysign(a, b)` is the magnitude of `a` with the sign of `b` —
+            // a pure sign-bit move, so it is done with integer masks rather
+            // than SSE.  That also makes it exact for NaN, ±0 and ±inf, which
+            // is what the interpreter's `libm::copysignf`/`copysign` do.
+            //
+            // `f32.min`/`f32.max` (0x96/0x97) and `f64.min`/`f64.max`
+            // (0xA4/0xA5) are deliberately **not** here — their NaN semantics
+            // are where the WASM spec, Intel's `minss`/`maxss` and C99
+            // `fminf`/`fmaxf` can disagree, so they fall through to the reject
+            // arm and trap loudly.  See `wasm/opcode.rs` for the full note.
+
+            opcode::OP_F32_COPYSIGN => {
+                buf.emit_pop(Reg::Rcx);  // b — sign source
+                buf.emit_pop(Reg::Rax);  // a — magnitude source
+                // and eax, 0x7FFFFFFF   (25 FF FF FF 7F) — drop a's sign
+                buf.emit_u8(0x25); buf.emit_u32(0x7FFF_FFFF);
+                // and ecx, 0x80000000   (81 E1 00 00 00 80) — keep only b's sign
+                buf.emit_u8(0x81); buf.emit_u8(0xE1); buf.emit_u32(0x8000_0000);
+                // or eax, ecx           (09 C8)
+                buf.emit_u8(0x09); buf.emit_u8(0xC8);
+                buf.emit_push(Reg::Rax);
+            }
+
+            opcode::OP_F64_COPYSIGN => {
+                buf.emit_pop(Reg::Rcx);  // b
+                buf.emit_pop(Reg::Rax);  // a
+                // The 64-bit masks do not fit in a sign-extended imm32, so they
+                // go through RDI.  RDI is free scratch mid-body: it only holds
+                // the memory base at function entry, and `emit_trunc_sat`
+                // already clobbers EDI the same way.
+                // movabs rdi, 0x8000000000000000   (48 BF imm64)
+                buf.emit_rex_w(); buf.emit_u8(0xBF); buf.emit_u64(0x8000_0000_0000_0000);
+                // and rcx, rdi                        (48 21 F9)
+                buf.emit_rex_w(); buf.emit_u8(0x21); buf.emit_u8(0xF9);
+                // movabs rdi, 0x7FFFFFFFFFFFFFFF
+                buf.emit_rex_w(); buf.emit_u8(0xBF); buf.emit_u64(0x7FFF_FFFF_FFFF_FFFF);
+                // and rax, rdi                        (48 21 F8)
+                buf.emit_rex_w(); buf.emit_u8(0x21); buf.emit_u8(0xF8);
+                // or rax, rcx                         (48 09 C8)
+                buf.emit_rex_w(); buf.emit_u8(0x09); buf.emit_u8(0xC8);
                 buf.emit_push(Reg::Rax);
             }
 
@@ -1956,6 +2043,118 @@ pub fn jit_compile_body(
                 buf.patch_byte(patch2, (neg_end - patch2 - 1) as u8);
                 buf.emit_push(Reg::Rax);
             }
+
+            // ── f32 conversions (SSE) ────────────────────────────────────────
+            // Mirror the f64 arms above at single precision.  The two unsigned
+            // forms need care: `cvtsi2ss` reads its source as *signed*, so an
+            // unsigned i32 must first be zero-extended into RAX and converted
+            // with the 64-bit form, and an unsigned i64 needs the same
+            // halve-and-double trick the f64 arm uses for values ≥ 2^63.
+
+            opcode::OP_F32_CONVERT_I32_S => {
+                // f32.convert_i32_s: signed i32 → f32 bits
+                buf.emit_pop(Reg::Rax);
+                // cvtsi2ss xmm0, eax  (F3 0F 2A C0) — 32-bit signed source
+                buf.emit_u8(0xF3); buf.emit_u8(0x0F); buf.emit_u8(0x2A); buf.emit_u8(0xC0);
+                xmm_st_f32_a(buf);                    // movd eax, xmm0
+                buf.emit_push(Reg::Rax);
+            }
+
+            opcode::OP_F32_CONVERT_I32_U => {
+                // f32.convert_i32_u: unsigned i32 → f32 bits
+                buf.emit_pop(Reg::Rax);
+                // mov eax, eax — zero-extend the low 32 bits into RAX
+                buf.emit_u8(0x89); buf.emit_modrm_rr(Reg::Rax, Reg::Rax);
+                // cvtsi2ss xmm0, rax  (F3 48 0F 2A C0) — 64-bit source, and the
+                // value now fits in [0, 2^32), so signed 64-bit == unsigned
+                buf.emit_u8(0xF3); buf.emit_rex_w(); buf.emit_u8(0x0F); buf.emit_u8(0x2A);
+                buf.emit_u8(0xC0);
+                xmm_st_f32_a(buf);
+                buf.emit_push(Reg::Rax);
+            }
+
+            opcode::OP_F32_CONVERT_I64_S => {
+                // f32.convert_i64_s: signed i64 → f32 bits
+                buf.emit_pop(Reg::Rax);
+                // cvtsi2ss xmm0, rax  (F3 48 0F 2A C0)
+                buf.emit_u8(0xF3); buf.emit_rex_w(); buf.emit_u8(0x0F); buf.emit_u8(0x2A);
+                buf.emit_u8(0xC0);
+                xmm_st_f32_a(buf);
+                buf.emit_push(Reg::Rax);
+            }
+
+            opcode::OP_F32_CONVERT_I64_U => {
+                // f32.convert_i64_u: unsigned i64 → f32 bits (two-step ≥ 2^63)
+                buf.emit_pop(Reg::Rax);
+                // test rax, rax; js .slow  (bit 63 set ⇒ treat as unsigned large)
+                buf.emit_u8(0x48); buf.emit_u8(0x85); buf.emit_u8(0xC0);
+                buf.emit_u8(0x78);                    // js rel8
+                let patch = buf.pos(); buf.emit_u8(0);
+                // fast path: the value fits in i64, convert directly
+                buf.emit_u8(0xF3); buf.emit_rex_w(); buf.emit_u8(0x0F); buf.emit_u8(0x2A);
+                buf.emit_u8(0xC0);                    // cvtsi2ss xmm0, rax
+                xmm_st_f32_a(buf);                    // movd eax, xmm0
+                buf.emit_u8(0xEB);                    // jmp rel8 to .end
+                let patch2 = buf.pos(); buf.emit_u8(0);
+                let slow_start = buf.pos();
+                buf.patch_byte(patch, (slow_start - patch - 1) as u8);
+                // slow path: rax = (x >> 1) | (x & 1), then double the result,
+                // which is exact for every u64.
+                buf.emit_u8(0x48); buf.emit_u8(0x89); buf.emit_u8(0xC1); // mov rcx, rax
+                buf.emit_u8(0x48); buf.emit_u8(0xD1); buf.emit_u8(0xE8); // shr rax, 1
+                buf.emit_u8(0x48); buf.emit_u8(0x83); buf.emit_u8(0xE1); buf.emit_u8(0x01); // and rcx, 1
+                buf.emit_u8(0x48); buf.emit_u8(0x09); buf.emit_u8(0xC8); // or rax, rcx
+                buf.emit_u8(0xF3); buf.emit_rex_w(); buf.emit_u8(0x0F); buf.emit_u8(0x2A);
+                buf.emit_u8(0xC0);                    // cvtsi2ss xmm0, rax
+                buf.emit_u8(0xF3); buf.emit_u8(0x0F); buf.emit_u8(0x58); buf.emit_u8(0xC0); // addss xmm0, xmm0
+                xmm_st_f32_a(buf);                    // movd eax, xmm0
+                let end = buf.pos();
+                buf.patch_byte(patch2, (end - patch2 - 1) as u8);
+                buf.emit_push(Reg::Rax);
+            }
+
+            opcode::OP_F32_DEMOTE_F64 => {
+                // f32.demote_f64: f64 bits → f32 bits (rounds to nearest)
+                buf.emit_pop(Reg::Rax);
+                xmm_ld_f64_a(buf);                    // movq xmm0, rax
+                buf.emit_u8(0xF2); buf.emit_u8(0x0F); buf.emit_u8(0x5A); buf.emit_u8(0xC0); // cvtsd2ss
+                xmm_st_f32_a(buf);                    // movd eax, xmm0
+                buf.emit_push(Reg::Rax);
+            }
+
+            opcode::OP_F64_PROMOTE_F32 => {
+                // f64.promote_f32: f32 bits → f64 bits (always exact)
+                buf.emit_pop(Reg::Rax);
+                xmm_ld_f32_a(buf);                    // movd xmm0, eax
+                buf.emit_u8(0xF3); buf.emit_u8(0x0F); buf.emit_u8(0x5A); buf.emit_u8(0xC0); // cvtss2sd
+                xmm_st_f64_a(buf);                    // movq rax, xmm0
+                buf.emit_push(Reg::Rax);
+            }
+
+            // ── reinterpret ──────────────────────────────────────────────────
+            // A reinterpret changes the *type* of a slot, not its bits, so the
+            // stack shape is unchanged.  The two 64-bit forms are therefore
+            // genuine no-ops (the interpreter's arms are `{}` for the same
+            // reason).  The two 32-bit forms normalize the slot to the f32
+            // convention — a zero-extended 32-bit pattern — which matters for
+            // `f32.reinterpret_i32` because an i32 produced by `i32.const` is
+            // sign-extended in its slot.
+
+            opcode::OP_I32_REINTERPRET_F32 => {
+                buf.emit_pop(Reg::Rax);
+                // mov eax, eax — keep the low 32 bits, zero the upper half
+                buf.emit_u8(0x89); buf.emit_modrm_rr(Reg::Rax, Reg::Rax);
+                buf.emit_push(Reg::Rax);
+            }
+            opcode::OP_I64_REINTERPRET_F64 => { /* no-op: bits already correct */ }
+            opcode::OP_F32_REINTERPRET_I32 => {
+                buf.emit_pop(Reg::Rax);
+                // mov eax, eax — an i32 slot may be sign-extended; the f32 slot
+                // convention is the low 32 bits zero-extended.
+                buf.emit_u8(0x89); buf.emit_modrm_rr(Reg::Rax, Reg::Rax);
+                buf.emit_push(Reg::Rax);
+            }
+            opcode::OP_F64_REINTERPRET_I64 => { /* no-op: bits already correct */ }
 
             // ── Sign-extension opcodes ────────────────────────────────────────
 
@@ -2466,6 +2665,120 @@ fn emit_binop(buf: &mut CodeBuf, op: impl FnOnce(&mut CodeBuf)) {
     buf.emit_pop(Reg::Rcx);
     buf.emit_pop(Reg::Rax);
     op(buf);
+    buf.emit_push(Reg::Rax);
+}
+
+// ── XMM scratch helpers ───────────────────────────────────────────────────────
+//
+// The WASM operand stack *is* the x86 stack and every slot is 8 bytes, so an
+// `f32` lives in the low half of a slot zero-extended and an `f64` fills the
+// whole slot.  XMM registers are therefore only a scratch space for the
+// arithmetic — a value never needs to *live* in one.
+//
+// `Reg` has no XMM variants, so every instruction here is hand-encoded.  The
+// byte sequences were checked against `as`/`objdump`, not written from memory;
+// two of them are easy to get wrong and both have bitten:
+//
+//   * `roundss` is `66 0F 3A 0A` while `roundsd` is `66 0F 3A 0B` — the f32 and
+//     f64 forms differ in a single nibble of the opcode.
+//   * `movd xmm, r/m32` is `66 0F 6E` but the reverse `movd r/m32, xmm` is
+//     `66 0F 7E`.  (The 64-bit forms are the same pair plus REX.W.)
+//
+// Writing to a 32-bit register (`movd eax, xmm0`) zero-extends into RAX, which
+// is exactly the f32 slot convention, so no extra masking is needed anywhere.
+
+/// `movd xmm0, eax` — f32 bits out of the low half of RAX.
+#[inline]
+fn xmm_ld_f32_a(buf: &mut CodeBuf) {
+    buf.emit_u8(0x66); buf.emit_u8(0x0F); buf.emit_u8(0x6E); buf.emit_u8(0xC0);
+}
+/// `movd xmm1, ecx` — f32 bits out of the low half of RCX.
+#[inline]
+fn xmm_ld_f32_c(buf: &mut CodeBuf) {
+    buf.emit_u8(0x66); buf.emit_u8(0x0F); buf.emit_u8(0x6E); buf.emit_u8(0xC9);
+}
+/// `movd eax, xmm0` — f32 bits back into RAX, zero-extended.
+#[inline]
+fn xmm_st_f32_a(buf: &mut CodeBuf) {
+    buf.emit_u8(0x66); buf.emit_u8(0x0F); buf.emit_u8(0x7E); buf.emit_u8(0xC0);
+}
+/// `movq xmm0, rax` — f64 bits out of RAX.
+#[inline]
+fn xmm_ld_f64_a(buf: &mut CodeBuf) {
+    buf.emit_u8(0x66); buf.emit_rex_w(); buf.emit_u8(0x0F); buf.emit_u8(0x6E); buf.emit_u8(0xC0);
+}
+/// `movq xmm1, rcx` — f64 bits out of RCX.
+#[inline]
+fn xmm_ld_f64_c(buf: &mut CodeBuf) {
+    buf.emit_u8(0x66); buf.emit_rex_w(); buf.emit_u8(0x0F); buf.emit_u8(0x6E); buf.emit_u8(0xC9);
+}
+/// `movq rax, xmm0` — f64 bits back into RAX.
+#[inline]
+fn xmm_st_f64_a(buf: &mut CodeBuf) {
+    buf.emit_u8(0x66); buf.emit_rex_w(); buf.emit_u8(0x0F); buf.emit_u8(0x7E); buf.emit_u8(0xC0);
+}
+
+/// Emit an IEEE float comparison: `pop rcx (rhs); pop rax (lhs)`, move both
+/// into XMM, `ucomiss`/`ucomisd`, then reduce the flags to 0 or 1 in RAX.
+///
+/// WASM requires every float comparison to yield **0 when either operand is
+/// NaN** — with exactly one exception.  `ne` is the logical negation of `eq`,
+/// so `ne(NaN, NaN)` is **1**.  The flag encoding makes that asymmetry easy to
+/// get backwards, which is why it is written down here once:
+///
+/// | case       | CF | ZF | PF |
+/// |------------|----|----|----|
+/// | `lhs > rhs`| 0  | 0  | 0  |
+/// | `lhs = rhs`| 0  | 1  | 0  |
+/// | `lhs < rhs`| 1  | 0  | 0  |
+/// | unordered  | 1  | 1  | 1  |
+///
+/// `gt` and `ge` need no masking at all: unordered forces CF=1, which already
+/// makes `seta`/`setae` yield 0.  `eq`, `lt` and `le` yield 1 when unordered,
+/// so they are AND-ed with `setnp`.  `ne` yields **0** when unordered and must
+/// be OR-ed with `setp` — the opposite of the other three.
+///
+/// This is shared by the f32 and f64 arms so the two cannot drift apart.
+fn emit_fcmp(buf: &mut CodeBuf, op: u8, is64: bool) {
+    buf.emit_pop(Reg::Rcx);  // rhs
+    buf.emit_pop(Reg::Rax);  // lhs
+    if is64 {
+        xmm_ld_f64_a(buf);   // movq xmm0, rax
+        xmm_ld_f64_c(buf);   // movq xmm1, rcx
+        buf.emit_u8(0x66); buf.emit_u8(0x0F); buf.emit_u8(0x2E); buf.emit_u8(0xC1); // ucomisd
+    } else {
+        xmm_ld_f32_a(buf);   // movd xmm0, eax
+        xmm_ld_f32_c(buf);   // movd xmm1, ecx
+        buf.emit_u8(0x0F); buf.emit_u8(0x2E); buf.emit_u8(0xC1);                    // ucomiss
+    }
+    // set<cond> al
+    let setcc_byte: u8 = match op {
+        opcode::OP_F64_EQ | opcode::OP_F32_EQ => 0x94, // sete   (ZF=1)
+        opcode::OP_F64_NE | opcode::OP_F32_NE => 0x95, // setne  (ZF=0)
+        opcode::OP_F64_LT | opcode::OP_F32_LT => 0x92, // setb   (CF=1)
+        opcode::OP_F64_GT | opcode::OP_F32_GT => 0x97, // seta   (CF=0 & ZF=0)
+        opcode::OP_F64_LE | opcode::OP_F32_LE => 0x96, // setbe  (CF=1 | ZF=1)
+        _                                     => 0x93, // setae  (CF=0) — GE
+    };
+    buf.emit_u8(0x0F); buf.emit_u8(setcc_byte); buf.emit_u8(0xC0);
+    match op {
+        opcode::OP_F64_EQ | opcode::OP_F32_EQ
+        | opcode::OP_F64_LT | opcode::OP_F32_LT
+        | opcode::OP_F64_LE | opcode::OP_F32_LE => {
+            // Ordered comparisons must clear to 0 when unordered: AND setnp.
+            buf.emit_u8(0x0F); buf.emit_u8(0x9B); buf.emit_u8(0xC1); // setnp cl
+            buf.emit_u8(0x20); buf.emit_u8(0xC8);                    // and al, cl
+        }
+        opcode::OP_F64_NE | opcode::OP_F32_NE => {
+            // `ne` is the inverse of `eq`, and unordered makes setne yield 0.
+            // OR in setp so `ne(NaN, NaN)` is 1, per the spec.
+            buf.emit_u8(0x0F); buf.emit_u8(0x9A); buf.emit_u8(0xC1); // setp cl
+            buf.emit_u8(0x08); buf.emit_u8(0xC8);                    // or al, cl
+        }
+        _ => {} // gt / ge: NaN already forces CF=1, so the setcc is 0
+    }
+    // movzx eax, al — zero-extend the 0/1 result into RAX
+    buf.emit_u8(0x0F); buf.emit_u8(0xB6); buf.emit_u8(0xC0);
     buf.emit_push(Reg::Rax);
 }
 

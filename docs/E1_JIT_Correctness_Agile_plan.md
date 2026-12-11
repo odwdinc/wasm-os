@@ -1,7 +1,9 @@
 # Epic E1 — JIT & Runtime Correctness Hardening
 
-> **Status:** **Sprint 1 complete** (2026-12-11) — the silent-`return 0` class is
-> closed and verified under KVM. Sprint 2 in progress. Sprints 3–4 not started.
+> **Status:** **Sprints 1 and 2 complete** (2026-12-11) — the silent-`return 0`
+> class is closed and f32 is JIT-compiled and bit-exact against the interpreter,
+> both verified under KVM. Sprints 3–4 not started. **One Sprint-1 regression is
+> open and needs its own fix: DOOM no longer runs** (see *New findings* #5).
 > Derived from a deferred-work audit, 2026-12-11.
 > **Priority:** **P0 — correctness foundation. Do this first.**
 >
@@ -60,6 +62,57 @@ Kernel warning count unchanged (49).
 
 ---
 
+## Sprint 2 — DONE (2026-12-11)
+
+**Scope was narrower than the audit claimed, and wider in one place.** Item 1.6
+said "f32/f64 arithmetic never JIT-compiled"; in fact the JIT already had *all*
+of f64 (`OP_F64_*`), and the interpreter had complete f32 *and* f64 — it
+dispatches on raw byte literals, so grepping it for `OP_F32_*` finds nothing. The
+real gap was **f32 only**: `opcode.rs` defined just `OP_F32_CONST`/`LOAD`/`STORE`,
+so every f32 comparison, unary op, arithmetic op, conversion and reinterpret fell
+to the reject arm. Item 1.7 (`trunc_sat` is a no-op stub) was already wrong and is
+untouched here — `emit_trunc_sat` is a complete IEEE-754 implementation.
+
+What landed:
+
+| File | Change |
+|---|---|
+| `kernel/src/wasm/opcode.rs` | The missing f32 constants (`0x5B`–`0x60`, `0x8B`–`0x98`), `f64.min/max/copysign` (`0xA4`–`0xA6`), `f32.convert_*`/`demote` (`0xB2`–`0xB6`), `f64.promote_f32` (`0xBB`) and the four reinterprets (`0xBC`–`0xBF`). The deferred ones are declared `#[allow(dead_code)]` so the map stays complete without a warning. |
+| `kernel/src/jit/compile.rs` | Shared `emit_fcmp` (both widths), XMM scratch helpers, and arms for f32 comparisons/unary/binary, `copysign` at both widths, `f32.convert_i32/i64_{s,u}`, `f32.demote_f64`, `f64.promote_f32`, reinterprets. |
+| `kernel/src/wasm/interp.rs` | `f32.reinterpret_i32` now masks to the low 32 bits (was a no-op, leaving sign-extension garbage in the slot); `i32.reinterpret_f32`'s obfuscated byte-fold rewritten to the equivalent. |
+| `userland/test/f32.wat` | 46-case fixture; each case an exported function returning i64, plus `main` printing them between sentinels. |
+| `wasm-test/tests/common/mod.rs` | The expected-value table, **once**, as plain Rust `f32`/`f64` expressions — not derived from either implementation. |
+| `wasm-test/tests/f32_ops.rs` | Interpreter vs the table, host-side. |
+| `wasm-test/tests/qemu.rs` | `qemu_test_f32` — JIT vs the same table, in the guest. |
+| `wasm-test/src/lib.rs` | `run_wasm` now counts function imports (was hardcoded 0 — see finding #6). |
+
+Two pre-existing bugs fixed on the way, both in the float-comparison path:
+
+- **`f64.ne(NaN, NaN)` returned 0** where WASM and the interpreter say 1. `ne` is
+  the negation of `eq`, so unordered must yield 1 — the opposite of `eq`/`lt`/`le`,
+  which the old arm masked identically. Now `setne` **OR** `setp`, and both widths
+  share `emit_fcmp` so they cannot drift.
+- **`f32.reinterpret_i32` left the slot's upper half set** for a sign-extended
+  i32 input.
+
+**Deliberately deferred** (they fall to the reject arm and trap loudly, which is
+the safe failure mode Sprint 1 bought): `f32/f64.min`/`max` (`0x96`/`0x97`,
+`0xA4`/`0xA5`) — NaN semantics where the spec, Intel's `minss`/`maxss` and C99
+`fminf`/`fmaxf` can disagree — and `i64.trunc_f32/f64_{s,u}` (`0xAE`–`0xB1`),
+where the interpreter traps on NaN/out-of-range and `cvttsi2si` cannot. The
+*existing* `i32.trunc_f32/f64_{s,u}` arms share that divergence and were left
+alone rather than half-fixed.
+
+**Verified under KVM:** 47/47 functions compiled, zero rejects, all 46 cases
+bit-exact against the table — checked twice, once host-side against the
+interpreter and once in the guest against the JIT, so "JIT == interpreter" holds
+by transitivity. No regressions: NES golden frame-12 checksum exact
+(`nz=32272 cks=17e70da5`, `ops/frame=0`, 18–20 ms/frame), gb-wasm 249/249 with
+frame checksums identical across boots, `fib 20`→6765, `div_edge` and `trap_div`
+unregressed. All 191 host-side tests pass. Kernel warning count unchanged (49).
+
+---
+
 ## New findings (not in the audit)
 
 1. **JIT `#UD` on `i32.popcnt` — pre-existing, guest crash.** Minimal repro:
@@ -85,6 +138,33 @@ Kernel warning count unchanged (49).
    multi-pass loop, so each rejection prints its `REJECTED` line once per pass
    (observed twice for a single function). Cosmetic, but it inflates the reject
    counters too.
+5. **DOOM no longer runs — a Sprint 1 regression, found during Sprint 2.** DOOM
+   still compiles 448/448 with zero rejects, but the task dies at startup:
+   `[jit] trap: memory access out of bounds (ea=0xffffffff005e1320)`. This is
+   *not* a Sprint 2 regression: the pre-Sprint-1 kernel (`45d4753`) and the
+   Sprint 1 kernel (`4748e6a`) produce the byte-identical trap. What Sprint 1
+   changed is the *consequence* — the OOB guard used to run
+   `mov rsp, r12; xor rax, rax; epilogue`, a silent `0`, so DOOM's bad access was
+   discarded and the attract mode kept rendering. Rebuilt at `45d4753` it renders
+   the CREDIT page again. **DOOM has been computing an out-of-bounds address all
+   along and only ever survived by ignoring the result**, which is precisely the
+   silent-corruption class this epic exists to surface. The printed `ea` is the
+   linear-memory index (the memory base is added only on the in-bounds path), and
+   its high half being all-ones is *inconsistent* with every load/store path, each
+   of which does `and rax, 0xFFFFFFFF` before the guard — so the EA should be
+   < 2^33. That points at the JIT's address computation rather than the DOOM port.
+   Needs GDB-level work (break on `engine::jit_trap`, inspect RAX and the
+   enclosing function). **This is the next thing to fix**; `AGENTS.md`'s DOOM
+   section now says so.
+6. **`wasm-test`'s `run_wasm` ran the wrong function for any module with
+   imports.** It hardcoded `Interpreter::new(..., import_count = 0, ...)`, but
+   `find_export` returns an *absolute* index and `Interpreter::call` subtracts
+   `import_count` — so with one import present, export `c00` (absolute 1) landed
+   on body index 1, i.e. `c01`. Found because the f32 fixture reported
+   `f32.ne(1.5, 1.5)` as the answer to `f32.eq(1.5, 1.5)`. `run_app` already
+   counted imports correctly. **Fixed in Sprint 2.** Any earlier host-side test
+   that used a module with imports and passed for the wrong reason should be
+   re-checked; `i32_ops.rs` and friends have no imports, so they were unaffected.
 
 ---
 > **Consolidates deferred work from:** the JIT epic (`JIT_Agile_plan.md`,

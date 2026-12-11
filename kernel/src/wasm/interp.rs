@@ -1787,9 +1787,18 @@ impl<'a> Interpreter<'a> {
                 0xBA => { let a = self.v_pop()? as u64; self.v_push((a as f64).to_bits() as i64)?; } // f64.convert_i64_u
                 0xBB => { let a = f32::from_bits(self.v_pop()? as u32); self.v_push((a as f64).to_bits() as i64)?; } // f64.promote_f32
                 // ── reinterpret ───────────────────────────────────────────────
-                0xBC => { let a = self.v_pop()? as i32; self.v_push(a.to_le_bytes().iter().fold(0u32, |acc, &b| (acc << 8) | b as u32).swap_bytes() as i64)?; } // i32.reinterpret_f32
+                // ── reinterpret ───────────────────────────────────────────────
+                // A reinterpret changes the slot's *type*, not its bits.  The
+                // two 64-bit forms are genuine no-ops.  The two 32-bit forms
+                // normalise to the f32 slot convention — low 32 bits,
+                // zero-extended — which matters for `f32.reinterpret_i32`: an
+                // i32 that came from `i32.const` is **sign**-extended in its
+                // slot, so a bare no-op would leave garbage in the upper half
+                // and diverge from the JIT (which emits `mov eax, eax`).  Both
+                // sides must agree, so this is a mask rather than `{}`.
+                0xBC => { let a = self.v_pop()? as u32; self.v_push(a as i64)?; } // i32.reinterpret_f32
                 0xBD => {} // i64.reinterpret_f64 — bits already correct, no-op
-                0xBE => {} // f32.reinterpret_i32 — bits already correct, no-op
+                0xBE => { let a = self.v_pop()? as u32; self.v_push(a as i64)?; } // f32.reinterpret_i32
                 0xBF => {} // f64.reinterpret_i64 — bits already correct, no-op
 
                 // ── saturating trunc (0xFC prefix) ────────────────────────────
