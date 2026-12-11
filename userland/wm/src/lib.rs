@@ -50,7 +50,9 @@ extern "C" {
     fn win_attach(handle: i32, w: i32, h: i32) -> i32;
     fn win_blit(surf: i32, dx: i32, dy: i32, dw: i32, dh: i32) -> i32;
     fn win_version(surf: i32) -> i32;
+    // DE epic (Sprint 4): route keys to the focused task + push mouse events.
     fn input_focus(handle: i32) -> i32;
+    fn input_push(handle: i32, kind: i32, a: i32, b: i32) -> i32;
 }
 
 // ── Colors & layout ────────────────────────────────────────────────────────────
@@ -574,22 +576,42 @@ fn scan_exits(s: &mut WmState) {
 }
 
 /// Mirror the focused window's task onto the kernel's keyboard router: keys go
-/// to the focused app's input queue; with no focus — or an unbound window — the
-/// shell keeps them (`input_focus(-1)`).  Only fires when focus changes.
+/// to the focused app's input queue; with no input target the shell keeps them
+/// (`input_focus(-1)`).  Only fires when focus changes.
+///
+/// DE epic (Sprint 4): the target is [`WmState::input_target`], not `focus_idx`
+/// directly — an open alert or dropdown, or a drag/resize in progress, takes
+/// the keys away from the app without clearing the focus indicator.
 fn sync_focus(s: &WmState) {
     static mut LAST_ROUTED: i32 = -2; // impossible handle → forces the first sync
-    let handle = if (s.focus_idx as usize) < MAX_WINDOWS {
-        s.windows[s.focus_idx as usize]
-            .and_then(|w| w.task)
-            .map_or(-1, |h| h as i32)
-    } else {
-        -1
-    };
+    let handle = s
+        .input_target()
+        .and_then(|i| s.windows[i].and_then(|w| w.task))
+        .map_or(-1, |h| h as i32);
     unsafe {
         if handle != LAST_ROUTED {
             input_focus(handle);
             LAST_ROUTED = handle;
         }
+    }
+}
+
+/// Deliver this frame's mouse events to the focused app (DE epic, Sprint 4).
+///
+/// The core decides *what* to send ([`WmState::app_mouse`] — capture rules,
+/// content-local coordinates, move/button edges); this only pushes it, exactly
+/// like the spawn/kill intents.  A push to a dead or blocked task is a no-op
+/// (`-1`) in the kernel, never a wedge, so no liveness check is needed here.
+fn deliver_mouse(s: &WmState, moved: bool, pressed: u32, released: u32) {
+    let (handle, events) = match s.app_mouse(moved, pressed, released) {
+        Some(v) => v,
+        None => return,
+    };
+    for ev in events {
+        if ev.kind == 0 {
+            continue; // unused slot of the fixed array
+        }
+        unsafe { input_push(handle as i32, ev.kind as i32, ev.a as i32, ev.b as i32) };
     }
 }
 
@@ -1031,6 +1053,47 @@ fn de_selftest(w: i32, h: i32) {
     check(s.window_count() == 0, b"console window closed");
     check(s.take_kill() == Some(4), b"console kill taken");
 
+    // ── DE epic (Sprint 4): input routing & capture ───────────────────────────
+    // The focus matrix `sync_focus` mirrors onto the kernel's keyboard router:
+    // the focused window's task gets the keys and the mouse, and an alert, a
+    // dropdown or a chrome grab takes them away *without* clearing the focus
+    // indicator (the rule is derived, so closing the menu restores it).
+    s.complete_spawn(1, 7); // a fresh app window (fake handle 7)
+    let fidx = s.windows.iter().position(|win| win.is_some()).unwrap();
+    let fwin = s.windows[fidx].unwrap();
+    check(s.input_target() == Some(fidx), b"input target is the focused window");
+    s.open_menu = wm_core::BAR_FILE;
+    check(s.input_target().is_none(), b"dropdown captures input");
+    s.open_menu = wm_core::MENU_NONE;
+    check(s.input_target() == Some(fidx), b"menu close restores focus");
+    s.press(fwin.x + fwin.w / 2, fwin.y + wm_core::TITLEBAR_H / 2); // title bar
+    check(s.input_target().is_none(), b"drag suspends app input");
+    s.release();
+    check(s.input_target() == Some(fidx), b"drag end restores focus");
+    // Mouse events are content-local; over chrome there are none to deliver.
+    s.cursor.x = fwin.x + fwin.w / 2;
+    s.cursor.y = fwin.y + 4;
+    check(s.app_mouse(true, 0, 0).is_none(), b"no mouse over chrome");
+    let c = fwin.content();
+    s.cursor.x = c.x + 8;
+    s.cursor.y = c.y + 8;
+    match s.app_mouse(true, BTN_LEFT, 0) {
+        Some((h, evs)) => {
+            check(h == 7, b"mouse goes to the focused task");
+            check(
+                evs[0].kind == wm_core::EV_MOUSE_MOVE && evs[0].a == 8 && evs[0].b == 8,
+                b"mouse is content-local",
+            );
+            check(evs[1].kind == wm_core::EV_MOUSE_BUTTON && evs[1].b == 1, b"button edge packed");
+        }
+        None => check(false, b"mouse delivered inside content"),
+    }
+    // The focused task dying drops focus — the kernel cleared its router on the
+    // same `destroy` funnel, so the WM must not keep claiming the handle.
+    s.note_task_gone(7, 0);
+    check(s.input_target().is_none(), b"task death drops focus");
+    s.close(fidx);
+
     // Failure path: a negative spawn result opens the single-button Error alert.
     s.complete_spawn(1, -2);
     check(
@@ -1159,7 +1222,7 @@ pub extern "C" fn main() {
     // model below is the plan's design.)
     loop {
         let ms = unsafe { mouse_state() };
-        let (pressed, released) = state.update_cursor(ms);
+        let (pressed, released, moved) = state.update_cursor(ms);
 
         // Button edges drive the window state machine; motion moves the
         // grabbed window while the left button is held.
@@ -1176,6 +1239,12 @@ pub extern "C" fn main() {
             // internally dispatches menu-hover / drag / resize.
             state.move_to(state.cursor.x, state.cursor.y);
         }
+
+        // DE epic (Sprint 4): hand the frame's mouse events to the focused app
+        // (window-local coordinates).  Runs after the WM's own state machine so
+        // a press that landed on chrome — or opened a menu — is already
+        // reflected in `input_target` and is not also delivered to the app.
+        deliver_mouse(&state, moved, pressed, released);
 
         // DE epic (Sprint 1): execute pending launch/kill intents via host fns.
         // The core records the intent (pure); this is the host half of the

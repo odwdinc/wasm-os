@@ -411,4 +411,113 @@ Sprint 5.
   window).  The kernel's `input_focus` auto-clears, so no keys leak — the WM's
   own focus bookkeeping is Sprint 4's matrix.
 
-### Next — Sprint 4: input routing & focus
+---
+
+## 2026-12-11 — Sprint 4: input routing & focus
+
+**Delivered:** the focused window now *really* receives input.  One derived
+rule — `WmState::input_target()` — answers "who gets the keyboard and the mouse
+this frame": the focused window, unless an alert, an open dropdown, or an
+in-progress drag/resize owns the input.  `lib.rs` mirrors it onto the kernel's
+router (`input_focus`) and gates `input_push` with it, so capture is a property
+of the state, not of bookkeeping: closing a menu or finishing a drag restores
+the same focus without anything having to be remembered.  The mouse half is
+new: the WM translates the absolute cursor to **content-local** pixels and
+pushes move/button events (`env.input_push`, kinds 2/3) to the focused task.
+A window whose task dies on its own loses focus — closing the Sprint-3 open
+item.
+
+| Piece | Where |
+|---|---|
+| `input_target()` — derived capture rules (alert / dropdown / drag-resize / focused window) | `userland/wm/src/core.rs` |
+| `app_mouse(moved, pressed, released)` — content-local coords, suppression off-content, packed `[AppMouseEvent; 3]`; `EV_MOUSE_MOVE` / `EV_MOUSE_BUTTON` / `NO_MOUSE_EVENT` / `MOUSE_OUT_MAX` | `userland/wm/src/core.rs` |
+| `update_cursor` now returns `(pressed, released, moved)` | `userland/wm/src/core.rs` |
+| `note_task_gone` clears focus when the *focused* window's task died | `userland/wm/src/core.rs` |
+| `sync_focus` routes via `input_target()`; new `deliver_mouse`; `env.input_push` import | `userland/wm/src/lib.rs` |
+| `de_selftest` + the Sprint-4 focus matrix (menu / drag / chrome / content-local / task death) | `userland/wm/src/lib.rs` |
+| `kbdtest` echoes mouse events too (kinds 2/3), so one probe proves the whole routed path | `userland/kbdtest/kbdtest.wat` |
+| 9 new core tests incl. `mouse_event_abi_matches_the_kernel` (`#[path]`-includes the kernel's `input.rs` to assert the mirrored kind constants) | `wasm-test/tests/wm_core.rs` |
+
+### Deviations from the plan
+
+1. **Mouse goes to the focused task, GUI *or* console.**  The plan scoped mouse
+   delivery to "the focused *GUI* task".  No GUI app on disk reads input at
+   all, so GUI-only gating would have shipped a path that cannot be exercised
+   live — the same class of gap as Sprint 3's unreachable pool exhaustion.
+   `kbdtest` (a console app) now echoes both kinds, which proves WM →
+   `input_push` → queue → `input_next` → app end to end.  The policy can be
+   narrowed to GUI later if a console app ever misbehaves; nothing in the
+   kernel cares which kind of task it is.
+2. **Coordinates are content-local, not surface-native.**  The WM keeps the
+   letterbox rect for compositing only; an app that renders a surface maps
+   content-local → native pixels itself.  One coordinate space for every app,
+   and no letterbox knowledge leaking into the ABI.
+3. **Events are suppressed, not clamped, outside the content rect.**  A move or
+   click on the title bar, a scroll button, the menu bar or another window is
+   dropped rather than remapped, so an app never sees coordinates it cannot
+   interpret — and a focused app is not flooded while the user works elsewhere.
+   Verified live: a cursor crossing a window delivers exactly the in-window
+   packet(s) and nothing else.
+4. **Drag/resize suspends keyboard input too**, not just mouse.  The plan's
+   wording tied the rule to "the press went to chrome"; one derived rule
+   covering both is simpler and matches how a modal alert already behaves.
+5. **`note_task_gone` clears focus** (closes the Sprint-3 open item: "focus is
+   not cleared when a GUI app dies").  The kernel already cleared its router on
+   the `destroy` funnel; the WM now stops claiming the handle too, so the title
+   bar un-shades and `input_target` stops handing input to a dead slot.
+
+### Notes (not deviations)
+
+- The kernel side is **untouched**: queues, routing, and the auto-clear on task
+  death are Sprint 0's and already unit-tested in `wasm-test/tests/input.rs`.
+  Sprint 4 is entirely WM-side plus the probe app.
+- `deliver_mouse` runs *after* the WM's own press/move/release state machine, so
+  a press that landed on chrome — or opened a menu — is reflected in
+  `input_target` before the app is asked about it; the same press is never both
+  chrome and app.
+- `app_mouse` returns the events packed from slot 0 (move, press, release) with
+  `NO_MOUSE_EVENT` filler; `MOUSE_OUT_MAX` is exactly three wide, so the array
+  cannot overflow.
+- The mirrored `EV_MOUSE_*` constants are guarded by a host test that includes
+  the kernel's `input.rs` — the same trick `keyboard_routing.rs` uses for the
+  key codes — so the WM and the kernel cannot drift apart silently.
+
+### Verification (all green)
+
+| Check | Result |
+|---|---|
+| `cargo test` (wasm-test): wm_core **76** (9 new) · surface 14 · console 8 · input 12 · keyboard_routing 6 · keyboard 7 · mouse 6 · ipc 24 · i32_ops 9 · userland 10 | **172 host passed** |
+| `qemu.rs` E2E (hello·arith·collatz·counter·fib×2·primes·httpd·ipc·mouse_inject) | **10/10 passed** |
+| `wm selftest` / `wm de` (live QEMU, clean boot) | **SELFTEST PASS** / **DE_SELFTEST PASS** (`de` now scripts the focus matrix) |
+| Live: `kbdtest` icon click → window opens focused (grey title bar) | screenshot |
+| Live: keys typed while focused | `aaa` echoed in the window |
+| Live: cursor moved inside the content | `mouse 148` / `48` — content-local |
+| Live: cursor crossing the window | only the in-window packet delivered; off-content moves suppressed |
+| Live: left press + release inside the content | `<down> 1` / `<up> 1` |
+| Live: desktop click | title bar un-shaded; the next key reached the **shell** prompt, not the app |
+| Live: window re-click | refocused; `z` echoed again |
+| Live: task dies on its own (`collatz`) | exit banner **and** title bar un-shaded (focus dropped); shell regained keys |
+
+### Known open items (non-blocking)
+
+- **Stretch item not done:** the plan's optional "NES keyboard mode behind an
+  arg" (keyboard → NES controller bits).  The default golden-checksum path is
+  untouched; the mode is a real feature (input mapping + arg plumbing in
+  `nes-wasm`) and did not fit alongside the routing work.  Left for later.
+- **GUI-mode strand after `task-kill` — observed once, not reproduced.**  In the
+  first live session, after `task-run wm.wasm` → `task-kill <id>`, every later
+  `wm …` returned at `gui_acquire` (−1) and printed nothing at all.  A clean
+  boot replaying the *identical* sequence (`wm selftest` → `task-run wm.wasm`
+  → `task-kill` → `wm de`) passes, so this is not deterministic on the
+  current kernel.  It is kernel-side (`GUI_TASK_SLOT` in
+  `kernel/src/wasm/engine.rs`, a pre-existing path untouched by this sprint's
+  diff).  Recorded with the repro steps because "a killed WM can never strand
+  the shell" is a claim the docs make; Sprint 5's `qemu_test_de` should cover
+  kill → relaunch.
+- Mouse delivery is proven end to end by `kbdtest`'s echo, but no app *uses*
+  the events yet; per-app cursor shapes are out of scope per the plan.
+- `input_push` on a full queue drops the incoming event (kernel, Sprint 0).  A
+  mouse-move flood could therefore starve keys in an app that never polls; not
+  exercised by any app on disk.
+
+### Next — Sprint 5: task manager, E2E suite, perf audit, docs

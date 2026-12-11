@@ -116,6 +116,54 @@ IRQ-driven mouse with a software demux against the keyboard:
 - `env.mouse_state` packs x (bits 0–15), y (16–31), button mask (32–34) into
   one i64 for the WM.
 
+### Input routing to apps (DE epic, Sprint 4)
+
+The WM owns the cursor; the kernel owns the routing.  One derived rule decides
+who receives input each frame — `WmState::input_target()`: the focused window,
+unless an alert, an open dropdown, or an in-progress drag/resize owns the
+input (then `None`, mirrored as `input_focus(-1)` so the shell keeps the keys).
+Because it is derived rather than stored, closing a menu or finishing a drag
+restores the same focus with nothing remembered, and a window whose task dies
+loses focus on the same `destroy` funnel that clears the kernel's router.
+
+```
+ keyboard (IRQ1)                        WM task (userland/wm)
+      |                                       |
+      v                                       | env.mouse_state
+ keyboard::feed → ROUTE_KEY_HOOK              |
+      |                                       v
+      |  focus set?                    WmState::input_target()
+      +-- input::route_key ---------->   |  focused window minus
+          (focused task's queue)         |  alert / dropdown / drag
+                                         |
+                       focus != None ----+--> env.input_focus(handle)
+                                          |
+                       mouse edges -------+--> env.input_push(handle, 2/3, x, y)
+                                          |    x/y = content-local pixels
+                                          v
+                             app task: env.input_next()  (non-blocking poll)
+```
+
+- **Keyboard**: `drivers/keyboard.rs` decodes every scancode and calls the
+  `ROUTE_KEY_HOOK` (`input::route_key`).  With a focus set the key lands in
+  that task's queue and the shell never sees it; **Ctrl+C is never routed** (it
+  stays a kernel-level foreground kill), so it works from anywhere.
+- **Mouse**: the WM translates the absolute cursor to the focused window's
+  **content-local** pixels — `(0, 0)` is the top-left of the content area, just
+  under the title bar — and pushes `EV_MOUSE_MOVE` / `EV_MOUSE_BUTTON` with
+  `env.input_push`.  An event is only delivered while the cursor is inside that
+  rect: moves or clicks on chrome, the menu bar or another window are
+  suppressed, not clamped.  The WM keeps the letterbox rect for compositing
+  only; an app that renders a kernel surface maps content-local → native
+  pixels itself.
+- **Apps opt in** by polling `env.input_next()` (packed
+  `(kind << 32) | (a << 16) | b`; 0 = empty).  `userland/kbdtest` is the
+  reference consumer: it echoes keys, moves and button edges, which is what
+  makes the routed path provable live.
+- The WM mirrors the kernel's `EV_MOUSE_*` kind constants (it cannot depend on
+  the kernel); `wasm-test/tests/wm_core.rs` includes the kernel's
+  `wasm/input.rs` and asserts the two agree, so they cannot drift silently.
+
 ### GUI Mode (`wasm/engine.rs`)
 
 - `env.gui_acquire` — exclusive screen ownership for a GUI task; while held,

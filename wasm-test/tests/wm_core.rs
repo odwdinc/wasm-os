@@ -8,6 +8,12 @@
 #[path = "../../userland/wm/src/core.rs"]
 mod wm_core;
 
+/// DE epic (Sprint 4): the kernel's input ABI, included so the WM's mirrored
+/// mouse-event constants can be asserted against the real thing (the WM cannot
+/// depend on the kernel — see `mouse_event_abi_matches_the_kernel`).
+#[path = "../../kernel/src/wasm/input.rs"]
+mod kernel_input;
+
 use wm_core::*;
 
 #[test]
@@ -86,10 +92,11 @@ fn update_cursor_extracts_position_and_damages() {
     let mut s = WmState::new(1280, 720);
     // pack x=100, y=200, buttons=0
     let packed = 100i64 | (200i64 << 16);
-    let (pressed, released) = s.update_cursor(packed);
+    let (pressed, released, moved) = s.update_cursor(packed);
     assert_eq!(s.cursor.x, 100);
     assert_eq!(s.cursor.y, 200);
     assert_eq!((pressed, released), (0, 0));
+    assert!(moved); // centre → (100, 200)
     // Moved from centre → old + new cursor rects both damaged.
     assert_eq!(s.dirty.len(), 2);
 }
@@ -98,15 +105,15 @@ fn update_cursor_extracts_position_and_damages() {
 fn update_cursor_tracks_button_edges() {
     let mut s = WmState::new(1280, 720);
     // Press left (bit 0).
-    let (pressed, released) = s.update_cursor(100i64 | (200i64 << 16) | (1i64 << 32));
+    let (pressed, released, _moved) = s.update_cursor(100i64 | (200i64 << 16) | (1i64 << 32));
     assert_eq!(pressed, BTN_LEFT);
     assert_eq!(released, 0);
     // Switch to right (bit 1): left released, right pressed.
-    let (pressed, released) = s.update_cursor(100i64 | (200i64 << 16) | (2i64 << 32));
+    let (pressed, released, _moved) = s.update_cursor(100i64 | (200i64 << 16) | (2i64 << 32));
     assert_eq!(pressed, BTN_RIGHT);
     assert_eq!(released, BTN_LEFT);
     // Release everything.
-    let (pressed, released) = s.update_cursor(100i64 | (200i64 << 16));
+    let (pressed, released, _moved) = s.update_cursor(100i64 | (200i64 << 16));
     assert_eq!(pressed, 0);
     assert_eq!(released, BTN_RIGHT);
 }
@@ -1195,4 +1202,208 @@ fn no_surface_alert_is_single_button() {
     let r = alert_rect(1280, 720);
     let (_, n) = alert_button_rects(AlertKind::NoSurface, r);
     assert_eq!(n, 1); // not a Confirm (which is 2)
+}
+
+// ── DE epic (Sprint 4): input routing & focus ────────────────────────────────
+//
+// `input_target` is the WM's single answer to "who gets the keyboard and the
+// mouse this frame" — `lib.rs` mirrors it onto the kernel's router
+// (`input_focus`) and uses it to gate `input_push`.  These tests cover the
+// capture matrix and the window-local mouse math; the kernel half (queues,
+// routing, auto-clear on death) is `wasm-test/tests/input.rs`.
+
+/// Spawn one app window (task `handle`) and return its content rect.
+/// `complete_spawn` focuses the new window, which is what these tests need.
+fn spawn_app(s: &mut WmState, name: &[u8], handle: i32) -> Rect {
+    s.add_icon(name);
+    s.complete_spawn(0, handle);
+    s.windows[0].unwrap().content()
+}
+
+#[test]
+fn input_target_is_the_focused_task_window() {
+    let mut s = WmState::new(1280, 720);
+    assert_eq!(s.input_target(), None); // nothing focused yet → the shell keeps keys
+    let _ = spawn_app(&mut s, b"app", 3);
+    assert_eq!(s.input_target(), Some(0)); // spawn focuses + binds task 3
+    s.press(5, 400); // desktop → focus dropped, keys go back to the shell
+    assert_eq!(s.input_target(), None);
+    s.press(500, 100); // back on the window
+    assert_eq!(s.input_target(), Some(0));
+    s.close(0);
+    assert_eq!(s.input_target(), None); // window gone
+}
+
+#[test]
+fn input_target_needs_a_live_window() {
+    let mut s = WmState::new(1280, 720);
+    s.focus_idx = 0; // focused, but slot 0 is empty
+    assert_eq!(s.input_target(), None);
+    s.focus_idx = MAX_WINDOWS as u32; // out of range
+    assert_eq!(s.input_target(), None);
+    s.focus_idx = FOCUS_NONE;
+    assert_eq!(s.input_target(), None);
+}
+
+#[test]
+fn alert_is_modal_for_input() {
+    let mut s = WmState::new(1280, 720);
+    spawn_app(&mut s, b"app", 3);
+    assert_eq!(s.input_target(), Some(0));
+    s.open_alert(AlertKind::Error);
+    assert_eq!(s.input_target(), None); // modal: the app gets nothing
+    // Dismissing it restores the *same* focus — the rule is derived, so the WM
+    // never had to remember what it took away.
+    let b = s.alert.as_ref().unwrap().buttons[0];
+    s.press(b.x + 1, b.y + 1);
+    assert!(s.alert.is_none());
+    assert_eq!(s.input_target(), Some(0));
+}
+
+#[test]
+fn open_dropdown_captures_input() {
+    let mut s = WmState::new(1280, 720);
+    spawn_app(&mut s, b"app", 3);
+    s.open_menu = BAR_FILE;
+    assert_eq!(s.input_target(), None); // the menu system owns input
+    s.open_menu = MENU_NONE;
+    assert_eq!(s.input_target(), Some(0));
+}
+
+#[test]
+fn dragging_or_resizing_suspends_app_input() {
+    let mut s = WmState::new(1280, 720);
+    spawn_app(&mut s, b"app", 3);
+    let win = s.windows[0].unwrap();
+    // Title-bar press (mid-bar, clear of the boxes and the 8 px resize zones)
+    // → drag grab, so the press went to chrome and the app is not the target.
+    s.press(win.x + win.w / 2, win.y + TITLEBAR_H / 2);
+    assert_eq!(s.drag_id, win.id);
+    assert_eq!(s.input_target(), None);
+    s.release();
+    assert_eq!(s.input_target(), Some(0));
+    // Left-edge press → resize grab.
+    s.press(win.x + 1, win.y + win.h / 2);
+    assert_eq!(s.resize_id, win.id);
+    assert_eq!(s.input_target(), None);
+    s.release();
+    assert_eq!(s.input_target(), Some(0));
+}
+
+#[test]
+fn app_mouse_reports_content_local_move_and_edges() {
+    let mut s = WmState::new(1280, 720);
+    let c = spawn_app(&mut s, b"app", 3);
+    // Move to the content top-left: (0, 0) is just under the title bar.
+    s.cursor.x = c.x;
+    s.cursor.y = c.y;
+    let (handle, evs) = s.app_mouse(true, 0, 0).expect("focused app gets moves");
+    assert_eq!(handle, 3);
+    assert_eq!(evs[0], AppMouseEvent { kind: EV_MOUSE_MOVE, a: 0, b: 0 });
+    assert_eq!(evs[1], NO_MOUSE_EVENT);
+    assert_eq!(evs[2], NO_MOUSE_EVENT);
+    // A press 10 px in from the content origin, alongside a move.
+    s.cursor.x = c.x + 10;
+    s.cursor.y = c.y + 6;
+    let (_, evs) = s.app_mouse(true, BTN_LEFT, 0).unwrap();
+    assert_eq!(evs[0], AppMouseEvent { kind: EV_MOUSE_MOVE, a: 10, b: 6 });
+    assert_eq!(evs[1], AppMouseEvent { kind: EV_MOUSE_BUTTON, a: BTN_LEFT as u16, b: 1 });
+    assert_eq!(evs[2], NO_MOUSE_EVENT);
+    // Release only — no move event, so the button packs into slot 0, and
+    // `b` = 0 means "up".
+    let (_, evs) = s.app_mouse(false, 0, BTN_LEFT).unwrap();
+    assert_eq!(evs[0], AppMouseEvent { kind: EV_MOUSE_BUTTON, a: BTN_LEFT as u16, b: 0 });
+    assert_eq!(evs[1], NO_MOUSE_EVENT);
+    assert_eq!(evs[2], NO_MOUSE_EVENT);
+    // All three at once: the array is exactly `MOUSE_OUT_MAX` wide.
+    let (_, evs) = s.app_mouse(true, BTN_RIGHT, BTN_LEFT).unwrap();
+    assert_eq!(evs[0].kind, EV_MOUSE_MOVE);
+    assert_eq!(evs[1], AppMouseEvent { kind: EV_MOUSE_BUTTON, a: BTN_RIGHT as u16, b: 1 });
+    assert_eq!(evs[2], AppMouseEvent { kind: EV_MOUSE_BUTTON, a: BTN_LEFT as u16, b: 0 });
+}
+
+#[test]
+fn app_mouse_is_suppressed_off_content_and_when_captured() {
+    let mut s = WmState::new(1280, 720);
+    let win0 = {
+        spawn_app(&mut s, b"app", 3);
+        s.windows[0].unwrap()
+    };
+    let c = win0.content();
+    // On the title bar (chrome) → nothing, even though the window is focused.
+    s.cursor.x = win0.x + win0.w / 2;
+    s.cursor.y = win0.y + 4;
+    assert!(s.app_mouse(true, 0, 0).is_none());
+    // Outside the window entirely (over another window / the desktop).
+    s.cursor.x = c.right() + 50;
+    s.cursor.y = c.y;
+    assert!(s.app_mouse(true, BTN_LEFT, 0).is_none());
+    // Back inside, but a dropdown is open → the menu system owns input.
+    s.cursor.x = c.x + 4;
+    s.cursor.y = c.y + 4;
+    s.open_menu = BAR_FILE;
+    assert!(s.app_mouse(true, 0, 0).is_none());
+    s.open_menu = MENU_NONE;
+    // And while dragging the window itself.
+    s.drag_id = win0.id;
+    assert!(s.app_mouse(true, 0, 0).is_none());
+    s.drag_id = NO_DRAG;
+    assert!(s.app_mouse(true, 0, 0).is_some());
+
+    // A focused window with no task (a demo / cascade window) has nothing to
+    // push to — `input_target` still reports it, `app_mouse` does not.
+    let mut s2 = WmState::new(1280, 720);
+    s2.add_window(Window {
+        id: 1,
+        x: 100,
+        y: 100,
+        w: 200,
+        h: 150,
+        z: 1,
+        title: [0u8; TITLE_MAX],
+        title_len: 0,
+        zoomed: false,
+        saved: Rect::new(0, 0, 0, 0),
+        task: None,
+    });
+    s2.focus_window(0);
+    assert_eq!(s2.input_target(), Some(0));
+    assert!(s2.app_mouse(true, 0, 0).is_none());
+}
+
+#[test]
+fn note_task_gone_drops_focus_from_the_dead_window() {
+    let mut s = WmState::new(1280, 720);
+    s.add_icon(b"a");
+    s.add_icon(b"b");
+    s.complete_spawn(0, 5); // window 0 → task 5
+    s.complete_spawn(1, 6); // window 1 → task 6
+    s.focus_window(0);
+    assert_eq!(s.input_target(), Some(0));
+    s.note_task_gone(5, 0);
+    // The kernel already cleared its routing target on the `destroy` funnel;
+    // the WM must stop claiming it too, or the title bar stays "focused".
+    assert_eq!(s.focus_idx, FOCUS_NONE);
+    assert_eq!(s.input_target(), None);
+    // An unfocused window losing its task leaves focus alone.
+    s.focus_window(1);
+    s.note_task_gone(5, 0); // idempotent
+    assert_eq!(s.input_target(), Some(1));
+}
+
+#[test]
+fn mouse_event_abi_matches_the_kernel() {
+    // The WM mirrors the kernel's `env.input_push` kinds because it cannot
+    // depend on the kernel; this is the guard that the two stay in step — the
+    // same trick `keyboard_routing.rs` uses for the key codes.
+    assert_eq!(wm_core::EV_MOUSE_MOVE as u16, kernel_input::EV_MOUSE_MOVE);
+    assert_eq!(wm_core::EV_MOUSE_BUTTON as u16, kernel_input::EV_MOUSE_BUTTON);
+    assert_eq!(EV_MOUSE_MOVE, 2);
+    assert_eq!(EV_MOUSE_BUTTON, 3);
+    // And the packed layout `env.input_next` hands back round-trips the fields
+    // the WM sends, so an app decoding the i64 sees the same x/y.
+    let ev = kernel_input::Event { kind: EV_MOUSE_MOVE, a: 12, b: 34 };
+    assert_eq!(ev.pack(), (2i64 << 32) | (12i64 << 16) | 34i64);
+    let btn = kernel_input::Event { kind: EV_MOUSE_BUTTON, a: BTN_LEFT as u16, b: 1 };
+    assert_eq!(btn.pack() >> 32, 3i64); // kind is the high word
 }

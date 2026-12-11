@@ -1,6 +1,6 @@
 # Epic: DE — Desktop Environment: app icons, windows, input routing, task manager
 
-> **Status (2026-12-11).** **Sprints 0–3 complete** — Sprint 0: kernel plumbing
+> **Status (2026-12-11).** **Sprints 0–4 complete** — Sprint 0: kernel plumbing
 > (task pool 2 → 8, spawn/kill/list + `fs_list` + console capture + input
 > focus/queues, 9 new `env` host fns; two real bugs fixed — JIT mid-task-spawn
 > context restore and a task fiber-stack overflow). Sprint 1: desktop icons +
@@ -9,8 +9,11 @@
 > (capture ring → terminal render, typed input, exit banners; new
 > `env.task_exit_code`). Sprint 3: GUI windows — kernel surfaces + `fb_blit`
 > redirection + scaled `win_blit` composite (3 new `env` host fns, zero app
-> changes; `nes`/`doom` render inside their windows). Work log:
-> [`de_work.md`](de_work.md). Sprints 4–5 planned, not started.
+> changes; `nes`/`doom` render inside their windows). Sprint 4: input routing &
+> focus — the focused window receives real keyboard **and** mouse input
+> (`input_target` capture rules, content-local mouse events via `input_push`,
+> focus dropped when the focused task dies); `kbdtest` echoes both kinds. Work
+> log: [`de_work.md`](de_work.md). Sprint 5 planned, not started.
 > Follow-on to the [`WM_Agile_plan.md`](WM_Agile_plan.md) epic (complete:
 > desktop, windows, menus, alerts, GUI mode) and the
 > [`IPC_Agile_plan.md`](IPC_Agile_plan.md) epic (complete: cross-task RPC).
@@ -135,7 +138,8 @@ Registry after Sprint 0: 54 + **9** = **63** built-ins, `MAX_HOST_FUNCS`
 raised 64 → 96 (headroom preserved, per the WM-epic precedent).  Sprint 2
 added `task_exit_code` (→ 64); Sprint 3 adds 3 more surface fns
 (`win_attach` / `win_blit` / `win_version`) → **67** (46 `env` + 14 `net` +
-7 `ipc`).  ABI conventions unchanged: `(ptr, len)` into the *caller's* memory,
+7 `ipc`).  Sprint 4 adds **none** — `input_focus` / `input_push` /
+`input_next` already existed from Sprint 0; the sprint is WM-side.  ABI conventions unchanged: `(ptr, len)` into the *caller's* memory,
 bounds-checked; args/results as i64 on the value stack; negative error codes.
 **Addressing note (deviation):** every Sprint-0 fn is keyed by the **engine
 pool handle** that `task_spawn` returns — not a raw task id — because console
@@ -428,37 +432,48 @@ scale pair and live resize rescaling were not separately captured.
 everything else keeps working (shell, Ctrl+C, WM menus).
 
 **Deliverables:**
-- [ ] Wire `input_focus`: WM sets focus to the frontmost app window on
+- [x] Wire `input_focus`: WM sets focus to the frontmost app window on
   click/raise; -1 when focus is on the desktop, a menu, an alert, or the
-  task manager; auto-clear on task death (Sprint 0 registry) — verify the
-  full matrix (kill focused task → focus clears → shell regains keys)
-- [ ] Keyboard path E2E: `kbdtest` (Sprint 2) receives arrows/modifiers via
-  the routed queue; `nes` optionally maps keyboard → NES controller bits
-  (stretch: a `nes` keyboard mode behind an arg, so the golden checksum
-  path stays default)
-- [ ] Mouse path: WM translates absolute cursor → window-local coordinates
-  (hit rect already known) and `input_push`es move/button events to the
-  focused *GUI* task; apps opt in by polling `input_next` (kind 2/3).
-  GUI-mode cursor stays WM-drawn (System-1 arrow); per-app cursor shapes
-  are out of scope
-- [ ] Input capture rules (reuse the WM epic's modal patterns): while a
-  menu/dropdown or alert is open, input goes to the menu system only;
-  dragging a window suspends app input (the press went to chrome);
-  `input_push` to a dead/blocked task is a no-op (-1), never a wedge
-- [ ] Contention audit: shell `read_line` during GUI mode (serial-typed
-  commands still execute — WM epic guarantee), `mouse` shell injection vs
-  WM-routed mouse (injection feeds the driver, WM sees it as its own
-  cursor — one path, no double-delivery)
-- [ ] Unit tests: focus matrix, capture rules, push-to-dead-task,
-  window-local coordinate math (pure core)
-- [ ] Selftest/E2E: scripted focus change → key/mouse delivery asserted via
-  `kbdtest` echo + a `mousetest` probe (or `kbdtest` covering both)
+  task manager; auto-clear on task death (Sprint 0 registry) — verified the
+  full matrix live (kill/death of the focused task → focus clears → shell
+  regains keys).  *The task-manager leg is Sprint 5's (the manager window does
+  not exist yet); everything else is `WmState::input_target` — a derived rule,
+  so closing a menu or ending a drag restores the same focus.*
+- [x] Keyboard path E2E: `kbdtest` receives keys via the routed queue and
+  echoes them in its window (live: `aaa`).  *The NES-keyboard stretch is
+  **not** done — deferred; the golden-checksum default path is untouched.*
+- [x] Mouse path: WM translates absolute cursor → **content-local** coordinates
+  and `input_push`es move/button events (kinds 2/3) to the focused task; apps
+  opt in by polling `input_next`.  GUI-mode cursor stays WM-drawn; per-app
+  cursor shapes out of scope.  *Deviation: delivery is to the focused task
+  whichever kind it is (GUI **or** console), because no GUI app on disk reads
+  input — GUI-only gating would have been untestable live; `kbdtest` echoes
+  both kinds.  Coordinates are content-local, not surface-native.*
+- [x] Input capture rules: alert / open dropdown / drag-resize take input away
+  from the app (`input_target` → `None`); `input_push` to a dead/blocked task is
+  a no-op (-1), never a wedge (kernel, Sprint 0 — re-verified by `de_probe`).
+- [x] Contention audit: shell `read_line` during GUI mode — with no focus the
+  shell keeps every key exactly as before (live: `q`/`w`/`x` typed at the
+  prompt while an app window was open but unfocused); Ctrl+C is never routed
+  (`keyboard_routing.rs`); `mouse` shell injection feeds the driver, so the WM
+  sees it as its own cursor — one path, no double-delivery (live E2E used it).
+- [x] Unit tests: focus matrix, capture rules, push-to-dead-task,
+  window-local coordinate math (pure core) — 9 new `wm_core` tests, incl.
+  `mouse_event_abi_matches_the_kernel` which `#[path]`-includes the kernel's
+  `input.rs` so the mirrored `EV_MOUSE_*` constants cannot drift.
+- [x] Selftest/E2E: `de_selftest` scripts the focus matrix; live QEMU proves
+  key echo, content-local mouse coords, off-content suppression, button edges,
+  desktop-click → shell, refocus, and focus-drop on task death.  *No separate
+  `mousetest` probe — `kbdtest` covers both kinds, as the plan allowed.*
 
-**Success:** Type in a focused console window → echo appears; focus another
-window → first stops receiving; `nes` (stretch mode) is playable from the
-keyboard; mouse clicks/drags inside a GUI window arrive window-local;
-Ctrl+C still kills the foreground task from anywhere; shell on serial still
-fully operable; regressions green.
+**Success — ✅ met:** typing in a focused window echoes; clicking the desktop
+drops focus and the shell regains keys; re-clicking refocuses; a task that dies
+on its own drops focus (exit banner + un-shaded title bar); mouse
+clicks/moves inside a window arrive window-local and off-content moves are
+suppressed; Ctrl+C still kills the foreground task from anywhere (never routed);
+shell on serial still fully operable; regressions green (172 host + `qemu.rs`
+10/10 + `SELFTEST PASS` + `DE_SELFTEST PASS`).  *Not met:* the NES-keyboard
+stretch (deferred), and the task-manager focus leg (Sprint 5).*
 
 ---
 

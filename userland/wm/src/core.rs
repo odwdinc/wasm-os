@@ -53,6 +53,37 @@ pub const SCROLL_STRIP_H: i32 = 16;
 /// Side (px) of each scroll button.
 pub const SCROLL_BTN: i32 = 12;
 
+// ── DE epic (Sprint 4): mouse events handed to a focused app ──────────────────
+//
+// The ABI is the kernel's `env.input_push(handle, kind, a, b)` (see
+// `kernel/src/wasm/input.rs`); the WM cannot depend on the kernel, so the two
+// constants are mirrored here and `wasm-test/tests/wm_core.rs` includes both
+// modules and asserts they agree (the same guard
+// `keyboard_routing.rs` uses for the key codes).
+
+/// Mouse move, window-local: `a` = x, `b` = y.
+pub const EV_MOUSE_MOVE: u16 = 2;
+/// Mouse button: `a` = button mask (bit0 L, bit1 R, bit2 M), `b` = 1 pressed /
+/// 0 released.
+pub const EV_MOUSE_BUTTON: u16 = 3;
+
+/// One mouse event for a focused app — exactly the arguments of
+/// `env.input_push`.  `kind == 0` is the "no event" filler.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AppMouseEvent {
+    pub kind: u16,
+    pub a: u16,
+    pub b: u16,
+}
+
+/// No event (the filler for unused slots of [`WmState::app_mouse`]).
+pub const NO_MOUSE_EVENT: AppMouseEvent = AppMouseEvent { kind: 0, a: 0, b: 0 };
+
+/// Capacity of the event array [`WmState::app_mouse`] returns: one move plus
+/// the two button edges.  A press and a release cannot normally share a frame,
+/// but one `mouse_state` read can report both, so the array has to hold them.
+pub const MOUSE_OUT_MAX: usize = 3;
+
 // ── Menu model (Sprint 4) ────────────────────────────────────────────────────
 
 /// Sentinel meaning "no menu open" / "no item hovered".
@@ -1106,11 +1137,13 @@ impl WmState {
 
     /// Feed a raw `env.mouse_state` reading into the cursor.  Adds the old and
     /// new cursor rects to the dirty set so no ghost trail accumulates.
-    /// Returns `(pressed, released)` button-edge masks for the caller.
+    /// Returns `(pressed, released, moved)` — the button-edge masks plus
+    /// whether the position changed (DE epic, Sprint 4: the app mouse path
+    /// only reports a move when the cursor actually moved).
     ///
     /// `packed` layout (from `env.mouse_state`): bits 0–15 = x, 16–31 = y,
     /// 32–34 = button mask.
-    pub fn update_cursor(&mut self, packed: i64) -> (u32, u32) {
+    pub fn update_cursor(&mut self, packed: i64) -> (u32, u32, bool) {
         let x = (packed & 0xFFFF) as i32;
         let y = ((packed >> 16) & 0xFFFF) as i32;
         let buttons = ((packed >> 32) & 0x7) as u32;
@@ -1137,7 +1170,7 @@ impl WmState {
             self.dirty.add(old_rect.clipped(self.screen_w, self.screen_h).unwrap_or_else(|| Rect::new(0, 0, 0, 0)));
             self.dirty.add(new_rect.clipped(self.screen_w, self.screen_h).unwrap_or_else(|| Rect::new(0, 0, 0, 0)));
         }
-        (pressed, released)
+        (pressed, released, moved)
     }
 
     /// Number of live windows.
@@ -1268,6 +1301,100 @@ impl WmState {
         }
     }
 
+    // ── DE epic (Sprint 4): input routing & capture ───────────────────────────
+
+    /// The window slot that should receive keyboard **and** mouse input this
+    /// frame, or `None` when input belongs to the window manager.
+    ///
+    /// Capture rules, in priority order:
+    ///
+    /// * an open **alert** is modal — it swallows everything but its buttons;
+    /// * an open **dropdown** captures input for the menu system;
+    /// * a **drag or resize** in progress means the press landed on window
+    ///   chrome, so the app under the cursor is not the input target;
+    /// * otherwise the **focused** window, provided it still exists.
+    ///
+    /// `None` makes `lib.rs` call `input_focus(-1)`: the shell keeps the keys
+    /// and no mouse event is delivered.  Note this is *derived*, not stored —
+    /// closing a menu or finishing a drag restores focus to the same window
+    /// without the WM having to remember what it took away.
+    pub fn input_target(&self) -> Option<usize> {
+        if self.alert.is_some() || self.open_menu != MENU_NONE {
+            return None;
+        }
+        if self.drag_id != NO_DRAG || self.resize_id != NO_DRAG {
+            return None;
+        }
+        let idx = self.focus_idx as usize;
+        if idx < MAX_WINDOWS && self.windows[idx].is_some() {
+            Some(idx)
+        } else {
+            None
+        }
+    }
+
+    /// The focused app's input this frame (DE epic, Sprint 4): its pool handle
+    /// plus the mouse events to hand it via `env.input_push`.  `None` when
+    /// nothing should be delivered — the capture rules of
+    /// [`WmState::input_target`], a focused window with no task (a demo /
+    /// cascade window), or a cursor that is not over that window.
+    ///
+    /// Coordinates are the window's **content-local** pixels: `(0, 0)` is the
+    /// top-left of the content area, just under the title bar.  The cursor is
+    /// only reported while it is inside that rect — a move or click that lands
+    /// on the title bar, a scroll button, the menu bar or another window is
+    /// suppressed rather than clamped, so an app never has to reason about
+    /// coordinates it cannot see.  Apps that render a letterboxed surface map
+    /// these to their own native pixels themselves (the WM keeps the
+    /// letterbox rect for compositing only).
+    ///
+    /// A move is only reported when the cursor actually moved this frame
+    /// (`moved`, from [`WmState::update_cursor`]); button edges become
+    /// [`EV_MOUSE_BUTTON`] with `b` = 1 pressed / 0 released and `a` = the
+    /// [`BTN_LEFT`] / [`BTN_RIGHT`] / [`BTN_MIDDLE`] mask.
+    ///
+    /// Events are packed from slot 0 in a fixed order — move, press, release —
+    /// so they stay contiguous (no gaps for the consumer to skip); unused
+    /// slots hold [`NO_MOUSE_EVENT`].  `MOUSE_OUT_MAX` is exactly three wide,
+    /// one per case, so nothing can overflow.
+    pub fn app_mouse(
+        &self,
+        moved: bool,
+        pressed: u32,
+        released: u32,
+    ) -> Option<(u32, [AppMouseEvent; MOUSE_OUT_MAX])> {
+        let idx = match self.input_target() {
+            Some(i) => i,
+            None => return None,
+        };
+        let win = self.windows[idx]?;
+        let handle = win.task?;
+        let content = win.content();
+        if !content.contains(self.cursor.x, self.cursor.y) {
+            return None; // over chrome, the menu bar, or another window
+        }
+        let lx = (self.cursor.x - content.x) as u16;
+        let ly = (self.cursor.y - content.y) as u16;
+        let mut out = [NO_MOUSE_EVENT; MOUSE_OUT_MAX];
+        let mut n = 0;
+        if moved {
+            out[n] = AppMouseEvent { kind: EV_MOUSE_MOVE, a: lx, b: ly };
+            n += 1;
+        }
+        if pressed != 0 {
+            out[n] = AppMouseEvent { kind: EV_MOUSE_BUTTON, a: pressed as u16, b: 1 };
+            n += 1;
+        }
+        if released != 0 {
+            out[n] = AppMouseEvent { kind: EV_MOUSE_BUTTON, a: released as u16, b: 0 };
+        }
+        // Slots are filled in a fixed order (move, press, release) and
+        // `MOUSE_OUT_MAX` is exactly three wide, so the running index is never
+        // read again — the array itself is the count's carrier.
+        let _ = n;
+        Some((handle, out))
+    }
+
     /// Record that the task at pool handle `handle` is gone (it dropped out of
     /// `task_list`): every window bound to it gets its exit banner appended to
     /// the scrollback (once) and is damaged so the banner renders.  `code` is
@@ -1277,6 +1404,13 @@ impl WmState {
     /// DE epic (Sprint 3): a **GUI** window has no scrollback to append to —
     /// the kernel detached its surface on the `destroy` funnel, so it switches
     /// to the exit-banner state instead ([`WmState::mark_gui_exited`]).
+    ///
+    /// DE epic (Sprint 4): a window whose task just died also **loses focus**.
+    /// The kernel has already cleared its routing target on the `destroy`
+    /// funnel, so the WM must stop claiming it — otherwise the title bar stays
+    /// shaded as focused and [`WmState::input_target`] would keep handing input
+    /// to a handle that no longer exists.  The window itself stays open (the
+    /// Sprint-2 exit-banner convention) until the user closes it.
     pub fn note_task_gone(&mut self, handle: u32, code: i32) {
         for i in 0..MAX_WINDOWS {
             let win = match self.windows[i] {
@@ -1293,6 +1427,9 @@ impl WmState {
             } else if !self.console[i].exited {
                 self.console[i].mark_exited(code);
                 self.dirty.add(win.console_text_area());
+            }
+            if self.focus_idx == i as u32 {
+                self.focus_window(FOCUS_NONE);
             }
         }
     }
