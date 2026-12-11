@@ -54,7 +54,9 @@ pub const ERR_BAD_PTR: i32 = -6;
 pub const ERR_ARGC: i32 = -7;
 /// The requested function is not exported by the callee module.
 pub const ERR_NO_EXPORT: i32 = -8;
-/// Call cycle (A→B→A) — reserved for the Sprint 2 blocked-chain walk.
+/// Call cycle (A→B→A): blocking `caller` on `callee` would complete a wait
+/// chain — nobody can respond, so [`IpcState::submit`] rejects it at block
+/// time instead of hanging (see [`IpcState::would_cycle`]).
 #[allow(dead_code)]
 pub const ERR_CYCLE: i32 = -9;
 /// `ipc.call` from a foreground `run` context: only `task-run` tasks are
@@ -177,6 +179,16 @@ impl IpcState {
             return self.note_error(caller, ERR_ARGC);
         }
 
+        // Cycle guard (IPC epic, Sprint 2): if the callee — or anything
+        // further down its wait chain — is already waiting on the caller,
+        // blocking would deadlock both tasks (nobody can respond, and with
+        // `deadline == NO_DEADLINE` neither can a timeout).  Reject at block
+        // time with -9 instead.  A blocked task never runs `ipc.call`, so
+        // this is exactly the A→B→A shape at `MAX_INSTANCES = 2`.
+        if self.would_cycle(caller, callee) {
+            return self.note_error(caller, ERR_CYCLE);
+        }
+
         let len = func_name.len().min(MAX_IPC_NAME);
         let mut name = [0u8; MAX_IPC_NAME];
         name[..len].copy_from_slice(&func_name[..len]);
@@ -234,6 +246,37 @@ impl IpcState {
     /// `true` while the slot's task must stay out of the run queue.
     pub fn is_blocked(&self, slot: usize) -> bool {
         slot < IPC_SLOTS && self.blocked[slot].blocked
+    }
+
+    /// The pool slot this slot's task is blocked waiting on, or `None` if
+    /// it isn't blocked (or the slot is out of range).  Feeds
+    /// [`IpcState::would_cycle`] and the `ipc dump` debug command.
+    pub fn blocked_on(&self, slot: usize) -> Option<usize> {
+        if slot < IPC_SLOTS && self.blocked[slot].blocked {
+            Some(self.blocked[slot].callee_slot)
+        } else {
+            None
+        }
+    }
+
+    /// Cycle probe (IPC epic, Sprint 2): would blocking `caller` on `callee`
+    /// complete a wait chain — A→B→…→caller?  Called from [`IpcState::submit`]
+    /// at block time; a `true` verdict is rejected with [`ERR_CYCLE`].
+    ///
+    /// The walk follows the *callee's* chain: a blocked task never runs
+    /// `ipc.call`, so the blocked graph is acyclic by construction and each
+    /// hop lands on a distinct slot — the `IPC_SLOTS` bound is
+    /// belt-and-braces for a future request queue that changes that.
+    pub fn would_cycle(&self, caller: usize, callee: usize) -> bool {
+        let mut probe = callee;
+        for _ in 0..IPC_SLOTS {
+            match self.blocked_on(probe) {
+                Some(next) if next == caller => return true,
+                Some(next) => probe = next,
+                None => return false,
+            }
+        }
+        false
     }
 
     // ── Callee side ───────────────────────────────────────────────────────────
@@ -336,6 +379,68 @@ impl IpcState {
             self.mailboxes[dead] = IpcMailbox::blank();
         }
     }
+
+    // ── Debug ─────────────────────────────────────────────────────────────────
+
+    /// Snapshot one slot's mailbox + blocked record for the `ipc dump` shell
+    /// command (IPC epic, Sprint 2).  Copies everything the dump prints, so
+    /// the shell needs no further accessors; out-of-range slots read empty.
+    pub fn dump(&self, slot: usize) -> SlotDump {
+        let mut d = SlotDump {
+            req_valid:   false,
+            caller_slot: usize::MAX,
+            func_name:   [0u8; MAX_IPC_NAME],
+            func_len:    0,
+            args:        [0i32; MAX_IPC_ARGS],
+            argc:        0,
+            blocked:     false,
+            callee_slot: usize::MAX,
+            deadline:    NO_DEADLINE,
+            status:      OK,
+        };
+        if slot >= IPC_SLOTS { return d; }
+        let mb = &self.mailboxes[slot];
+        if mb.req_valid {
+            d.req_valid   = true;
+            d.caller_slot = mb.caller_slot;
+            d.func_name   = mb.func_name;
+            d.func_len    = mb.func_len;
+            d.args        = mb.args;
+            d.argc        = mb.argc;
+        }
+        let b = &self.blocked[slot];
+        if b.blocked {
+            d.blocked     = true;
+            d.callee_slot = b.callee_slot;
+            d.deadline    = b.deadline;
+        }
+        d.status = b.status;
+        d
+    }
+}
+
+/// Everything [`IpcState::dump`] prints for one slot — a flat copy so the
+/// shell command needs no further IPC accessors.
+#[derive(Clone, Copy)]
+pub struct SlotDump {
+    /// Mailbox: a request is outstanding.
+    pub req_valid: bool,
+    /// Mailbox: pool slot of the blocked caller.
+    pub caller_slot: usize,
+    /// Mailbox: requested function name (first `func_len` bytes).
+    pub func_name: [u8; MAX_IPC_NAME],
+    pub func_len:  usize,
+    /// Mailbox: i32 arguments (first `argc` entries).
+    pub args: [i32; MAX_IPC_ARGS],
+    pub argc: usize,
+    /// Blocked record: this slot's task is waiting on `callee_slot`.
+    pub blocked: bool,
+    /// Blocked record: pool slot being waited on.
+    pub callee_slot: usize,
+    /// Blocked record: absolute PIT tick of the deadline.
+    pub deadline: u64,
+    /// Blocked record: last `ipc.call` status (ok, or the error code).
+    pub status: i32,
 }
 
 // ── Kernel-global state and thin wrappers ─────────────────────────────────────
@@ -415,6 +520,18 @@ pub fn respond(slot: usize, result: i64) -> i32 {
 #[allow(dead_code)] // unused in host-test builds
 pub fn pump(now: u64) {
     unsafe { STATE.expire(now); }
+}
+
+/// See [`IpcState::would_cycle`].
+#[allow(dead_code)] // unused in host-test builds
+pub fn would_cycle(caller: usize, callee: usize) -> bool {
+    unsafe { STATE.would_cycle(caller, callee) }
+}
+
+/// See [`IpcState::dump`] — snapshot for the `ipc` shell command.
+#[allow(dead_code)] // unused in host-test builds
+pub fn dump(slot: usize) -> SlotDump {
+    unsafe { STATE.dump(slot) }
 }
 
 /// Death hook: unblock waiters on a dead slot (see [`IpcState::cancel_waiters`]).

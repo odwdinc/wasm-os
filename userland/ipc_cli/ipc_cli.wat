@@ -8,11 +8,16 @@
   ;;   task-run ipc_cli 1    → error paths: unknown callee (-1), self-call
   ;;                           (-2), argc overflow (-7), bad pointer (-6)
   ;;   task-run ipc_cli 2    → timeout demo (-3): needs `ipc_srv 2` (hang mode)
+  ;;   task-run ipc_cli 3    → busy demo (-5): timeout, then resubmit while
+  ;;                           this task is still alive — its own stale
+  ;;                           request still holds the callee mailbox
+  ;;                           (timeout ≠ cancellation).  Needs `ipc_srv 2`.
   ;;
   ;; Plan: docs/IPC_Agile_plan.md
 
   (import "env" "print"     (func $print (param i32 i32)))
   (import "env" "print_int" (func $print_int (param i32)))
+  (import "env" "sleep_ms"  (func $sleep_ms (param i32)))
   (import "ipc" "call"   (func $ipc_call   (param i32 i32 i32 i32 i32 i32 i32) (result i64)))
   (import "ipc" "status" (func $ipc_status (result i32)))
 
@@ -47,6 +52,8 @@
   (data (i32.const 480) "IPC_CLI timeout = \00")
   (data (i32.const 512) "IPC_CLI status = \00")
   (data (i32.const 544) "IPC_CLI TIMEOUT OK\00")
+  (data (i32.const 576) "IPC_CLI busy = \00")
+  (data (i32.const 608) "IPC_CLI BUSY OK\00")
 
   ;; ── Output helpers ─────────────────────────────────────────────────────────
 
@@ -124,6 +131,23 @@
       (i64.extend_i32_s (call $ipc_status)))
     (call $puts (i32.const 544)))
 
+  ;; Busy path (-5): needs `ipc_srv 2` (hang mode).  Call #1 times out (-3);
+  ;; the request STAYS in the callee mailbox (timeout ≠ cancellation).  The
+  ;; 2 s sleep keeps this task alive — the window where `ipc dump` shows the
+  ;; stale request — then the resubmit is rejected: the mailbox is still
+  ;; busy with our own request.  (A timed-out caller that exits has its
+  ;; request swept by engine::destroy → cancel_waiters, so the -5 window
+  ;; only exists while the caller lives.)
+  (func $demo_busy
+    (call $report (i32.const 480)
+      (call $call_fn (i32.const 16) (i32.const 2) (i32.const 3) (i32.const 4) (i32.const 5000)))
+    (call $sleep_ms (i32.const 2000))
+    (call $report (i32.const 576)
+      (call $call_fn (i32.const 16) (i32.const 2) (i32.const 3) (i32.const 4) (i32.const 1000)))
+    (call $report (i32.const 512)
+      (i64.extend_i32_s (call $ipc_status)))
+    (call $puts (i32.const 608)))
+
   ;; ── Entry ──────────────────────────────────────────────────────────────────
   (func (export "main") (param $mode i32)
     (if (i32.eq (local.get $mode) (i32.const 1))
@@ -133,6 +157,10 @@
     (if (i32.eq (local.get $mode) (i32.const 2))
       (then
         (call $demo_timeout)
+        (return)))
+    (if (i32.eq (local.get $mode) (i32.const 3))
+      (then
+        (call $demo_busy)
         (return)))
     (call $demo_happy))
 )

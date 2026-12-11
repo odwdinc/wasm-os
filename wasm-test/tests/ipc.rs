@@ -14,7 +14,7 @@
 mod ipc;
 
 use ipc::{IpcState, OK, ERR_SELF, ERR_BUSY, ERR_ARGC, ERR_TIMEOUT, ERR_DEAD,
-          ERR_NO_TASK, MAX_IPC_ARGS, MAX_IPC_NAME, NO_DEADLINE};
+          ERR_NO_TASK, ERR_CYCLE, MAX_IPC_ARGS, MAX_IPC_NAME, NO_DEADLINE};
 
 const CALLER: usize = 0;
 const CALLEE: usize = 1;
@@ -224,24 +224,24 @@ fn dead_caller_sweeps_its_request_from_living_callee() {
 
 #[test]
 fn dead_caller_that_was_itself_blocked() {
-    // A blocks on B; B blocks on A can't happen with 2 slots without a
-    // timeout (Sprint 2 cycle detection), but a killed A that was blocked
-    // on B must have its own record cleared and B unblocked with DEAD.
+    // Sprint 2: the A→B→A wedge is rejected at submit time (cycle guard),
+    // so a caller that dies *while blocked* leaves only its own outgoing
+    // request behind — cancel_waiters must sweep it from the living
+    // callee's mailbox (slot reuse can't inherit it) and clear the dead
+    // slot's own records.
     let mut s = IpcState::new();
-    s.submit(CALLEE, CALLER, b"sub", &[1], NO_DEADLINE); // B → A
-    s.submit(CALLER, CALLEE, b"add", &[2], NO_DEADLINE); // A → B (busy? no:
-    // different mailboxes — A's request sits in CALLEE's mailbox, B's in
-    // CALLER's; both blocked.  This is the A→B→A wedge the timeout/cycle
-    // guards exist for; cancel_waiters must clean both sides.
-    assert!(s.is_blocked(CALLER) && s.is_blocked(CALLEE));
-    s.cancel_waiters(CALLER); // A killed
-    // A was waiting on B → B unblocked with DEAD.
-    assert!(!s.is_blocked(CALLEE));
-    let (status, _) = s.take_response(CALLEE);
-    assert_eq!(status, ERR_DEAD);
-    // A's own blocked record cleared; A's request swept from B's mailbox.
-    assert!(!s.is_blocked(CALLER));
-    assert!(!s.recv_pending(CALLEE));
+    s.submit(CALLER, CALLEE, b"add", &[2], NO_DEADLINE); // A → B; A blocks.
+    assert!(s.is_blocked(CALLER) && s.recv_pending(CALLEE));
+    // B calling A back is the wedge — now rejected, not wedged.
+    assert_eq!(s.submit(CALLEE, CALLER, b"sub", &[1], NO_DEADLINE), ERR_CYCLE);
+
+    s.cancel_waiters(CALLER); // A killed while blocked on B
+    // Nobody was waiting on A (a blocked slot can't gain waiters — the
+    // cycle guard rejects the only shape that could), so B keeps running.
+    assert!(!s.is_blocked(CALLER));           // dead slot's record cleared
+    assert!(!s.recv_pending(CALLEE));         // A's request swept from B
+    assert!(!s.is_blocked(CALLEE));           // B still runnable…
+    assert_eq!(s.last_status(CALLEE), ERR_CYCLE); // …its status untouched
 }
 
 // ── Status bookkeeping ────────────────────────────────────────────────────────
@@ -268,6 +268,77 @@ fn take_response_is_idempotent_after_unblock() {
     assert_eq!((st1, r1), (OK, 5));
 }
 
+// ── Cycle detection (IPC epic, Sprint 2) ─────────────────────────────────────
+
+#[test]
+fn reverse_call_cycle_rejected() {
+    // Slot 0 is blocked waiting on slot 1; slot 1 now calls slot 0 →
+    // A→B→A deadlock (with NO_DEADLINE nobody can ever respond).  The
+    // reverse call is rejected with -9; nothing blocks, the original wait
+    // is untouched.
+    let mut s = state_with_request(NO_DEADLINE);
+    assert_eq!(s.submit(CALLEE, CALLER, b"add", &[1, 2], NO_DEADLINE), ERR_CYCLE);
+    assert!(!s.is_blocked(CALLEE));            // caller keeps running
+    assert_eq!(s.last_status(CALLEE), ERR_CYCLE);
+    assert!(s.is_blocked(CALLER));             // original wait intact
+    assert!(s.recv_pending(CALLEE));           // original request intact
+}
+
+#[test]
+fn cycle_probe_follows_blocked_chain() {
+    let mut s = IpcState::new();
+    assert_eq!(s.blocked_on(CALLER), None);
+    assert!(!s.would_cycle(CALLEE, CALLER));   // nobody blocked → no cycle
+    assert_eq!(s.submit(CALLER, CALLEE, b"add", &[], NO_DEADLINE), OK);
+    assert_eq!(s.blocked_on(CALLER), Some(CALLEE));
+    assert!(s.would_cycle(CALLEE, CALLER));    // the reverse direction closes A→B→A
+    assert!(!s.would_cycle(9, 9));             // out-of-range probe is inert
+    s.respond(CALLEE, 0);
+    assert_eq!(s.blocked_on(CALLER), None);
+    assert!(!s.would_cycle(CALLEE, CALLER));   // chain cleared → free again
+}
+
+// ── `ipc dump` snapshot (IPC epic, Sprint 2) ──────────────────────────────────
+
+#[test]
+fn dump_reflects_mailbox_and_blocked_records() {
+    let mut s = state_with_request(1234);
+
+    let d = s.dump(CALLEE);                    // callee slot: the mailbox view
+    assert!(d.req_valid && d.caller_slot == CALLER && d.argc == 2);
+    assert_eq!(&d.func_name[..3], b"add");
+    assert_eq!(&d.args[..2], &[3, 4]);
+    assert!(!d.blocked);
+    assert_eq!(d.status, OK);
+
+    let c = s.dump(CALLER);                    // caller slot: the blocked view
+    assert!(!c.req_valid);                     // caller's own mailbox is idle
+    assert!(c.blocked && c.callee_slot == CALLEE && c.deadline == 1234);
+
+    s.respond(CALLEE, 7);
+    let d2 = s.dump(CALLEE);
+    assert!(!d2.req_valid);                    // mailbox cleared by respond
+    assert_eq!(d2.status, OK);
+
+    // Stale-request case (timeout ≠ cancellation): the request survives in
+    // the callee mailbox while the caller's record shows the timeout.
+    let mut s2 = state_with_request(10);
+    s2.expire(20);
+    let d3 = s2.dump(CALLEE);
+    assert!(d3.req_valid && !d3.blocked);
+    let c3 = s2.dump(CALLER);
+    assert!(!c3.blocked && c3.status == ERR_TIMEOUT);
+}
+
+#[test]
+fn dump_out_of_range_is_empty() {
+    let d = IpcState::new().dump(9);
+    assert!(!d.req_valid && !d.blocked);
+    assert_eq!(d.status, OK);
+    assert_eq!(d.caller_slot, usize::MAX);
+    assert_eq!(d.deadline, NO_DEADLINE);
+}
+
 // ── Kernel wrappers compile on the host too ───────────────────────────────────
 // (smoke: the #[path]-included module's kernel-facing API exists; the
 // global STATE is untouched by these tests.)
@@ -286,4 +357,7 @@ fn kernel_wrappers_are_present() {
     ipc::cancel_waiters_for(0); // no-op on empty state
     assert_eq!(ipc::submit(9, 9, b"x", &[], 0), ERR_NO_TASK);
     ipc::note_error(0, OK);
+    assert!(!ipc::would_cycle(0, 1));          // empty state: no cycle
+    let dd = ipc::dump(0);                     // empty state: empty dump
+    assert!(!dd.req_valid && !dd.blocked && dd.status == OK);
 }

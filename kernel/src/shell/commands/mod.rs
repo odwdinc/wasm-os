@@ -7,6 +7,7 @@ pub mod edit;
 pub mod help;
 pub mod history;
 pub mod info;
+pub mod ipc;
 pub mod ls;
 pub mod mkdir;
 pub mod mouse;

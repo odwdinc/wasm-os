@@ -19,6 +19,7 @@ pub fn run() {
     crate::println!("  task-run <name>    spawn a module as a task");
     crate::println!("  task-kill <id>     kill a task by ID (alias: kill)");
     crate::println!("  tasks              list all tasks");
+    crate::println!("  ipc                dump IPC mailboxes / blocked tasks (`ipc dump`);");
     crate::println!("  mouse              mouse cursor state;");
     crate::println!("                     mouse <dx> <dy> <btn> injects a packet");
     crate::println!();

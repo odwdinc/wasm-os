@@ -179,6 +179,7 @@ define_commands! {
     "task-kill" => commands::tasks::task_kill(&argv[1..argc]),
     "kill"      => commands::tasks::task_kill(&argv[1..argc]),
     "tasks"     => commands::tasks::list(),
+    "ipc"       => commands::ipc::run(&argv[1..argc]),
     "mouse"     => commands::mouse::run(&argv[1..argc]),
 }
 

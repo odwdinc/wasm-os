@@ -2006,6 +2006,20 @@ pub fn destroy(handle: usize) {
     }
 }
 
+/// Copy the pool slot's instance name into `out` (truncated to fit);
+/// returns the number of bytes copied, or 0 if the slot is inactive.
+/// Used by the `ipc dump` shell command (IPC epic, Sprint 2).
+pub fn instance_name(handle: usize, out: &mut [u8]) -> usize {
+    if handle >= MAX_INSTANCES { return 0; }
+    unsafe {
+        let s = &POOL[handle];
+        if !s.active { return 0; }
+        let n = s.name_len.min(out.len());
+        out[..n].copy_from_slice(&s.name[..n]);
+        n
+    }
+}
+
 /// Call `f(handle, name, mem_pages)` for each active pool slot.
 ///
 /// Used by the `ps` shell command to display running instances.
