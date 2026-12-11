@@ -102,9 +102,13 @@ The flagship apps **render video but cannot be played**. The kernel already has
 the plumbing (the WM routes keyboard + mouse to the focused task via
 `env.input_push`/`input_next`), but no emulator or game consumes it:
 
-- **NES** runs on `NoInputPoller` — the controller-input mapping is commented
+- ~~**NES** runs on `NoInputPoller` — the controller-input mapping is commented
   out entirely (`userland/nes-wasm/src/lib.rs:195`). The "NES keyboard mode
-  behind an arg" stretch was deferred and never picked up (`de_work.md:503`).
+  behind an arg" stretch was deferred and never picked up (`de_work.md:503`).~~
+  **Closed by E2 Sprint 1 (2026-12-11):** `nes.wasm` polls the gamepad API
+  (`GamepadPoller` → `gamepad_state()`) and `task-run nes.wasm keyboard` makes it
+  focus itself for the focused-keyboard path; golden frame-12 exact, START
+  advances the title→menu.
 - **DOOM** has `// mod input;` commented out — no keyboard/mouse path, so it
   "cannot be played yet" (`AGENTS.md:6`, `userland/doom/src/lib.rs:18`). Demo
   playback (`G_DeferedPlayDemo`) is unverified — six screenshots over ~3 min only

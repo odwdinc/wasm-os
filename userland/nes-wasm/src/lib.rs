@@ -34,7 +34,17 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
 // ── Host function imports ─────────────────────────────────────────────────────
 extern "C" {
 
-    // fn read_char() -> i32;  // re-enable together with the input mapping in NoInputPoller::poll
+    // E2 epic (Sprint 1): the gamepad host API — the NES controller reads
+    // this instead of raw keys (the epic's design principle).  stdctl's bit
+    // layout is identical to the API's, so poll() is the bitmask itself.
+    fn gamepad_state() -> i32;
+    // Keyboard mode (`task-run nes.wasm keyboard`): read the arg string and
+    // focus this task so the kernel's keyboard router drives the gamepad API
+    // even without the WM.
+    fn args_get(ptr: i32, cap: i32) -> i32;
+    fn task_self() -> i32;
+    fn input_focus(handle: i32) -> i32;
+
     fn fb_blit(ptr: i32, width: i32, height: i32);
     fn fb_blit_us() -> i64;
     fn fs_size(name_ptr: i32, name_len: i32) -> i32;
@@ -189,24 +199,41 @@ impl Speaker for NoAudio {
     fn queue(&mut self, _sample: i16) {}
 }
 
-// ── NoInputPoller ─────────────────────────────────────────────────────────────
-struct NoInputPoller;
+// ── GamepadPoller (E2 epic, Sprint 1) ─────────────────────────────────────────
+//
+// The NES controller, fed by the kernel's gamepad host API.  `stdctl`'s bit
+// layout is *identical* to the API's canonical layout (A=1<<0, B=1<<1,
+// SELECT=1<<2, START=1<<3, UP=1<<4, DOWN=1<<5, LEFT=1<<6, RIGHT=1<<7,
+// NULL=0 — `kernel/src/wasm/gamepad.rs`), so `poll()` returns the bitmask
+// itself: no per-app scancode table, no raw keys.  Input reaches the global
+// gamepad state from the keyboard routing hook (the focused window), from
+// injected `EV_GAMEPAD` events, or from a future gamepad driver — the
+// emulator is source-agnostic.  `poll()` runs once per controller strobe
+// (NES $4016), so it pumps the i8042 a couple of times per frame.
+struct GamepadPoller;
 
-impl InputPoller for NoInputPoller {
+impl InputPoller for GamepadPoller {
     fn poll(&self) -> u8 {
-        // let code = unsafe {read_char()};
-        // match code {
-        //     38 => stdctl::UP,
-        //     40 => stdctl::DOWN,
-        //     37 => stdctl::LEFT,
-        //     39 => stdctl::RIGHT,
-        //     65 => stdctl::A,
-        //     83 => stdctl::B, //s
-        //     13 => stdctl::START,
-        //     16 => stdctl::SELECT,
-        //     _ => 0,
-        // }
-        0
+        unsafe { gamepad_state() as u8 }
+    }
+}
+
+/// `task-run nes.wasm keyboard` — focus the NES task itself so the kernel's
+/// keyboard router drives the gamepad API even without the window manager
+/// (standalone play).  Without the arg the WM manages focus (click the NES
+/// window).  Ctrl+C still kills the task (the router never routes it), and
+/// focus auto-clears when the task dies.  A no-op under the synchronous `run`
+/// context (`task_self` returns -10 there — no routing exists anyway).
+fn enable_keyboard_mode() {
+    let mut buf = [0u8; 128];
+    let n = unsafe { args_get(buf.as_mut_ptr() as i32, buf.len() as i32) };
+    if n <= 0 { return; }
+    let args = &buf[..(n as usize).min(buf.len())];
+    // args are null-separated (kernel `set_args`); look for the mode token.
+    if !args.split(|&b| b == 0).any(|a| a == b"keyboard") { return; }
+    let self_handle = unsafe { task_self() };
+    if self_handle >= 0 {
+        unsafe { input_focus(self_handle) };
     }
 }
 
@@ -352,8 +379,14 @@ pub extern "C" fn main() {
         }
     };
 
+    // E2 epic (Sprint 1): keyboard mode — `task-run nes.wasm keyboard` focuses
+    // this task so the kernel's keyboard router drives the gamepad API even
+    // without the WM.  A no-op without the arg (the WM manages focus) and
+    // under the synchronous `run` context.
+    enable_keyboard_mode();
+
     // Declare poller before p1ctl (p1ctl borrows poller).
-    let poller = NoInputPoller;
+    let poller = GamepadPoller;
     let p1ctl  = stdctl::Joystick::new(&poller);
 
     let mapper = RefMapper::new(&mut *mapper_box as &mut dyn Mapper);

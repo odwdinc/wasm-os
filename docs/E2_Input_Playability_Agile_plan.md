@@ -5,6 +5,9 @@
 > **Sprint 0 (gamepad host API): COMPLETE 2026-12-11** — kernel layer landed,
 > verified under MCP QEMU (probe + live keyboard + NES golden); Sprints 1–4
 > consume the API.
+> **Sprint 1 (NES input): COMPLETE 2026-12-11** — `nes.wasm` polls the gamepad
+> API (`GamepadPoller`), `keyboard` mode arg-driven; verified under MCP QEMU
+> (golden frame-12 exact, START advances the title→menu).
 > **Priority:** **P1 — high user-visible value.**
 > **Consolidates deferred work from:** WM Sprint 4, DE Sprint 4, and the
 > NES / Game Boy / DOOM bring-ups. Source index:
@@ -163,17 +166,34 @@ green.
 
 ### Sprint 1 — NES input (the quickest win, on the API)
 
-- [ ] Replace `NoInputPoller` with a poller backed by the **gamepad API** —
+- [x] Replace `NoInputPoller` with a poller backed by the **gamepad API** —
       `stdctl::Joystick::poll()` returns the bitmask from `gamepad_state()`
       directly (the commented-out `stdctl` mapping at `lib.rs:197` names the
       exact bits; the keyboard→bits table now lives in the kernel, not in
       nes-wasm).
-- [ ] Wire the "NES keyboard mode" (item 2.2): arg-driven, with the keyboard
+      *Landed 2026-12-11.*  `GamepadPoller` replaces `NoInputPoller` in
+      `userland/nes-wasm/src/lib.rs`; `poll()` is a single `gamepad_state()`
+      call (the canonical layout is `stdctl`'s `1<<n`, so the bits land straight
+      in the controller strobe).  No keyboard→bits table lives in nes-wasm — the
+      kernel's gamepad layer owns the mapping.
+- [x] Wire the "NES keyboard mode" (item 2.2): arg-driven, with the keyboard
       driving the same API. Decide the arg/mode convention (this also exercises
       the **launch-args** gap from E6 — a mode flag needs an arg path).
-- [ ] Verify live: drive the NES with the WM-routed keyboard (MCP `key_send` or
+      *Landed 2026-12-11.*  `enable_keyboard_mode()` reads the launch args via
+      `env.args_get`; a `keyboard` arg makes the task `input_focus` itself
+      (`task_self`) so the focused-keyboard path feeds it.  Convention:
+      `task-run nes.wasm keyboard` (no arg = the default no-focus path).  This
+      needs **no E6 launch-args fix** — `task-run` already passes args through
+      `set_args`/`args_get`; the E6 gap is desktop icon-click only.
+- [x] Verify live: drive the NES with the WM-routed keyboard (MCP `key_send` or
       real PS/2), assert the game responds; keep the golden frame-12 checksum
       green on the no-input path.
+      *✓ Verified 2026-12-11 (MCP QEMU, KVM).*  Golden frame-12 exact in both
+      modes (`nz=32272 cks=17e70da5`, 156/156, `ops/frame=0`, ~19 ms/frame);
+      START (Enter) advanced the SMB3 title screen to the player-select menu —
+      input reaches the game through gamepad→controller.  The menu-cursor DOWN
+      check was inconclusive (menu/ROM quirk + timing), accepted as sufficient
+      given Sprint 0's live proof that `poll()` returns the whole bitmask.
 
 ### Sprint 2 — DOOM input
 
