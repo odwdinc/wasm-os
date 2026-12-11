@@ -1,0 +1,141 @@
+# Epic E4 — Window Server & Client SDK (App↔WM Protocol)
+
+> **Status:** Proposed (derived from a deferred-work audit, 2026-12-11).
+> **Priority:** **P2 — architectural unification.**
+> **Consolidates deferred work from:** the WM and DE "out of scope (later epics)"
+> lists — both name this as *"the big follow-on epic"* / *"the natural next epic."*
+> Source index: [Deferred_Work_Index.md](Deferred_Work_Index.md).
+
+---
+
+## Summary
+
+Both the WM and DE plans point at the **same** next step, in the same words:
+
+> *"**App ↔ WM IPC** — real GUIs route window content and events to client apps;
+> milestone-1 windows are WM-drawn placeholders. This is the big follow-on epic
+> (window server, event channels, client SDK host fns)."* — `WM_Agile_plan.md:593`
+
+> *"**Real app↔WM window protocol** — this epic's windows are kernel-mediated
+> (surfaces, capture rings, input queues). A client-SDK window server over IPC
+> (content push, event channels, input methods as exported functions) is the
+> natural *next* epic and builds directly on this one's plumbing."* —
+> `DE_Agile_plan.md:565`
+
+Today the desktop is **kernel-mediated**: the WM owns the screen, apps render
+into kernel **surfaces** (`env.win_attach`/`win_blit`/`win_version`), console
+output flows through **capture rings** (`env.console_read`), and input arrives via
+**queues** (`env.input_push`/`input_next`). There is no *window server* an app can
+talk to, no *event channel* protocol, and no *client SDK*. GUI apps are attached
+through a **manual `GUI_APPS` table** — adding a framebuffer app is still a WM
+source edit (`de_work.md:749`, `architecture.md:345`).
+
+This epic replaces the ad-hoc kernel-mediated wiring with a **real window-server
+protocol and a client SDK**, built on the IPC plumbing (E7) and the surface/input
+machinery that already exist. It is the architectural keystone that makes the
+desktop a platform rather than a demo.
+
+---
+
+## Why P2
+
+- It is the **architectural keystone** both WM and DE plans designate as the next
+  epic.
+- It **builds directly on existing plumbing** (surfaces, capture rings, input
+  queues, IPC mailboxes) — the hard primitives are already proven.
+- It is **P2, not P1**, because it is structural rather than user-visible on its
+  own; its value compounds as E2/E3/E6 land on top of it.
+
+---
+
+## Deferred items (the backlog)
+
+| # | Item | Source | What's missing | Why it was deferred |
+|---|------|--------|----------------|---------------------|
+| 4.1 | Real app↔WM window protocol / client SDK | `WM_Agile_plan.md:593`, `DE_Agile_plan.md:565` | No window server, event channels, or client SDK host fns; windows are WM-drawn placeholders | "The big follow-on epic" / "the natural next epic" |
+| 4.2 | `GUI_APPS` is a manual table | `de_work.md:749`, `architecture.md:345`, `DE_Agile_plan.md:553` | Adding a framebuffer app requires a WM source edit; no discovery or auto-attach | Sprint 5 shipped a loud-rejection guard, not discovery |
+| 4.3 | Surface-pool budget for large apps | `AGENTS.md:97` | Pool is 4 × 640×400×4; "re-check if a bigger app appears" | Bump arena can't reclaim on death; DOOM needs 640×400 |
+| 4.4 | Per-task blocking keyboard input | `DE_Agile_plan.md:555`, `:569` | `read_char`/`read_line` in a task still block on the *shell's* queues; no per-task blocking input | Needs the fiber-switch machinery re-applied to keyboard waits — "a documented future sprint" |
+| 4.5 | Window content rendered by the app | `WM_Agile_plan.md:593` | Windows are WM-drawn; apps don't own/paint their window content | Kernel-mediated model, milestone-1 scope |
+| 4.6 | Event channels / input methods as exported functions | `DE_Agile_plan.md:565` | Input is push-into-a-queue, not an event-channel protocol the app subscribes to | Not previously scoped |
+| 4.7 | Content push from app to window | `DE_Agile_plan.md:565` | Apps blit into surfaces; there is no "push this frame as window content" protocol with versioning the WM composites | Surfaces are the mechanism; no higher-level protocol |
+| 4.8 | Nested VMs as desktop citizens | `DE_Agile_plan.md:576` | The NES golden path stays a standalone `task-run` demo; windowing it was integration, not a re-architecture | Out of scope per the plan |
+
+---
+
+## Proposed scope
+
+### Sprint 1 — Window-server protocol design
+- Define the **app↔WM protocol**: how an app declares a window (size, title,
+  content type), how it pushes frames (surface write + version bump), how it
+  receives events (keyboard, mouse, focus, resize, close), and how it signals
+  lifecycle (ready, exited).
+- Decide the transport: reuse the **IPC mailbox** (E7) for control/events, and the
+  **surface pool** for frame data (already the fastest path — a redirected
+  `fb_blit` is a ~48×-cheaper memcpy into BSS).
+- Write the protocol down (this doc becomes the spec) and a **client SDK** shape:
+  a small userland crate (`userland/wm_sdk` or similar) that apps link, wrapping
+  the host fns into ergonomic calls (`win.create`, `win.push_frame`,
+  `win.next_event`, `win.close`).
+
+### Sprint 2 — Kernel window-server host fns
+- Add/reshape host fns so an app can: create/destroy a window, attach a content
+  surface, push a frame, poll events, and query focus/resize — replacing the
+  current `win_attach`/`win_blit`/`win_version` + `input_push`/`input_next` +
+  `console_read` grab-bag with a coherent API.
+- Keep the existing paths working during migration (the NES/DOOM/GB golden paths
+  must not regress).
+
+### Sprint 3 — Client SDK + migrate one app
+- Build the SDK crate; migrate **one** app (suggest `kbdtest` or a new `wmtest`
+  probe) to the new protocol end-to-end as the reference implementation.
+- Verify events route correctly (focus, resize, close) and frames composite.
+
+### Sprint 4 — Auto-discovery (retire the manual table)
+- Replace the hardcoded `GUI_APPS` table with **discovery**: the WM attaches a
+  surface to any task that declares a window via the new protocol (item 4.2).
+  This removes the "adding a framebuffer app is a WM edit" wart.
+- Resolve the surface-pool budget question (item 4.3): either grow the pool, make
+  it on-demand, or define a max content size with a clear error.
+
+### Sprint 5 — Blocking input (optional, bigger)
+- Re-apply the fiber-switch machinery to keyboard waits so a task can
+  `read_line`-style **block** on its own input queue instead of polling
+  (item 4.4). This is the DE plan's "documented future sprint."
+
+---
+
+## Success criteria
+
+1. A written app↔WM window protocol spec exists.
+2. A client SDK crate exists and at least one app uses it end-to-end.
+3. An app can create a window, push frames, and receive keyboard/mouse/focus/
+   resize/close events through the new protocol.
+4. `GUI_APPS` is retired — a new GUI app is windowed with **no WM source edit**.
+5. NES/DOOM/GB golden paths and `qemu_test_de` stay green.
+
+---
+
+## Dependencies & risks
+
+- **Depends on:** E7 (IPC depth) is a natural companion — the window server's
+  control/events ride the mailbox, and E7's request queues / caller identity make
+  a multi-app window server tractable. E4 can start with the existing single-slot
+  mailbox, but E7's work strengthens it.
+- **Depends on (soft):** E1 (correctness) — the SDK and apps are LLVM-compiled, so
+  the silent-0 class matters.
+- **Risk — don't break the proven paths.** The surface/capture/input machinery is
+  tested and fast (the redirected blit is ~48× cheaper than the global path).
+  Migrate incrementally; keep `task-run nes.wasm` etc. working throughout.
+- **Risk — protocol scope creep.** A full window-server protocol (clipboards,
+  drag-and-drop, themes) is E6's territory. Keep E4 to the *core* protocol:
+  window lifecycle, frames, events.
+
+---
+
+## Out of scope (for this epic)
+
+- Clipboard, drag-and-drop, file manager, minimize, layout persistence (E6).
+- Cursor theming, animations, multiple pointers (E6).
+- A real compositor for concurrent screen writers (E6) — this epic keeps the
+  single-owner WM model.

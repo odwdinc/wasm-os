@@ -1,0 +1,157 @@
+# Epic E1 — JIT & Runtime Correctness Hardening
+
+> **Status:** Proposed (derived from a deferred-work audit, 2026-12-11).
+> **Priority:** **P0 — correctness foundation. Do this first.**
+> **Consolidates deferred work from:** the JIT epic (`JIT_Agile_plan.md`,
+> `jit_work.md`), the gb-wasm / DOOM bring-ups, DE Sprints 0 & 5, and the MVP
+> backlog. Source index: [Deferred_Work_Index.md](Deferred_Work_Index.md).
+
+---
+
+## Summary
+
+The JIT's **"silent `return 0`" bug class is only half-fixed.** Sprint-F's
+`OP_UNREACHABLE` path was converted to a proper trap (`engine::jit_trap_unreachable`),
+but its three siblings were deliberately left with the old shape: the
+**zero-divisor guard**, the **out-of-bounds guard**, and **`emit_jit_call`'s
+NULL-slot path**. A WASM function that is *rejected* at compile time (for an
+unsupported opcode or a capacity limit) leaves an empty `JIT_FN_TABLE` slot, and
+any call into that slot — direct or indirect — silently yields `0` instead of
+trapping or failing the module.
+
+This is the single most-repeated open defect in the repository. It is flagged in
+**five** places, and it is the mechanism behind two real bring-up failures:
+gb-wasm diverged because four rejected functions returned bogus values, and DOOM
+at `-O0` had 212 of 617 functions rejected into silent-0 slots. The hand-written
+test modules and nes-wasm never stress it, which is precisely why it survived.
+
+Until this lands, **every LLVM-compiled userland module is one unsupported opcode
+away from silent corruption.** That is why this epic is P0 and why E2/E3/E4 all
+sit behind it.
+
+---
+
+## Why P0
+
+- It is a **correctness** defect, not a feature gap: the system can compute wrong
+  answers with no error and no log line.
+- It is the **enabler** for everything else. The emulators and games (E2, E3) are
+  LLVM-compiled Rust/C; a single rejected opcode in any of them is a silent
+  divergence.
+- The fix is **well-understood** — the `unreachable` trap already establishes the
+  pattern; the remaining guards just need the same treatment (or a fail-the-module
+  policy).
+
+---
+
+## Deferred items (the backlog)
+
+| # | Item | Source | What's missing | Why it was deferred |
+|---|------|--------|----------------|---------------------|
+| 1.1 | Zero-divisor JIT guard emits silent `return 0` | `AGENTS.md:135`, `jit_work.md:671` | Division-by-zero should trap like the interpreter, not return 0 | Only `OP_UNREACHABLE` was converted; sibling guards "want the same trap-stub treatment" |
+| 1.2 | Out-of-bounds memory JIT guard emits silent `return 0` | `AGENTS.md:135`, `jit_work.md:671` | OOB load/store should trap, not return 0 | Same as 1.1 |
+| 1.3 | `emit_jit_call` NULL-slot path returns 0 | `jit_work.md:621`, `JIT_Agile_plan.md:212` | A direct call into an empty slot should trap or interpret-fallback, not yield a bogus 0 | Diagnostic (`jit_null_slot_dbg`) added, but the behavior only verified safe for nes.wasm's 164 slots |
+| 1.4 | Indirect calls into a NULL slot are "quieter still" | `jit_work.md:621` | No diagnostic fires at all for indirect calls into a hole | Noted but not instrumented |
+| 1.5 | `test.wasm` rejects 9/470 functions | `jit_work.md:652` | Sub-word `i64` load/store ops `0x8B/0x92/0x93/0xBC/0xBD` are not compiled; fn idx=106 trips the NULL-slot path | "Pre-existing, unrelated to capacity" |
+| 1.6 | f32/f64 arithmetic never JIT-compiled | `jit_work.md:207`, `JIT_Agile_plan.md:137` | Float ops are rejected; load/store handled only as opaque bit patterns, never as float math (the interpreter *does* support full float) | NES/gb are integer-only; the gap was harmless until DOOM |
+| 1.7 | `trunc_sat` is an empty no-op stub | `jit_work.md:215` | `0xFC` sub 0–7 (`i32/i64.trunc_sat_f32/f64_s/u`) compile to `{}` — they do nothing | "Harmless for nes.wasm (no float opcodes)" |
+| 1.8 | Module rejection leaves a hole instead of failing | `jit_work.md:675`, `AGENTS.md:135` | A module with any rejected function should either trap on call or refuse to publish — not run with a silent-0 hole | Two candidate fixes named, neither implemented |
+| 1.9 | Operand-size hardening left "deliberately" incomplete | `jit_work.md:455` | `OP_I64_EQZ`, the four `OP_I64_{DIV,REM}_{S,U}` guards, the `JIT_YIELDED` check, and the null-slot check were not converted to 32-bit-safe encodings | Judged already-safe; the null-slot one is the same defect as 1.3 |
+| 1.10 | Shadow-mode cross-check skipped for the entry function | `jit_work.md:526` | The `jit_shadow` dual-run (JIT vs interpreter) is not applied to the entry path | "It is the hot path now" — running it would defeat the gain |
+| 1.11 | `sleep_ms(100)` returns after ~0–1 ms | `jit_work.md:211` | Pre-existing timing bug; panics test modules via `debug_assert!` | "Pre-existing and unrelated to the JIT" — sidestepped by reordering the test suite, root cause never fixed |
+| 1.12 | Frame pacing inert under synchronous `run` | `AGENTS.md:137`, `jit_work.md:686` | `commands/run.rs` treats a yield as a no-op and never consults `TaskState::Sleeping`, so emulators run at natural speed under `run` | Pre-existing shell behavior; workaround is to spawn as a task |
+| 1.13 | Bump heap never frees | `de_work.md:742`, `architecture.md:392` | `dealloc` is a no-op; module bytes, wasm linear memory, and task `Vec`s are reclaimed only at guest reboot | Known limitation; fixes enumerated ("per-slot free list, or raise `HEAP_SIZE`") but not implemented |
+| 1.14 | JIT code buffer never rewound | `de_work.md:692`, `architecture.md:392` | The 8 MiB JIT buffer only grows; already reached 84% in one spawn-heavy session | Monitored via the `mem` command rather than fixed |
+| 1.15 | JIT opcode coverage + regression tests open | `CONTRIBUTING.md:91`, `:94`, `:251` | The reject list is non-empty and unknown-at-write-time; "teach the JIT one more opcode" is framed as open contributor work; JIT regression tests listed as a starting point | Staged work left for contributors |
+
+**Perf footnote (soft):** the NES 16 ms/frame target is "essentially met" at
+**17–18 ms under KVM** (`JIT_Agile_plan.md:3`, `README.md:24`) — a 1–2 ms overshoot
+the docs never flag. Not a defect, but recorded here so the target is not
+silently forgotten.
+
+---
+
+## Proposed scope
+
+### Sprint 1 — Close the silent-0 class (the core fix)
+- Convert the **zero-divisor** and **out-of-bounds** JIT guards to the
+  `jit_trap_unreachable` pattern (mark the fiber failed, switch back to the
+  engine) so they trap with the interpreter's exact semantics.
+- Rework **`emit_jit_call`'s NULL-slot path** to trap (or fall back to the
+  interpreter for that call) instead of returning 0; add the same diagnostic to
+  the **indirect** path so a hole is never silent.
+- Decide and implement the **module-rejection policy**: either (a) refuse to
+  publish a module when any function is rejected (fail loud at load), or (b) keep
+  per-function interpreter fallback but make the fallback *actually run the
+  interpreter* rather than return 0. Option (b) matches
+  `architecture.md:434` ("the interpreter runs them as a per-function fallback")
+  and is the less invasive fix.
+- Regression: extend `userland/test/trap.wat` and add modules that divide by
+  zero, read out of bounds, and call a rejected function — each must print the
+  matching `error: …` line and **not** return 0.
+
+### Sprint 2 — Float JIT coverage
+- Implement **f32/f64 arithmetic** in `jit/compile.rs` (the interpreter already
+  supports it — `wasm-runtime.md:336`). SSE is already enabled (`enable_sse()`),
+  so the hardware path exists.
+- Replace the **`trunc_sat` no-op** with real saturating-truncation codegen.
+- Verify with a float-heavy module (DOOM's `FixedDiv` is the natural fixture) and
+  assert bit-exact agreement with the interpreter via the shadow-mode cross-check.
+
+### Sprint 3 — Runtime stability
+- **Memory reclamation:** add a per-slot free list (or a bounded arena reset) so
+  module bytes and wasm linear memory are reclaimed on task death; revisit
+  `HEAP_SIZE` and the JIT buffer ceiling. Keep the `mem` readout as the guard.
+- **`sleep_ms` timing:** root-cause the ~0–1 ms early return (do not just reorder
+  tests); make `debug_assert!`-gated tests pass without reordering.
+- **Pacing under `run`:** decide whether `run` should honor `TaskState::Sleeping`
+  (so pacing works synchronously) or document `run` as inherently unpaced; either
+  way, remove the surprise.
+
+### Sprint 4 — Coverage & hygiene
+- Close the **operand-size hardening** items (1.9) or document why each is safe.
+- Commit a **JIT opcode-coverage list** (which opcodes are rejected, if any) and
+  a **JIT regression test** that asserts a known module compiles N/N with zero
+  rejects.
+- Re-enable the **shadow-mode cross-check** in CI (not the hot entry path) as a
+  correctness gate.
+
+---
+
+## Success criteria
+
+1. A module that divides by zero, reads/writes out of bounds, or calls a rejected
+   function **traps with a printed error** — it never silently returns 0.
+2. `test.wasm` either compiles 470/470 (if the 9 sub-word ops are implemented) or
+   its rejections trap/fallback correctly — no silent-0 slot is reachable.
+3. f32/f64 arithmetic and `trunc_sat` are JIT-compiled and bit-exact vs the
+   interpreter on a float fixture.
+4. A spawn-heavy session reclaims memory (heap/JIT usage does not monotonically
+   climb to the ceiling); `mem` shows reclamation.
+5. `sleep_ms(100)` sleeps ~100 ms under both `run` and `task-run`.
+6. Regression sweep green (NES golden checksum, fib/primes/collatz, httpd,
+   `qemu_test_de`).
+
+---
+
+## Dependencies & risks
+
+- **Depends on:** nothing — this is the foundation. E2/E3/E4 benefit from it but
+  do not block on every sprint here.
+- **Risk — operand size is a semantic property, invisible in an x86 dump.** The
+  §4g lesson (`JIT_Agile_plan.md:205`): diff a *long-running observable* (a frame
+  checksum, a float result) before reading more machine code.
+- **Risk — the interpreter fallback must be real.** If Sprint 1 chooses option
+  (b), the fallback path must actually execute the interpreted function; verify
+  it is not another silent-0 shape.
+- **Risk — float bit-exactness.** f32/f64 results must match the interpreter
+  exactly; use the shadow-mode cross-check, not eyeballing.
+
+---
+
+## Out of scope (for this epic)
+
+- New WASM *features* beyond closing existing gaps (that is E8).
+- Performance tuning beyond the soft 16 ms target (that is E6's desktop-perf and
+  a possible future perf epic).
+- The desktop/WM repaint budget (E6).
