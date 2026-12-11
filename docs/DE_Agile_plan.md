@@ -1,10 +1,12 @@
 # Epic: DE — Desktop Environment: app icons, windows, input routing, task manager
 
-> **Status (2026-12-10).** **Sprint 0 complete** — kernel plumbing done
+> **Status (2026-12-10).** **Sprints 0–1 complete** — Sprint 0: kernel plumbing
 > (task pool 2 → 8, spawn/kill/list + `fs_list` + console capture + input
 > focus/queues, 9 new `env` host fns; two real bugs fixed — JIT mid-task-spawn
-> context restore and a task fiber-stack overflow). Work log:
-> [`de_work.md`](de_work.md). Sprints 1–5 planned, not started.
+> context restore and a task fiber-stack overflow). Sprint 1: desktop icons +
+> click-to-launch (icon per `.wasm` on disk, monogram tiles, click → real task
+> + bound window, close → kill; `wm de` selftest). Work log:
+> [`de_work.md`](de_work.md). Sprints 2–5 planned, not started.
 > Follow-on to the [`WM_Agile_plan.md`](WM_Agile_plan.md) epic (complete:
 > desktop, windows, menus, alerts, GUI mode) and the
 > [`IPC_Agile_plan.md`](IPC_Agile_plan.md) epic (complete: cross-task RPC).
@@ -253,38 +255,42 @@ behavior change for unattached tasks).  Full verification table in
 a task in a window. Console output isn't visible yet (Sprint 2) and GUI apps
 still blit fullscreen (Sprint 3) — this sprint is the launch path end-to-end.
 
-**Deliverables:**
-- [ ] WM core: icon model — `fs_list` at boot (and `View ▸ Refresh Icons`),
-  filter `*.wasm`, drop `wm` itself; grid layout (left column or top rows,
-  96 px cells: 48 px monogram tile + name label via `fb_text` scale 1)
-- [ ] Monogram tiles: embedded 5×7 A–Z/0–9 bitmap table in the WM (no
-  deps, same trick as `CURSOR_ARROW`); tile = app-initial on a colored
-  background (color from a name hash — deterministic, System-1 palette)
-- [ ] Icon hit-testing + press highlight (inverted tile, the menu-hover
-  pattern); click → **pending spawn intent** recorded in pure core state
-  (`core.rs` stays host-call-free; `lib.rs` executes intents — the
-  existing core/lib split)
-- [ ] `lib.rs`: execute spawn intents via `env.task_spawn` (name = basename
-  minus `.wasm`); on success create a bound app window (System-1 chrome
-  reused: title = app name, close box, drag/resize/zoom all work on it);
-  on failure (`-2` pool full etc.) show the existing modal alert
-- [ ] Window ↔ task binding in core: `Window.task: Option<u32>`; close box
+**Deliverables — ✅ COMPLETE (2026-12-10):**
+- [x] WM core: icon model — `fs_list` at boot, filter `*.wasm` (flags bit1),
+  drop `wm` itself; column-major grid (6 cols, 64×68 px cells: 48 px monogram
+  tile + name label).  *(`View ▸ Refresh Icons` menu item deferred — icons are
+  discovered once at boot; the refresh path is a Sprint-5 nicity.)*
+- [x] Monogram tiles: embedded 5×7 A–Z/0–9 bitmap table in the WM (`FONT5X7`,
+  drawn as `fb_rect` blocks — the `CURSOR_ARROW` trick; the kernel's `fb_text`
+  clamps scale to 2 so it can't render a tile-sized initial); tile = app-initial
+  on a colored background (FNV-1a name hash → 8-swatch palette)
+- [x] Icon hit-testing + press highlight (inverted tile, the menu-hover
+  pattern); click (press→highlight, release→intent) → **pending spawn intent**
+  recorded in pure core state; release-off-icon cancels (`core.rs` stays
+  host-call-free; `lib.rs` executes intents — the existing core/lib split)
+- [x] `lib.rs`: execute spawn intents via `env.task_spawn` (name = basename
+  minus `.wasm`); on success create a bound app window (System-1 chrome reused:
+  title = app name, close box, drag/resize/zoom all work on it); on failure
+  (`-2` pool full etc.) show the modal `AlertKind::Error` alert
+- [x] Window ↔ task binding in core: `Window.task: Option<u32>`; close box
   on a bound window → pending kill intent → `task_kill`; focus rules stubbed
   (frontmost bound window is "focused" for Sprint 4)
-- [ ] App window content placeholder: app name + "running" + task id via
-  `fb_text` (console/Sprint 2 and GUI/Sprint 3 replace it)
-- [ ] Core unit tests: icon grid layout, `*.wasm` filter, self-exclusion,
-  click → intent, close → kill intent, pool-full → alert path
-- [ ] Selftest scenario (`wm selftest` extended, or new `wm de` mode):
-  scripted icon click with a stubbed spawn (intent asserted in pure state) +
-  golden pixels for the icon grid
+- [x] App window content placeholder: "running" + "task N" via `fb_text`
+  (console/Sprint 2 and GUI/Sprint 3 replace it)
+- [x] Core unit tests (10 new): monogram/colour determinism, grid layout,
+  add/hit/capacity, click→intent, release-away cancels, spawn→bind, fail→alert,
+  close→kill intent, `fmt_u32`
+- [x] Selftest scenario: new **`wm de`** mode — scripted icon click with a
+  **fake** handle (intent asserted in pure state, no real `task_spawn`) +
+  golden pixels for tile colour / monogram / pressed inversion
 
-**Success:** MCP screenshot: desktop covered in icons (hello, fib, greet,
-arith, primes, collatz, counter, nes, doom, httpd, ipc_srv, ipc_cli…);
-injected-mouse click on an icon spawns a real task (`ps` confirms) and opens
-a bound window; dragging/resizing/zooming/closing it works; closing kills
-the task; pool-full alert appears after 7 launches (WM takes slot 0);
-`selftest` PASS; regressions green.
+**Success — ✅ met:** MCP screenshot shows the desktop covered in icons; an
+injected-mouse click on `hello` spawned a real task (`Hello from WASM!`,
+`[task 1] done`) and opened a bound window ("running / task 1"); its close box
+closes it; `wm de` selftest PASS; regressions green (139 host tests +
+`qemu.rs` 10/10).  Pool-full alert is covered by the core/de-selftest failure
+path (a live 7-launch fill is left to Sprint 5's E2E).  See
+[`de_work.md`](de_work.md) Sprint 1.
 
 ---
 

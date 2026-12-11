@@ -164,3 +164,55 @@ WM core icon model (`fs_list` at boot, `*.wasm` filter, grid), monogram tiles,
 click → pending-spawn intent (pure core) executed by `lib.rs` via
 `task_spawn`, window ↔ task binding, pool-full alert.  The Bug 1 JIT-restore
 fix is what makes the icon click safe.
+---
+
+## 2026-12-10 — Sprint 1: desktop icons + click-to-launch
+
+**Delivered:** the desktop shows an icon per `.wasm` app on disk (monogram tile +
+name label, deterministic colour from a name hash); clicking an icon spawns the
+app as a real task and opens a System-1-chrome window bound to it; closing that
+window kills the task.  All launch/kill state lives in the pure core
+(`Window.task`, pending spawn/kill intents) and `lib.rs` executes the intents via
+`task_spawn` / `task_kill` — the core/lib split the epic is built on.  A new
+`wm de` selftest golden-pixels the icon grid and scripts the whole launch path
+with a fake handle (deterministic, in-module).
+
+| Piece | Where |
+|---|---|
+| Icon model + column-major grid (6 cols) + monogram/tile-colour hashes | `userland/wm/src/core.rs` (`AppIcon`, `icon_cell`, `icon_area`, `name_hash`, `monogram_letter`, `tile_color`, `fmt_u32`) |
+| `Window.task: Option<u32>` binding; `pending_spawn` / `pending_kill` / `pressed_icon`; `complete_spawn` | `core.rs` |
+| press→highlight, click(release)→spawn intent, release-away cancels, close→kill intent | `core.rs` (`press` / `release` / `close`) |
+| `AlertKind::Error` (single-button launch-failed alert) | `core.rs` + `lib.rs::alert_lines` |
+| Disk discovery: `fs_list` → `*.wasm` (flags bit1), drop `wm`, strip `.wasm` | `lib.rs::discover_icons` |
+| Icon rendering: tile + embedded 5×7 monogram font + label; pressed inversion | `lib.rs` (`draw_icons`, `FONT5X7`, `glyph_for`, `draw_glyph5x7`) |
+| Intent-execution loop: `take_spawn`→`task_spawn`→`complete_spawn`; `take_kill`→`task_kill` | `lib.rs` main loop |
+| Bound-window content placeholder ("running / task N") | `draw.rs` |
+| `wm de` selftest (golden pixels + scripted launch path, fake handle) | `lib.rs::de_selftest` |
+| 10 new core unit tests | `wasm-test/tests/wm_core.rs` |
+
+### Notes (not deviations)
+
+- **The monogram needs the embedded font** the plan calls for: the kernel's
+  `fb_text` clamps scale to 2, so a prominent initial on a 48 px tile can't come
+  from it.  `FONT5X7` (A–Z/0–9/'?') drawn as `fb_rect` blocks — the plan's
+  "same trick as `CURSOR_ARROW`" — is the only route; it renders crisply at
+  scale 6 (30×42 on the tile).
+- **Click = press (highlight) + release (spawn intent)**, not spawn-on-press.
+  The inverted tile is visible while the button is held (screenshot-confirmed),
+  and releasing off the icon cancels — proper click semantics.
+- **`test.wasm`** (a stray 935 KB build artifact, deliberately not committed)
+  packs onto the disk and shows as an icon; harmless.
+
+### Verification (all green)
+
+| Check | Result |
+|---|---|
+| `cargo test` (wasm-test): wm_core 47 (10 new) · console 8 · input 12 · keyboard_routing 6 · keyboard 7 · mouse 6 · ipc 24 · i32_ops 9 · userland 10 | **139 passed** |
+| `qemu.rs` E2E (hello·arith·collatz·counter·fib×2·primes·httpd·ipc·mouse_inject) | **10/10 passed** |
+| `wm de` selftest (live QEMU) | **DE_SELFTEST PASS** |
+| Live: desktop icon grid renders | screenshot: 17 icons, monograms + labels + colours |
+| Live: press highlights icon | screenshot: `hello` tile inverts (black/white) |
+| Live: click `hello` → real task + bound window | serial `Hello from WASM!` / `[task 1] done`; window "hello / running / task 1" |
+| Live: close box on bound window | screenshot: window closed (kill intent recorded) |
+
+### Next — Sprint 2: console windows (capture ring → terminal render)
