@@ -680,3 +680,166 @@ fn menu_alert_triggers() {
     s.press(btns[1].x + 5, btns[1].y + 5);
     assert_eq!(s.alert_result, ALERT_CANCEL);
 }
+
+// ── DE epic (Sprint 1): desktop icons, click-to-launch, close-to-kill ─────────
+
+#[test]
+fn monogram_and_tile_color_are_deterministic() {
+    // First alphanumeric, uppercased; non-alphanumerics skipped; '?' fallback.
+    assert_eq!(monogram_letter(b"hello"), b'H');
+    assert_eq!(monogram_letter(b"ipc_srv"), b'I');
+    assert_eq!(monogram_letter(b"nes"), b'N');
+    assert_eq!(monogram_letter(b"9lives"), b'9');
+    assert_eq!(monogram_letter(b""), b'?');
+    assert_eq!(monogram_letter(b"__"), b'?');
+    // Same name → same color, always in the palette; different names may differ.
+    let c1 = tile_color(b"hello");
+    assert_eq!(c1, tile_color(b"hello"));
+    assert!(TILE_PALETTE.contains(&c1));
+    // name_hash is stable and order-sensitive.
+    assert_eq!(name_hash(b"abc"), name_hash(b"abc"));
+    assert_ne!(name_hash(b"abc"), name_hash(b"abd"));
+}
+
+#[test]
+fn icon_grid_is_column_major() {
+    // 6 columns; icon 0 at the origin, icon 1 one cell right, icon 6 wraps down.
+    assert_eq!(icon_cell(0), Rect::new(ICON_GRID_X, ICON_GRID_Y, ICON_CELL_W, ICON_CELL_H));
+    assert_eq!(icon_cell(1), Rect::new(ICON_GRID_X + ICON_CELL_W, ICON_GRID_Y, ICON_CELL_W, ICON_CELL_H));
+    assert_eq!(icon_cell(5), Rect::new(ICON_GRID_X + 5 * ICON_CELL_W, ICON_GRID_Y, ICON_CELL_W, ICON_CELL_H));
+    assert_eq!(icon_cell(6), Rect::new(ICON_GRID_X, ICON_GRID_Y + ICON_CELL_H, ICON_CELL_W, ICON_CELL_H));
+    // Area covers the filled rows; empty when no icons.  6 icons fill one row
+    // (ICON_COLS = 6); the 7th spills into a second row.
+    assert_eq!(icon_area(0), Rect::new(0, 0, 0, 0));
+    assert_eq!(icon_area(1).h, ICON_CELL_H);
+    assert_eq!(icon_area(6).h, ICON_CELL_H);
+    assert_eq!(icon_area(7).h, 2 * ICON_CELL_H);
+    assert_eq!(icon_area(7).w, ICON_COLS * ICON_CELL_W);
+}
+
+#[test]
+fn add_icon_counts_and_hit_tests() {
+    let mut s = WmState::new(1280, 720);
+    assert_eq!(s.icon_count, 0);
+    assert!(s.add_icon(b"hello"));
+    assert!(s.add_icon(b"fib"));
+    assert_eq!(s.icon_count, 2);
+    // Cell 0 contains its own center; cell 1 the next; outside hits nothing.
+    assert_eq!(s.icon_at(ICON_GRID_X + 5, ICON_GRID_Y + 5), Some(0));
+    assert_eq!(s.icon_at(ICON_GRID_X + ICON_CELL_W + 5, ICON_GRID_Y + 5), Some(1));
+    assert_eq!(s.icon_at(ICON_GRID_X, ICON_GRID_Y + ICON_CELL_H + 5), None);
+    assert_eq!(s.icon_rect(0), Some(icon_cell(0)));
+    assert_eq!(s.icon_rect(2), None);
+    // Capacity: MAX_ICONS then full.
+    for i in 2..MAX_ICONS {
+        assert!(s.add_icon(b"x"), "icon {i} should fit");
+    }
+    assert!(!s.add_icon(b"overflow"));
+    assert_eq!(s.icon_count, MAX_ICONS as u32);
+}
+
+#[test]
+fn icon_click_records_spawn_intent_on_release() {
+    let mut s = WmState::new(1280, 720);
+    s.add_icon(b"hello");
+    // Press on the icon highlights it (no intent yet).
+    s.press(ICON_GRID_X + 5, ICON_GRID_Y + 5);
+    assert_eq!(s.pressed_icon, 0);
+    assert_eq!(s.pending_spawn, NO_ICON);
+    // Release with the cursor still on the icon → spawn intent recorded.
+    s.cursor.x = ICON_GRID_X + 5;
+    s.cursor.y = ICON_GRID_Y + 5;
+    s.release();
+    assert_eq!(s.pending_spawn, 0);
+    assert_eq!(s.pressed_icon, NO_ICON);
+    assert_eq!(s.take_spawn(), Some(0));
+    assert_eq!(s.pending_spawn, NO_ICON); // take clears it
+}
+
+#[test]
+fn icon_release_away_cancels_spawn() {
+    let mut s = WmState::new(1280, 720);
+    s.add_icon(b"hello");
+    s.press(ICON_GRID_X + 5, ICON_GRID_Y + 5);
+    assert_eq!(s.pressed_icon, 0);
+    // Drag off the icon before releasing → cancel.
+    s.cursor.x = 900;
+    s.cursor.y = 600;
+    s.release();
+    assert_eq!(s.pending_spawn, NO_ICON);
+    assert_eq!(s.pressed_icon, NO_ICON);
+    assert_eq!(s.take_spawn(), None);
+}
+
+#[test]
+fn window_press_clears_icon_highlight() {
+    let mut s = WmState::new(1280, 720);
+    s.add_icon(b"hello");
+    s.layout(Layout::Demo); // one window centered
+    let wr = s.windows[0].unwrap().rect();
+    // Highlight an icon, then press the window → highlight clears.
+    s.set_pressed_icon(0);
+    assert_eq!(s.pressed_icon, 0);
+    s.press(wr.x + wr.w / 2, wr.y + TITLEBAR_H + 5);
+    assert_eq!(s.pressed_icon, NO_ICON);
+}
+
+#[test]
+fn complete_spawn_success_binds_a_window() {
+    let mut s = WmState::new(1280, 720);
+    s.add_icon(b"hello");
+    s.complete_spawn(0, 3); // task_spawn returned handle 3
+    assert_eq!(s.window_count(), 1);
+    let win = s.windows.iter().flatten().next().unwrap();
+    assert_eq!(win.task, Some(3));
+    assert_eq!(win.title(), b"hello");
+    // The window opens to the right of the icon grid (desktop stays visible).
+    assert!(win.x >= ICON_GRID_X + ICON_COLS * ICON_CELL_W);
+    assert!(win.y >= MENUBAR_H);
+}
+
+#[test]
+fn complete_spawn_failure_opens_error_alert() {
+    let mut s = WmState::new(1280, 720);
+    s.add_icon(b"hello");
+    s.complete_spawn(0, -2); // pool full
+    assert_eq!(s.alert.map(|a| a.kind), Some(AlertKind::Error));
+    assert_eq!(s.window_count(), 0);
+    // Error is a single-button alert.
+    let (_, n) = alert_button_rects(AlertKind::Error, s.alert.unwrap().rect);
+    assert_eq!(n, 1);
+}
+
+#[test]
+fn closing_a_bound_window_records_a_kill() {
+    let mut s = WmState::new(1280, 720);
+    s.add_icon(b"hello");
+    s.complete_spawn(0, 5); // bound to handle 5
+    let idx = s.windows.iter().position(|w| w.is_some()).unwrap();
+    assert_eq!(s.windows[idx].unwrap().task, Some(5));
+    s.close(idx);
+    assert_eq!(s.pending_kill, 5);
+    assert_eq!(s.take_kill(), Some(5));
+    assert_eq!(s.pending_kill, NO_ICON);
+    // An unbound window records no kill.
+    let mut s2 = WmState::new(1280, 720);
+    s2.layout(Layout::Demo);
+    s2.close(0);
+    assert_eq!(s2.pending_kill, NO_ICON);
+}
+
+#[test]
+fn fmt_u32_formats_decimals() {
+    let mut b = [0u8; 12];
+    let n = fmt_u32(&mut b, 0);
+    assert_eq!(&b[..n], b"0");
+    let mut b = [0u8; 12];
+    let n = fmt_u32(&mut b, 7);
+    assert_eq!(&b[..n], b"7");
+    let mut b = [0u8; 12];
+    let n = fmt_u32(&mut b, 1234);
+    assert_eq!(&b[..n], b"1234");
+    let mut b = [0u8; 12];
+    let n = fmt_u32(&mut b, 4294967295);
+    assert_eq!(&b[..n], b"4294967295");
+}

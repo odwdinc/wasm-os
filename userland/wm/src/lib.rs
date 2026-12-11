@@ -22,6 +22,8 @@ use wm_core::{
     CURSOR_SCALE, EDGE_RIGHT,
 };
 use wm_core::{dropdown_rect, menu_items};
+// DE epic (Sprint 1) — desktop icons + launch/kill.
+use wm_core::{icon_cell, tile_color, ICON_CELL_W, ICON_TILE, NO_ICON};
 
 // ── Host function imports ──────────────────────────────────────────────────────
 extern "C" {
@@ -36,6 +38,10 @@ extern "C" {
     fn args_get(ptr: i32, cap: i32) -> i32;
     fn print(ptr: i32, len: i32);
     fn print_int(x: i32);
+    // DE epic (Sprint 1): disk enumeration + task lifecycle from a task.
+    fn fs_list(dst: i32, cap: i32) -> i32;
+    fn task_spawn(name_ptr: i32, name_len: i32, args_ptr: i32, argc: i32, flags: i32) -> i32;
+    fn task_kill(handle: i32) -> i32;
 }
 
 // ── Colors & layout ────────────────────────────────────────────────────────────
@@ -52,6 +58,17 @@ const CURSOR_COLOR: u32 = 0xFF_FF_FF;
 /// Menu-text scale (16 px glyphs, readable at 720p in a 24 px bar).
 const MENU_SCALE: i32 = 2;
 
+// DE epic (Sprint 1) — desktop icon rendering.
+/// Monogram glyph colour (white reads on every dark tile swatch).
+const MONO_FG: u32 = 0xFF_FF_FF;
+/// Icon name-label colour — white on the gray desktop.
+const ICON_LABEL_FG: u32 = 0xFF_FF_FF;
+/// Monogram scale: 5×7 font × 6 = 30×42 px glyph centred on the 48 px tile.
+const MONO_SCALE: i32 = 6;
+/// Max characters of an icon name the label may show (cell width / 8 px).
+/// Longer basenames are truncated for display; the spawn name stays whole.
+const ICON_LABEL_MAX: usize = (ICON_CELL_W / 8) as usize;
+
 /// Cursor arrow: 8 wide × 11 tall, bit 7 = leftmost pixel.  A wedge pointing
 /// up-left (the classic pointer head); rows 8–10 are headroom for a tail.
 const CURSOR_ARROW: [u8; 11] = [
@@ -63,6 +80,82 @@ const CURSOR_ARROW: [u8; 11] = [
 const APPLE_GLYPH: [u8; 8] = [
     0x1C, 0x3E, 0x7F, 0xFF, 0xFF, 0x7F, 0x3E, 0x1C,
 ];
+
+// DE epic (Sprint 1) — embedded 5×7 monogram font (A–Z, 0–9, '?').  The
+// kernel's `fb_text` clamps scale to 2, so a prominent app-icon initial can't
+// come from it; this is the plan's "same trick as CURSOR_ARROW": raw pixel
+// rows drawn as `fb_rect` blocks.  Each glyph is 7 rows, bit 4 = leftmost of
+// the 5 columns.  Index: 0–25 = A–Z, 26–35 = 0–9, 36 = '?'.
+const FONT5X7: [[u8; 7]; 37] = [
+    // A    B    C    D    E    F    G    H    I    J    K    L    M    N
+    [0x0E,0x11,0x11,0x1F,0x11,0x11,0x11], // A
+    [0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E], // B
+    [0x0E,0x11,0x10,0x10,0x10,0x11,0x0E], // C
+    [0x1E,0x11,0x11,0x11,0x11,0x11,0x1E], // D
+    [0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F], // E
+    [0x1F,0x10,0x10,0x1E,0x10,0x10,0x10], // F
+    [0x0E,0x11,0x10,0x17,0x11,0x11,0x0E], // G
+    [0x11,0x11,0x11,0x1F,0x11,0x11,0x11], // H
+    [0x0E,0x04,0x04,0x04,0x04,0x04,0x0E], // I
+    [0x07,0x02,0x02,0x02,0x02,0x12,0x0C], // J
+    [0x11,0x12,0x14,0x18,0x14,0x12,0x11], // K
+    [0x10,0x10,0x10,0x10,0x10,0x10,0x1F], // L
+    [0x11,0x1B,0x15,0x15,0x11,0x11,0x11], // M
+    [0x11,0x19,0x15,0x13,0x11,0x11,0x11], // N
+    // O    P    Q    R    S    T    U    V    W    X    Y    Z
+    [0x0E,0x11,0x11,0x11,0x11,0x11,0x0E], // O
+    [0x1E,0x11,0x11,0x1E,0x10,0x10,0x10], // P
+    [0x0E,0x11,0x11,0x11,0x15,0x12,0x0D], // Q
+    [0x1E,0x11,0x11,0x1E,0x14,0x12,0x11], // R
+    [0x0F,0x10,0x08,0x0E,0x01,0x11,0x0E], // S
+    [0x1F,0x04,0x04,0x04,0x04,0x04,0x04], // T
+    [0x11,0x11,0x11,0x11,0x11,0x11,0x0E], // U
+    [0x11,0x11,0x11,0x11,0x11,0x0A,0x04], // V
+    [0x11,0x11,0x11,0x15,0x15,0x1B,0x11], // W
+    [0x11,0x0A,0x04,0x04,0x0A,0x11,0x11], // X
+    [0x11,0x11,0x0A,0x04,0x04,0x04,0x04], // Y
+    [0x1F,0x01,0x02,0x04,0x08,0x10,0x1F], // Z
+    // 0    1    2    3    4    5    6    7    8    9
+    [0x0E,0x11,0x13,0x15,0x19,0x11,0x0E], // 0
+    [0x04,0x0C,0x04,0x04,0x04,0x04,0x0E], // 1
+    [0x0E,0x11,0x01,0x02,0x04,0x08,0x1F], // 2
+    [0x1F,0x02,0x04,0x02,0x01,0x11,0x0E], // 3
+    [0x02,0x06,0x0A,0x12,0x1F,0x02,0x02], // 4
+    [0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E], // 5
+    [0x06,0x08,0x10,0x1E,0x11,0x11,0x0E], // 6
+    [0x1F,0x01,0x02,0x04,0x08,0x08,0x08], // 7
+    [0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E], // 8
+    [0x0E,0x11,0x11,0x0F,0x01,0x02,0x0C], // 9
+    [0x0E,0x11,0x01,0x02,0x04,0x00,0x04], // ?
+];
+
+/// The 5×7 glyph for a monogram byte (A–Z / 0–9 / else '?').
+fn glyph_for(letter: u8) -> [u8; 7] {
+    match letter {
+        b'A'..=b'Z' => FONT5X7[(letter - b'A') as usize],
+        b'0'..=b'9' => FONT5X7[26 + (letter - b'0') as usize],
+        _ => FONT5X7[36],
+    }
+}
+
+/// Draw a 5×7 glyph as `scale`×`scale` blocks (bit 4 = leftmost column).
+fn draw_glyph5x7(x: i32, y: i32, glyph: &[u8; 7], scale: i32, color: u32) {
+    for (row, &bits) in glyph.iter().enumerate() {
+        for col in 0..5 {
+            if (bits >> (4 - col)) & 1 == 1 {
+                unsafe {
+                    fb_rect(
+                        x + col as i32 * scale,
+                        y + row as i32 * scale,
+                        scale,
+                        scale,
+                        color as i32,
+                    );
+                }
+            }
+        }
+    }
+}
 
 // ── Drawing ────────────────────────────────────────────────────────────────────
 
@@ -106,6 +199,57 @@ fn draw_menubar(w: i32) {
 /// Cursor arrow at the given position.
 fn draw_cursor(c: &Cursor) {
     draw_bitmap(c.x, c.y, &CURSOR_ARROW, CURSOR_SCALE, CURSOR_COLOR);
+}
+
+/// Draw one desktop icon: a coloured monogram tile (inverted to black while
+/// pressed — the menu-hover pattern), the app's initial, and its name label.
+/// Icons never overlap, so draw order is irrelevant.
+fn draw_one_icon(s: &WmState, i: usize) {
+    let ic = match s.icons[i] {
+        Some(ic) => ic,
+        None => return,
+    };
+    let cell = icon_cell(i);
+    let tile_x = cell.x + (ICON_CELL_W - ICON_TILE) / 2;
+    let tile_y = cell.y + 4;
+    let pressed = s.pressed_icon == i as u32;
+    let bg = if pressed { HI_BG } else { ic.color };
+    unsafe {
+        // Tile background.
+        fb_rect(tile_x, tile_y, ICON_TILE, ICON_TILE, bg as i32);
+        // Monogram: the app's initial, centred on the tile, white.
+        let glyph = glyph_for(ic.letter);
+        let gw = 5 * MONO_SCALE;
+        let gh = 7 * MONO_SCALE;
+        draw_glyph5x7(
+            tile_x + (ICON_TILE - gw) / 2,
+            tile_y + (ICON_TILE - gh) / 2,
+            &glyph,
+            MONO_SCALE,
+            MONO_FG,
+        );
+        // Name label below the tile, truncated to the cell width.
+        let name = ic.name();
+        let nl = name.len().min(ICON_LABEL_MAX);
+        let lx = cell.x + (ICON_CELL_W - nl as i32 * 8) / 2;
+        let ly = tile_y + ICON_TILE + 4;
+        fb_text(
+            lx,
+            ly,
+            name.as_ptr() as i32,
+            nl as i32,
+            ICON_LABEL_FG as i32,
+            DESKTOP_GRAY as i32,
+            1,
+        );
+    }
+}
+
+/// Draw every desktop icon.
+fn draw_icons(s: &WmState) {
+    for i in 0..s.icon_count as usize {
+        draw_one_icon(s, i);
+    }
 }
 
 /// Disabled dropdown item text — grey on white (period fidelity).
@@ -223,6 +367,11 @@ fn alert_lines(kind: wm_core::AlertKind) -> (&'static [&'static [u8]], usize) {
             3,
         ),
         wm_core::AlertKind::Confirm => (&[b"Test Alert" as &[u8]], 1),
+        // DE epic (Sprint 1): a failed launch (pool full, bad spawn, …).
+        wm_core::AlertKind::Error => (
+            &[b"Could not launch" as &[u8], b"app (pool full?)" as &[u8]],
+            2,
+        ),
     }
 }
 
@@ -230,7 +379,7 @@ fn alert_lines(kind: wm_core::AlertKind) -> (&'static [&'static [u8]], usize) {
 /// bar, and the menu-bar strip (idempotent full redraw) if the rect touches it.
 /// Windows are repainted wholesale afterwards by [`paint_windows`], so this
 /// never needs to know about them.
-fn restore_rect(r: Rect, w: i32, h: i32) {
+fn restore_rect(r: Rect, w: i32, h: i32, s: &WmState) {
     let r = match r.clipped(w, h) {
         Some(r) => r,
         None => return,
@@ -241,6 +390,15 @@ fn restore_rect(r: Rect, w: i32, h: i32) {
     }
     if r.y < MENUBAR_H {
         draw_menubar(w);
+    }
+    // DE epic (Sprint 1): redraw any desktop icons the damaged rect touches.
+    // The icon content is static, so redrawing a cell that only partially
+    // overlaps is harmless (windows repaint over it afterwards).
+    for i in 0..s.icon_count as usize {
+        let cell = icon_cell(i);
+        if cell.x < r.right() && r.x < cell.right() && cell.y < r.bottom() && r.y < cell.bottom() {
+            draw_one_icon(s, i);
+        }
     }
 }
 
@@ -263,10 +421,48 @@ fn paint_windows(s: &WmState) {
 fn paint_all(s: &WmState) {
     draw_desktop(s.screen_w, s.screen_h);
     draw_menubar(s.screen_w);
+    draw_icons(s); // DE epic: desktop icons sit on the desktop, under windows
     paint_windows(s);
     draw_menu(s);
     draw_alert(s);
     draw_cursor(&s.cursor);
+}
+
+// ── Desktop icon discovery (DE epic, Sprint 1) ─────────────────────────────────
+
+/// Enumerate the FAT root and add an icon per `.wasm` app (excluding the WM
+/// itself).  `fs_list` records are 40 bytes: `name[32]` (NUL-padded), `size`
+/// u32, `flags` u32 (bit1 = `.wasm`).  The icon stores the basename without
+/// `.wasm` — `task_spawn` re-appends it.
+fn discover_icons(s: &mut WmState) {
+    const REC: usize = 40;
+    const MAX: usize = 64; // the FAT root holds ~18 apps; ample headroom
+    let mut buf = [0u8; MAX * REC];
+    let n = unsafe { fs_list(buf.as_mut_ptr() as i32, MAX as i32) };
+    if n <= 0 {
+        return;
+    }
+    let n = (n as usize).min(MAX);
+    const WM: &[u8] = b"wm";
+    for i in 0..n {
+        let rec = &buf[i * REC..(i + 1) * REC];
+        let flags = u32::from_le_bytes([rec[36], rec[37], rec[38], rec[39]]);
+        if flags & 2 == 0 {
+            continue; // not a .wasm file
+        }
+        let name = &rec[..32];
+        let name_len = name.iter().position(|&b| b == 0).unwrap_or(32);
+        let full = &name[..name_len];
+        // Strip the extension; skip the WM itself and anything degenerate.
+        let base = match full.strip_suffix(b".wasm") {
+            Some(b) if !b.is_empty() => b,
+            _ => continue,
+        };
+        if base == WM {
+            continue;
+        }
+        s.add_icon(base);
+    }
 }
 
 // ── Launch argument ────────────────────────────────────────────────────────────
@@ -286,6 +482,9 @@ fn arg_mode() -> Layout {
         }
         if tok == b"perf" {
             return Layout::Perf;
+        }
+        if tok == b"de" {
+            return Layout::De;
         }
         if let Some(k) = parse_uint(tok) {
             if (1..=MAX_WINDOWS as u32).contains(&k) {
@@ -556,6 +755,83 @@ fn selftest(w: i32, h: i32) {
     }
 }
 
+// ── DE-epic selftest (golden pixels + scripted launch path) ─────────────────────
+
+/// `wm de` — deterministic selftest for the DE-epic launch path.  Builds a
+/// fixed icon set, renders it (golden pixels for tile colour / monogram /
+/// pressed inversion), clicks an icon (press → highlight, release → spawn
+/// intent), executes the intent with a **fake** handle so the bound window
+/// opens without a real `task_spawn`, then closes it (kill intent) and
+/// exercises the pool-full failure alert.  Prints `DE_SELFTEST PASS` /
+/// `DE_SELFTEST FAIL: <why>`.
+fn de_selftest(w: i32, h: i32) {
+    let mut s = WmState::new(w, h);
+    s.add_icon(b"hello");
+    s.add_icon(b"fib");
+    s.add_icon(b"nes");
+    paint_all(&mut s);
+
+    // Icon 0 tile geometry (draw_one_icon's placement).
+    let cell0 = icon_cell(0);
+    let tile_x = cell0.x + (ICON_CELL_W - ICON_TILE) / 2;
+    let tile_y = cell0.y + 4;
+    let hello = tile_color(b"hello");
+    unsafe {
+        // Background corner of the tile = the deterministic colour.
+        check(fb_pixel(tile_x + 2, tile_y + 2) == hello as i32, b"tile colour");
+        // Monogram 'H' (row 3 = 0x1F, all columns) centre pixel is white;
+        // row 0 col 2 is background (0x11 has the middle clear).
+        check(fb_pixel(tile_x + 21, tile_y + 21) == MONO_FG as i32, b"monogram pixel");
+        check(fb_pixel(tile_x + 21, tile_y + 3) == hello as i32, b"monogram gap pixel");
+    }
+
+    // Press highlights the icon (inverted tile); release records the intent.
+    s.press(cell0.x + 5, cell0.y + 5);
+    check(s.pressed_icon == 0, b"icon pressed");
+    paint_all(&mut s);
+    unsafe {
+        check(fb_pixel(tile_x + 2, tile_y + 2) == HI_BG as i32, b"pressed tile inverted");
+    }
+    s.cursor.x = cell0.x + 5;
+    s.cursor.y = cell0.y + 5;
+    s.release();
+    check(s.pending_spawn == 0, b"spawn intent recorded");
+    check(s.pressed_icon == NO_ICON, b"highlight cleared on release");
+
+    // Execute the intent with a fake handle (the host half is task_spawn).
+    s.complete_spawn(0, 3);
+    check(s.window_count() == 1, b"app window opened");
+    check(
+        s.windows.iter().flatten().next().map_or(false, |win| win.task == Some(3)),
+        b"window bound to task",
+    );
+    // Closing the bound window records a kill intent.
+    let idx = s.windows.iter().position(|win| win.is_some()).unwrap();
+    s.close(idx);
+    check(s.pending_kill == 3, b"kill intent recorded");
+    check(s.window_count() == 0, b"window closed");
+    check(s.take_kill() == Some(3), b"kill intent taken");
+
+    // Failure path: a negative spawn result opens the single-button Error alert.
+    s.complete_spawn(1, -2);
+    check(
+        s.alert.map(|a| a.kind) == Some(wm_core::AlertKind::Error),
+        b"spawn-fail alert",
+    );
+    let (_, n) = wm_core::alert_button_rects(wm_core::AlertKind::Error, s.alert.unwrap().rect);
+    check(n == 1, b"error alert single button");
+
+    unsafe {
+        if FAIL_LEN == 0 {
+            print(b"DE_SELFTEST PASS\n".as_ptr() as i32, 17);
+        } else {
+            print(b"DE_SELFTEST FAIL: ".as_ptr() as i32, 19);
+            print(FAIL_MSG.as_ptr() as i32, FAIL_LEN as i32);
+            print(b"\n".as_ptr() as i32, 1);
+        }
+    }
+}
+
 // ── Performance audit (Sprint 6) ──────────────────────────────────────────────
 
 /// `wm perf` — time full repaints and damage-only frames at the real screen
@@ -590,7 +866,7 @@ fn perf(w: i32, h: i32) {
         let n = s.dirty.len();
         for i in 0..n {
             if let Some(r) = s.dirty.get(i) {
-                restore_rect(r, w, h);
+                restore_rect(r, w, h, &s);
             }
         }
         s.dirty.clear();
@@ -647,9 +923,14 @@ pub extern "C" fn main() {
         perf(w, h);
         return; // GUI auto-release brings the shell back
     }
+    if mode == Layout::De {
+        de_selftest(w, h);
+        return; // GUI auto-release brings the shell back
+    }
 
     let mut state = WmState::new(w, h);
     state.layout(mode);
+    discover_icons(&mut state); // DE epic: one icon per `.wasm` app on disk
     paint_all(&mut state);
 
     // Damage-only redraw: GUI mode already protects the framebuffer from the
@@ -677,13 +958,37 @@ pub extern "C" fn main() {
             state.move_to(state.cursor.x, state.cursor.y);
         }
 
+        // DE epic (Sprint 1): execute pending launch/kill intents via host fns.
+        // The core records the intent (pure); this is the host half of the
+        // core/lib split — `task_spawn` then `complete_spawn` opens the bound
+        // window (or the launch-failed alert).
+        if let Some(icon) = state.take_spawn() {
+            let mut nbuf = [0u8; 32];
+            let nlen = {
+                let name = state
+                    .icons
+                    .get(icon)
+                    .and_then(|o| o.as_ref())
+                    .map(|ic| ic.name())
+                    .unwrap_or(&[]);
+                let n = name.len().min(nbuf.len());
+                nbuf[..n].copy_from_slice(&name[..n]);
+                n
+            };
+            let handle = unsafe { task_spawn(nbuf.as_ptr() as i32, nlen as i32, 0, 0, 0) };
+            state.complete_spawn(icon, handle);
+        }
+        if let Some(handle) = state.take_kill() {
+            unsafe { task_kill(handle as i32) };
+        }
+
         if !state.dirty.is_empty() {
             // Damage redraw: restore each dirty rect's underlying desktop /
-            // menu-bar content, then repaint the window layer and cursor.
+            // menu-bar / icon content, then repaint the window layer and cursor.
             let n = state.dirty.len();
             for i in 0..n {
                 if let Some(r) = state.dirty.get(i) {
-                    restore_rect(r, w, h);
+                    restore_rect(r, w, h, &state);
                 }
             }
             state.dirty.clear();

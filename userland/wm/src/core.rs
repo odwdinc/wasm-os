@@ -120,10 +120,12 @@ pub fn alert_footprint(r: Rect) -> Rect {
 }
 
 /// Alert flavors: `Info` has a single OK button; `Confirm` has OK + Cancel.
+/// `Error` (DE epic, Sprint 1) is a single-OK alert for a failed launch.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AlertKind {
     Info,
     Confirm,
+    Error,
 }
 
 /// Button indices (also the recorded result: 1 = OK, 2 = Cancel).
@@ -221,6 +223,151 @@ pub fn drop_row_rect(menu: u32, i: u32) -> Option<Rect> {
         r.w,
         DROP_ROW_H,
     ))
+}
+
+// ── Desktop icons (DE epic, Sprint 1) ──────────────────────────────────────────
+
+/// Maximum desktop icons (fixed array, no allocation).  The FAT root holds
+/// ~18 `.wasm` apps; 32 leaves headroom.
+pub const MAX_ICONS: usize = 32;
+/// Icon name capacity in bytes (basename without `.wasm`; `task_spawn`
+/// re-appends it).
+pub const ICON_NAME_MAX: usize = 24;
+/// Monogram tile side (px).
+pub const ICON_TILE: i32 = 48;
+/// Icon grid cell: tile + name label + padding.
+pub const ICON_CELL_W: i32 = 64;
+pub const ICON_CELL_H: i32 = 68;
+/// Grid origin (icon 0's top-left), below the menu bar.
+pub const ICON_GRID_X: i32 = 12;
+pub const ICON_GRID_Y: i32 = MENUBAR_H + 12;
+/// Grid columns before wrapping to the next row (column-major fill).
+pub const ICON_COLS: i32 = 6;
+/// Sentinel: "no icon" (pressed / pending-spawn / pending-kill index).
+pub const NO_ICON: u32 = u32::MAX;
+
+/// Tile background palette — fixed, deterministic, dark/saturated so a white
+/// monogram reads on every swatch.  Indexed by [`name_hash`] of the app name.
+pub const TILE_PALETTE: [u32; 8] = [
+    0x2E5A8E, // slate blue
+    0x3A7D44, // forest green
+    0x9E3A38, // brick red
+    0x6A4C93, // violet
+    0x2F7E7E, // teal
+    0xB06A2C, // amber-brown
+    0x5A5A8E, // dusty indigo
+    0x8E5A2E, // ochre
+];
+
+/// One desktop icon: the app's basename (no `.wasm`), its monogram letter,
+/// and a deterministic tile color.  Built once at boot from [`fs_list`] and
+/// rendered by `lib.rs` (tile fill + `fb_text` monogram + name label).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AppIcon {
+    pub name: [u8; ICON_NAME_MAX],
+    pub name_len: u8,
+    /// Uppercase monogram (first alphanumeric of the name, else `b'?'`).
+    pub letter: u8,
+    pub color: u32,
+}
+
+impl AppIcon {
+    /// The name bytes (never NUL-terminated; length is [`AppIcon::name_len`]).
+    pub fn name(&self) -> &[u8] {
+        &self.name[..self.name_len as usize]
+    }
+
+    /// Build an icon from a basename (computes monogram + tile color).
+    pub fn from_name(name: &[u8]) -> AppIcon {
+        let n = name.len().min(ICON_NAME_MAX);
+        let mut buf = [0u8; ICON_NAME_MAX];
+        buf[..n].copy_from_slice(&name[..n]);
+        AppIcon {
+            name: buf,
+            name_len: n as u8,
+            letter: monogram_letter(name),
+            color: tile_color(name),
+        }
+    }
+}
+
+/// FNV-1a over the name bytes — deterministic, dependency-free name hash.
+pub fn name_hash(name: &[u8]) -> u32 {
+    let mut h: u32 = 0x811C9DC5;
+    for &b in name {
+        h ^= b as u32;
+        h = h.wrapping_mul(0x01000193);
+    }
+    h
+}
+
+/// The monogram: first ASCII alphanumeric of `name`, uppercased; `b'?'` if
+/// the name has none.  Rendered by the WM via `fb_text` at scale (a deviation
+/// from the plan's embedded 5×7 table — same "no deps, deterministic" goal,
+/// less code; see `docs/de_work.md`).
+pub fn monogram_letter(name: &[u8]) -> u8 {
+    for &b in name {
+        if b.is_ascii_alphanumeric() {
+            return b.to_ascii_uppercase();
+        }
+    }
+    b'?'
+}
+
+/// Deterministic tile color for a name (palette index from the name hash).
+pub fn tile_color(name: &[u8]) -> u32 {
+    TILE_PALETTE[(name_hash(name) % TILE_PALETTE.len() as u32) as usize]
+}
+
+/// Grid cell rect for icon `index` — column-major fill (down [`ICON_COLS`]
+/// rows, then the next column).
+pub fn icon_cell(index: usize) -> Rect {
+    let col = (index as i32) % ICON_COLS;
+    let row = (index as i32) / ICON_COLS;
+    Rect::new(
+        ICON_GRID_X + col * ICON_CELL_W,
+        ICON_GRID_Y + row * ICON_CELL_H,
+        ICON_CELL_W,
+        ICON_CELL_H,
+    )
+}
+
+/// Bounding box of the first `count` icons (empty when `count == 0`).
+pub fn icon_area(count: usize) -> Rect {
+    if count == 0 {
+        return Rect::new(0, 0, 0, 0);
+    }
+    let rows = (count as i32 + ICON_COLS - 1) / ICON_COLS;
+    Rect::new(
+        ICON_GRID_X,
+        ICON_GRID_Y,
+        ICON_COLS * ICON_CELL_W,
+        rows * ICON_CELL_H,
+    )
+}
+
+/// Format `n` as decimal into `buf`, returning the byte count (the app
+/// window's "running / task N" placeholder; no allocator).
+pub fn fmt_u32(buf: &mut [u8; 12], n: u32) -> usize {
+    if n == 0 {
+        buf[0] = b'0';
+        return 1;
+    }
+    let mut tmp = [0u8; 12];
+    let mut len = 0;
+    let mut v = n;
+    while v > 0 && len < tmp.len() {
+        tmp[len] = b'0' + (v % 10) as u8;
+        v /= 10;
+        len += 1;
+    }
+    let mut out = 0;
+    while len > 0 {
+        len -= 1;
+        buf[out] = tmp[len];
+        out += 1;
+    }
+    out
 }
 
 /// Width (px) of the resize hot zone inside each window edge (Sprint 3).
@@ -335,6 +482,10 @@ pub struct Window {
     /// The window's rect before the last zoom (what "restore" puts back);
     /// meaningless when [`Window::zoomed`] is false.
     pub saved: Rect,
+    /// DE epic (Sprint 1): the engine pool handle of the task this window
+    /// launches and is bound to, or `None` for an unbound demo/cascade window.
+    /// Closing a bound window records a pending kill for that handle.
+    pub task: Option<u32>,
 }
 
 impl Window {
@@ -497,6 +648,9 @@ pub enum Layout {
     Selftest,
     /// Performance-audit layout (same windows as [`Layout::Selftest`]).
     Perf,
+    /// DE-epic selftest mode (`wm de`): exercises the desktop-icon launch path
+    /// with golden pixels.  A mode signal only — `layout()` is a no-op for it.
+    De,
 }
 
 /// The complete window-manager state: cursor, window list with z-order and
@@ -528,6 +682,20 @@ pub struct WmState {
     /// Result of the last dismissed alert: [`ALERT_NONE`], [`ALERT_OK`] or
     /// [`ALERT_CANCEL`].
     pub alert_result: u32,
+    // ── DE epic (Sprint 1): desktop icons + launch/kill intents ──────────────
+    /// The desktop icon grid (fixed array; [`WmState::icon_count`] live).
+    pub icons: [Option<AppIcon>; MAX_ICONS],
+    /// Number of live icons.
+    pub icon_count: u32,
+    /// Icon currently highlighted by a press ([`NO_ICON`] when none), or the
+    /// icon a pending spawn/kill refers to.
+    pub pressed_icon: u32,
+    /// Icon index of a recorded spawn intent (executed by `lib.rs` via
+    /// `task_spawn`), or [`NO_ICON`].
+    pub pending_spawn: u32,
+    /// Pool handle of a recorded kill intent (executed by `lib.rs` via
+    /// `task_kill`), or [`NO_ICON`] (reused as the "none" sentinel).
+    pub pending_kill: u32,
 }
 
 impl WmState {
@@ -554,6 +722,11 @@ impl WmState {
             hover_item: MENU_NONE,
             alert: None,
             alert_result: ALERT_NONE,
+            icons: [None; MAX_ICONS],
+            icon_count: 0,
+            pressed_icon: NO_ICON,
+            pending_spawn: NO_ICON,
+            pending_kill: NO_ICON,
         }
     }
 
@@ -641,6 +814,11 @@ impl WmState {
                 self.resize_id = NO_DRAG;
                 self.resize_edges = 0;
             }
+            // DE epic (Sprint 1): closing a task-bound window records a kill
+            // intent for `lib.rs` to execute via `task_kill`.
+            if let Some(task) = win.task {
+                self.pending_kill = task;
+            }
         }
     }
 
@@ -672,6 +850,110 @@ impl WmState {
             n += 1;
         }
         order
+    }
+
+    // ── Desktop icons (DE epic, Sprint 1) ────────────────────────────────────
+
+    /// Append an icon built from `name` (basename, no `.wasm`).  Returns
+    /// false when the icon array is full.  Damages the grid area so the
+    /// renderer redraws it.
+    pub fn add_icon(&mut self, name: &[u8]) -> bool {
+        let i = self.icon_count as usize;
+        if i >= MAX_ICONS {
+            return false;
+        }
+        self.icons[i] = Some(AppIcon::from_name(name));
+        self.icon_count += 1;
+        self.dirty.add(icon_area(self.icon_count as usize));
+        true
+    }
+
+    /// Drop all icons (damage the old grid area, clear any highlight/intent).
+    pub fn clear_icons(&mut self) {
+        let area = icon_area(self.icon_count as usize);
+        self.icons = [None; MAX_ICONS];
+        self.icon_count = 0;
+        self.pressed_icon = NO_ICON;
+        self.pending_spawn = NO_ICON;
+        self.dirty.add(area);
+    }
+
+    /// Cell rect of icon `index`, or `None` if out of range.
+    pub fn icon_rect(&self, index: usize) -> Option<Rect> {
+        if index < self.icon_count as usize {
+            Some(icon_cell(index))
+        } else {
+            None
+        }
+    }
+
+    /// Icon whose cell contains `(x, y)`, or `None` (icons never overlap, so
+    /// the first hit wins).
+    pub fn icon_at(&self, x: i32, y: i32) -> Option<usize> {
+        (0..self.icon_count as usize)
+            .find(|&i| icon_cell(i).contains(x, y))
+    }
+
+    /// Set (or clear, with [`NO_ICON`]) the pressed-icon highlight, damaging
+    /// the old and new cells so the inversion leaves no ghost.
+    pub fn set_pressed_icon(&mut self, icon: u32) {
+        if icon == self.pressed_icon {
+            return;
+        }
+        if let Some(r) = self.icon_rect(self.pressed_icon as usize) {
+            self.dirty.add(r);
+        }
+        self.pressed_icon = icon;
+        if let Some(r) = self.icon_rect(icon as usize) {
+            self.dirty.add(r);
+        }
+    }
+
+    /// Take the pending spawn intent (icon index), clearing it.  `lib.rs`
+    /// executes it via `task_spawn`, then calls [`WmState::complete_spawn`].
+    pub fn take_spawn(&mut self) -> Option<usize> {
+        let i = self.pending_spawn;
+        self.pending_spawn = NO_ICON;
+        if i == NO_ICON {
+            None
+        } else {
+            Some(i as usize)
+        }
+    }
+
+    /// Take the pending kill intent (pool handle), clearing it.  `lib.rs`
+    /// executes it via `task_kill`.
+    pub fn take_kill(&mut self) -> Option<u32> {
+        let h = self.pending_kill;
+        self.pending_kill = NO_ICON;
+        if h == NO_ICON {
+            None
+        } else {
+            Some(h)
+        }
+    }
+
+    /// Finalize a spawn intent: on success (`result ≥ 0`) open a bound window
+    /// for the icon's app; on failure open the launch-failed alert.  Clears
+    /// the pressed-icon highlight.  Pure — `lib.rs` has already called
+    /// `task_spawn` and passes its result.
+    pub fn complete_spawn(&mut self, icon: usize, result: i32) {
+        self.set_pressed_icon(NO_ICON);
+        if result >= 0 {
+            let name = match self.icons.get(icon).and_then(|o| o.as_ref()) {
+                Some(ic) => ic.name(),
+                None => return,
+            };
+            // Cascade to the right of the icon grid so the desktop stays visible.
+            let n = self.window_count() as u32;
+            let x = ICON_GRID_X + ICON_COLS * ICON_CELL_W + 24 + n as i32 * 28;
+            let y = MENUBAR_H + 16 + n as i32 * 28;
+            let mut win = win_at(self.blank_window(self.z_top as u32 + 1), x, y, name);
+            win.task = Some(result as u32);
+            self.add_window(win);
+        } else {
+            self.open_alert(AlertKind::Error);
+        }
     }
 
     // ── Mouse input (pure; the renderer feeds edges from mouse_state) ───────
@@ -857,8 +1139,19 @@ impl WmState {
         }
         let (idx, region) = match self.hit(x, y) {
             Some(h) => h,
-            None => return,
+            // Desktop (no window): an icon press highlights it — the spawn
+            // intent is recorded on release (a click).  Any other desktop
+            // press clears a stale highlight.
+            None => {
+                match self.icon_at(x, y) {
+                    Some(i) => self.set_pressed_icon(i as u32),
+                    None => self.set_pressed_icon(NO_ICON),
+                }
+                return;
+            }
         };
+        // A window press moves focus off any highlighted icon.
+        self.set_pressed_icon(NO_ICON);
         match region {
             HitRegion::CloseBox => self.close(idx),
             HitRegion::ZoomBox => {
@@ -1035,6 +1328,19 @@ impl WmState {
                 self.close_menu();
             }
         }
+        // DE epic (Sprint 1): a click — press then release on the same icon —
+        // records the spawn intent; releasing off the icon cancels it.  Either
+        // way the highlight clears.  (pressed_icon is only ever set by an icon
+        // press, which a menu/alert can't have, so this can't collide above.)
+        if self.pressed_icon != NO_ICON {
+            let on_icon = self
+                .icon_rect(self.pressed_icon as usize)
+                .map_or(false, |r| r.contains(self.cursor.x, self.cursor.y));
+            if on_icon {
+                self.pending_spawn = self.pressed_icon;
+            }
+            self.set_pressed_icon(NO_ICON);
+        }
     }
 
     // ── Initial layouts ──────────────────────────────────────────────────────
@@ -1065,6 +1371,8 @@ impl WmState {
                 self.add_window(win_at(self.blank_window(1), 100, 100, b"Alpha"));
                 self.add_window(win_at(self.blank_window(2), 200, 180, b"Beta"));
             }
+            // DE-epic selftest sets up its own state; never reached via main().
+            Layout::De => {}
         }
     }
 
@@ -1080,6 +1388,7 @@ impl WmState {
             title_len: 0,
             zoomed: false,
             saved: Rect::new(0, 0, 0, 0),
+            task: None,
         }
     }
 }

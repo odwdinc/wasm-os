@@ -4,7 +4,7 @@
 //! and zoom box (right, toggles maximize/restore), centred title, white
 //! content area with the window's name.  Immediate mode via `fb_rect`/`fb_text` only.
 //! (The optional 2 px drop shadow is a stretch item — skipped.)
-use crate::wm_core::{Window, TITLEBAR_H};
+use crate::wm_core::{fmt_u32, Window, TITLEBAR_H};
 
 extern "C" {
     fn fb_rect(x: i32, y: i32, w: i32, h: i32, rgb: i32);
@@ -39,9 +39,33 @@ pub fn draw_window(win: &Window) {
         if !t.is_empty() {
             let tx = x + (w - t.len() as i32 * 8) / 2;
             fb_text(tx, y + 8, t.as_ptr() as i32, t.len() as i32, WIN_FG as i32, WIN_BG as i32, 1);
-            // Window name centred in the content area.
-            let ty = y + TITLEBAR_H + (h - TITLEBAR_H) / 2 - 4;
-            fb_text(tx, ty, t.as_ptr() as i32, t.len() as i32, WIN_FG as i32, WIN_BG as i32, 1);
+        }
+        // Content area.  Unbound (demo/cascade) windows show their name — the
+        // WM-epic behaviour.  DE-epic app windows (task-bound) show a
+        // "running / task N" placeholder until Sprint 2 (console output) or
+        // Sprint 3 (GUI surface) replaces it.
+        let cy = y + TITLEBAR_H + (h - TITLEBAR_H) / 2;
+        match win.task {
+            None => {
+                if !t.is_empty() {
+                    let tx = x + (w - t.len() as i32 * 8) / 2;
+                    fb_text(tx, cy - 4, t.as_ptr() as i32, t.len() as i32, WIN_FG as i32, WIN_BG as i32, 1);
+                }
+            }
+            Some(task) => {
+                let run = b"running";
+                let tx = x + (w - run.len() as i32 * 8) / 2;
+                fb_text(tx, cy - 14, run.as_ptr() as i32, run.len() as i32, WIN_FG as i32, WIN_BG as i32, 1);
+                // "task N" — static prefix + the decimal handle, no allocator.
+                let mut buf = [0u8; 20];
+                buf[..5].copy_from_slice(b"task ");
+                let mut num = [0u8; 12];
+                let nlen = fmt_u32(&mut num, task);
+                buf[5..5 + nlen].copy_from_slice(&num[..nlen]);
+                let total = 5 + nlen;
+                let tx = x + (w - total as i32 * 8) / 2;
+                fb_text(tx, cy + 2, buf.as_ptr() as i32, total as i32, WIN_FG as i32, WIN_BG as i32, 1);
+            }
         }
     }
 }
