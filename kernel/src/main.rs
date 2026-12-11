@@ -60,10 +60,76 @@ macro_rules! println {
 }
 
 // ---------------------------------------------------------------------------
+// FPU / SSE bring-up
+// ---------------------------------------------------------------------------
+
+/// Enable the SSE/SSE2 unit so JIT-compiled floating-point code can run.
+///
+/// `bootloader` hands us long mode with the CPU feature bits still in their
+/// reset state, so *every* SSE instruction faults with **#UD (vec 6)**.
+/// Nothing in the kernel touched floating point before — the NES and Game Boy
+/// emulators are integer-only, and the JIT's f32/f64 paths were simply never
+/// exercised — so this went unnoticed until DOOM.  Its `FixedDiv` (m_fixed.c)
+/// is the first float code any module runs, and it died on the very first
+/// `cvtsi2sd` the JIT emitted:
+///
+///     [EXCEPTION] vec=6 ec=0x0 rip=<JIT_BUF+0x1037d1>
+///
+/// `vec=6` is #UD, not #GP (#GP is 13) — the stub table in
+/// `interrupts/handlers.rs` labels it `// #UD undefined opcode`.  The emitted
+/// bytes (`F2 0F 2A C0`, `cvtsi2sd xmm0, eax`) are valid SSE2; the fault was
+/// the CPU refusing to execute them.
+///
+/// **What was actually missing is CR4, not CR0.**  The boot log above shows
+/// cr0 = 0x80010011 both before and after: PE/ET/WP/PG only, so EM ("no math
+/// coprocessor"), TS and MP were *already* clear.  cr4 goes 0x20 (PSE) →
+/// 0x620, i.e. the two bits that matter are **OSFXSR** (enables FXSAVE/FXRSTOR
+/// and the SSE register state) and **OSXMMEXCPT** (lets SIMD FP exceptions
+/// deliver as #XM instead of being masked).  The CR0 masking below is kept
+/// because Linux clears the same trio in `arch/x86/kernel/head_64.S` and it is
+/// free, but do not attribute the fix to it.
+///
+/// XCR0 is left alone — CR4.OSXSAVE stays clear, so the extended-state bitmap
+/// is not consulted.
+unsafe fn enable_sse() {
+    let read_cr0: u64;
+    let read_cr4: u64;
+    core::arch::asm!("mov {:r}, cr0", out(reg) read_cr0,
+                     options(nomem, nostack, preserves_flags));
+    core::arch::asm!("mov {:r}, cr4", out(reg) read_cr4,
+                     options(nomem, nostack, preserves_flags));
+    println!("[sse] before: cr0={:#x} cr4={:#x}", read_cr0, read_cr4);
+
+    const CR0_MP: u64 = 1 << 1;
+    const CR0_EM: u64 = 1 << 2;
+    const CR0_TS: u64 = 1 << 3;
+    core::arch::asm!("mov cr0, {:r}",
+                     in(reg) read_cr0 & !(CR0_MP | CR0_EM | CR0_TS),
+                     options(nomem, nostack));
+
+    const CR4_OSFXSR: u64 = 1 << 9;
+    const CR4_OSXMMEXCPT: u64 = 1 << 10;
+    core::arch::asm!("mov cr4, {:r}",
+                     in(reg) read_cr4 | CR4_OSFXSR | CR4_OSXMMEXCPT,
+                     options(nomem, nostack));
+
+    let after_cr0: u64;
+    let after_cr4: u64;
+    core::arch::asm!("mov {:r}, cr0", out(reg) after_cr0,
+                     options(nomem, nostack, preserves_flags));
+    core::arch::asm!("mov {:r}, cr4", out(reg) after_cr4,
+                     options(nomem, nostack, preserves_flags));
+    println!("[sse] after:  cr0={:#x} cr4={:#x}", after_cr0, after_cr4);
+}
+
+// ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
 
 fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
+    // Must precede any code path that could reach JIT-compiled float ops.
+    unsafe { enable_sse() };
+
     fs::init();
     drivers::serial::init();
     interrupts::init();

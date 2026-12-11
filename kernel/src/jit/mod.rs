@@ -53,7 +53,7 @@ pub mod compile;
 // body.  JIT code indexes this table at runtime for JIT→JIT calls, so recursion
 // and forward calls work; compilation finishes inside `spawn`, so every
 // compiled callee's slot is filled before any task can run it.
-pub const JIT_TABLE_SIZE: usize = 512; // must equal MAX_FUNCS
+pub const JIT_TABLE_SIZE: usize = 1024; // must equal MAX_FUNCS
 pub static mut JIT_FN_TABLE: [usize; JIT_TABLE_SIZE] = [0usize; JIT_TABLE_SIZE];
 
 // JIT_HOST_FN_TABLE: absolute-function-index → host fn pointer (as usize, 0 = not host).

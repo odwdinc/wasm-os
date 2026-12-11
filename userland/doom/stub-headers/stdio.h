@@ -30,17 +30,14 @@ static inline int fprintf(FILE* stream, const char* format, ...) {
     (void)format;
     return 0; 
 }
-static inline int sprintf(char* str, const char* format, ...) { 
-    (void)str;
-    (void)format;
-    return 0; 
-}
-static inline int snprintf(char* str, size_t size, const char* format, ...) { 
-    (void)str;
-    (void)size;
-    (void)format;
-    return 0; 
-}
+// sprintf / snprintf are NOT no-op stubs.  DOOM builds real strings with them
+// (demo names, savegame names, "$HOME/.doomrc", the default-WAD paths), so a
+// stub that writes nothing leaves the destination holding uninitialised stack
+// or zone memory — which then reaches W_AddFile as a garbage filename and trips
+// ExtractFileBase's ">8 chars" I_Error.  Implemented in i_wasm.c over the same
+// wasm_vsnprintf the I_Error path uses.
+int sprintf(char* str, const char* format, ...);
+int snprintf(char* str, size_t size, const char* format, ...);
 static inline FILE* fopen(const char* filename, const char* mode) { 
     (void)filename;
     (void)mode;
@@ -100,5 +97,10 @@ static inline int sscanf(const char* str, const char* format, ...) {
     (void)format;
     return 0;
 }
+
+// d_main.c calls setbuf(stdout, NULL).  Declared here so the call site sees the
+// same void-returning prototype as i_wasm.c's definition; an implicit
+// `int setbuf()` inference made clang emit a trapping signature_mismatch stub.
+void setbuf(FILE *stream, char *buf);
 
 #endif

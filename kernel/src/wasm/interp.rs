@@ -49,7 +49,18 @@ const NONE_JIT: Option<JitFn> = None;
 // ── Capacity limits ───────────────────────────────────────────────────────────
 
 /// Maximum number of functions (imports + defined) in a module.
-pub const MAX_FUNCS:      usize = 512;
+///
+/// 1024 (was 512): the DOOM port (`userland/doom`) needs 627 of them when built
+/// at `-O0` — 10 host imports + 617 defined — because every translation unit
+/// keeps its own private copy of the C stdlib stubs (`printf`/`memset`/`strcpy`/…)
+/// and nothing is inlined away.  Its build.rs now runs `-O2`, which inlines those
+/// stubs and brings the module down to 458 (448 defined + 10 imports), i.e. under
+/// the old 512 — but the headroom is kept, because `TooManyFuncs` is a hard
+/// load-time rejection and an unoptimised rebuild of DOOM should not hit it.
+/// Same class of limit as the JIT capacity raises for gb-wasm (AGENTS.md
+/// § JIT notes): a module that needs more than the table holds is rejected at
+/// load with `TooManyFuncs`.
+pub const MAX_FUNCS:      usize = 1024;
 /// Maximum number of type-section entries (function signatures).
 pub const MAX_TYPES:      usize = 128;
 /// Maximum locals per function frame (parameters + declared locals).

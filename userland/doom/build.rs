@@ -1,10 +1,25 @@
 fn main() {
     println!("cargo:warning=🎮 BUILD.RS IS RUNNING - Compiling DOOM C code!");
-    
+
+    // Without these, cargo never re-runs this script when a .c/.h changes, so
+    // edits to doom-src/ silently produce a stale libdoom.a.
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=doom-src");
+    println!("cargo:rerun-if-changed=stub-headers");
+
     let mut build = cc::Build::new();
     build
         .target("wasm32-unknown-unknown")
-        .opt_level(0)  // Disable optimizations to prevent dead code elimination
+        // -O2, NOT -O0.  At -O0 clang gives every C variable and every SSA
+        // value its own stack slot, so DOOM's functions declare up to 1089
+        // locals (the kernel JIT's MAX_LOCALS is 128) and 212 of 617 functions
+        // were rejected as `too_many_locals` — each leaving an empty
+        // JIT_FN_TABLE slot that `emit_jit_call` calls straight through to 0.
+        // -O0 also keeps one private copy of every static-inline stdlib stub
+        // per translation unit, inflating the function count past MAX_FUNCS.
+        // Optimising inlines those stubs, register-allocates the locals, and
+        // makes the software renderer fast enough to be worth watching.
+        .opt_level(2)
         // Language compatibility
         .flag("-std=gnu89")
         .flag("-Wno-implicit-int")
