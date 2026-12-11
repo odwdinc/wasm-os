@@ -303,6 +303,35 @@ impl VgaBuffer {
         }
     }
 
+    /// Present only the `(x, y, w, h)` rect of the render target over the
+    /// physical framebuffer, clipped to the screen.  The display memory is slow
+    /// to write, so a full-frame present on every damage redraw is far more
+    /// expensive than the redraw itself; copying just the changed bounding box
+    /// keeps the present proportional to what actually moved.
+    pub fn present_area(&mut self, x: i32, y: i32, w: i32, h: i32) {
+        if self.buf == self.front || w <= 0 || h <= 0 {
+            return;
+        }
+        let sx = x.max(0);
+        let sy = y.max(0);
+        let ex = (x + w).min(self.info.width as i32);
+        let ey = (y + h).min(self.info.height as i32);
+        if ex <= sx || ey <= sy {
+            return;
+        }
+        let bpp = self.info.bytes_per_pixel;
+        let stride = self.info.stride;
+        let n = (ex - sx) as usize * bpp;
+        // SAFETY: rows are clipped to the screen, so both pointers stay inside
+        // their framebuffer-sized buffers; back != front, so non-overlapping.
+        unsafe {
+            for row in sy..ey {
+                let off = (row as usize * stride + sx as usize) * bpp;
+                core::ptr::copy_nonoverlapping(self.buf.add(off), self.front.add(off), n);
+            }
+        }
+    }
+
     /// Turn double buffering off: the render target goes back to being the
     /// physical framebuffer.  The last presented frame stays on screen.
     pub fn end_double_buffer(&mut self) {
@@ -892,6 +921,14 @@ pub fn begin_double_buffer() -> bool {
 pub fn present() {
     if let Some(w) = lock_or_die("vga::present").as_mut() {
         w.present();
+    }
+}
+
+/// Present only a rect of the rendered frame — called by `fb_present_area`.
+/// See [`VgaBuffer::present_area`].
+pub fn present_area(x: i32, y: i32, w: i32, h: i32) {
+    if let Some(vb) = lock_or_die("vga::present_area").as_mut() {
+        vb.present_area(x, y, w, h);
     }
 }
 

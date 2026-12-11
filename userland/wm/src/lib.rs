@@ -33,6 +33,9 @@ extern "C" {
     // Present the frame: a no-op single-buffered, a one-shot back->front copy
     // while the kernel double buffers the display for the GUI owner.
     fn fb_present();
+    // Present only a rect — the damage path's cheap partial present (a full
+    // frame copy per damage outweighs the redraw itself).
+    fn fb_present_area(x: i32, y: i32, w: i32, h: i32);
     fn fb_rect(x: i32, y: i32, w: i32, h: i32, rgb: i32);
     fn fb_text(x: i32, y: i32, ptr: i32, len: i32, fg: i32, bg: i32, scale: i32);
     fn fb_pixel(x: i32, y: i32) -> i32;
@@ -1709,6 +1712,9 @@ pub extern "C" fn main() {
         if !state.dirty.is_empty() {
             // Damage redraw: restore each dirty rect's underlying desktop /
             // menu-bar / icon content, then repaint the window layer and cursor.
+            // The bounding box of the dirty set is what actually changed; the
+            // present below copies only that, not the whole frame.
+            let bbox = state.dirty.bounding_box();
             let n = state.dirty.len();
             for i in 0..n {
                 if let Some(r) = state.dirty.get(i) {
@@ -1720,11 +1726,11 @@ pub extern "C" fn main() {
             draw_menu(&state);
             draw_alert(&state);
             draw_cursor(&state.cursor);
-            // Present the composited frame.  The kernel double buffers the
-            // display for the GUI owner, so this is a one-shot back->front copy
-            // and the scanout only ever sees whole frames — no partial-damage
-            // flash while the mouse moves or a window resizes.
-            unsafe { fb_present() };
+            // Present the changed region only.  The kernel double buffers the
+            // display for the GUI owner, so this is a back->front copy of the
+            // bbox and the scanout only ever sees whole frames — no partial-
+            // damage flash while the mouse moves or a window resizes.
+            unsafe { fb_present_area(bbox.x, bbox.y, bbox.w, bbox.h) };
         }
 
         unsafe { sleep_ms(0) }; // cooperative yield — the NES frame-loop pattern

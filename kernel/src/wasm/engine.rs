@@ -1198,6 +1198,21 @@ fn host_fb_present(_vstack: &mut [i64], _vsp: &mut usize, _mem: &mut [u8]) -> Re
     Ok(())
 }
 
+/// `fb_present_area(x, y, w, h)` — present only the given rect of the render
+/// target to the display.  Display memory is slow to write, so presenting the
+/// whole frame on every damage redraw costs more than the redraw; this keeps
+/// the present proportional to the region that actually changed.
+fn host_fb_present_area(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
+    if *vsp < 4 { return Err(InterpError::StackUnderflow); }
+    let h = vstack[*vsp - 1] as i32;
+    let w = vstack[*vsp - 2] as i32;
+    let y = vstack[*vsp - 3] as i32;
+    let x = vstack[*vsp - 4] as i32;
+    *vsp -= 4;
+    crate::vga::present_area(x, y, w, h);
+    Ok(())
+}
+
 /// `mouse_state() → i64` — packed PS/2 cursor state (WM epic, Sprint 0):
 /// bits 0–15 = x, bits 16–31 = y (absolute framebuffer pixels, clamped to
 /// the screen), bits 32–34 = button mask (bit0 left, bit1 right, bit2
@@ -2345,6 +2360,7 @@ pub fn init_host_fns() {
 
     register_host("env", "fb_set_pixel", host_fb_set_pixel);
     register_host("env", "fb_present",   host_fb_present);
+    register_host("env", "fb_present_area", host_fb_present_area);
     register_host("env", "fb_blit",      host_fb_blit);
     register_host("env", "fb_blit_us",      host_fb_blit_us);
     register_host("env", "fb_blit_calls",   host_fb_blit_calls);

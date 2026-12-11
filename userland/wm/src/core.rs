@@ -1385,6 +1385,23 @@ impl DirtySet {
             self.len += 1;
         }
     }
+
+    /// Bounding box of every rect in the set — the region a partial present has
+    /// to cover.  Empty set → zero rect.
+    pub fn bounding_box(&self) -> Rect {
+        if self.len == 0 {
+            return Rect::new(0, 0, 0, 0);
+        }
+        let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+        for i in 0..self.len {
+            let r = self.rects[i];
+            x0 = x0.min(r.x);
+            y0 = y0.min(r.y);
+            x1 = x1.max(r.right());
+            y1 = y1.max(r.bottom());
+        }
+        Rect::new(x0, y0, x1 - x0, y1 - y0)
+    }
 }
 
 impl Default for DirtySet {
