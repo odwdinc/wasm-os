@@ -1189,8 +1189,12 @@ fn host_fb_set_pixel(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Re
     Ok(())
 }
 
-/// `fb_present()` — present the framebuffer (no-op on this single-buffered display).
+/// `fb_present()` — present the rendered frame to the display.  With the WM
+/// holding GUI mode the framebuffer is double buffered, so this copies the
+/// back buffer over the physical one in one shot; outside GUI mode it is a
+/// no-op (draws go straight to the front buffer).
 fn host_fb_present(_vstack: &mut [i64], _vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
+    crate::vga::present();
     Ok(())
 }
 
@@ -1375,6 +1379,10 @@ fn host_gui_acquire(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Res
         } else {
             GUI_TASK_SLOT = CURRENT_TASK_SLOT;
             crate::vga::set_gui_active(true);
+            // Double buffer the display for the GUI owner: its draws land in the
+            // back buffer and `fb_present` copies the frame over in one shot, so
+            // the scanout never sees a partial (damage-only) repaint.
+            crate::vga::begin_double_buffer();
             0i64
         }
     };
@@ -1392,6 +1400,9 @@ fn host_gui_release(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Res
         if GUI_TASK_SLOT != usize::MAX && GUI_TASK_SLOT == CURRENT_TASK_SLOT {
             GUI_TASK_SLOT = usize::MAX;
             crate::vga::set_gui_active(false);
+            // Back to single-buffered (draws go straight to the front) before
+            // the wipe below, so the shell's terminal draws are visible.
+            crate::vga::end_double_buffer();
             // Hand the screen back to the shell: wipe the WM frame so the
             // prompt redraws on a clean terminal instead of ghost pixels.
             crate::vga::clear_screen();
@@ -2751,6 +2762,9 @@ pub fn destroy(handle: usize) {
         if GUI_TASK_SLOT == handle {
             GUI_TASK_SLOT = usize::MAX;
             crate::vga::set_gui_active(false);
+            // Back to single-buffered (draws go straight to the front) before
+            // the wipe below, so the shell's terminal draws are visible.
+            crate::vga::end_double_buffer();
             // Hand the screen back to the shell: wipe the WM frame so the
             // prompt redraws on a clean terminal instead of ghost pixels.
             crate::vga::clear_screen();

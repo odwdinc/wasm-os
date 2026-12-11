@@ -240,7 +240,13 @@ static FONT: [[u8; 8]; 95] = [
 
 /// Direct-write framebuffer text renderer with cursor tracking and scrolling.
 pub struct VgaBuffer {
+    /// Render target: the physical framebuffer normally, or the back buffer
+    /// while double buffering is on (see [`VgaBuffer::begin_double_buffer`]).
+    /// Every draw path (fills, text, `blit_rgb32`, `blit_scaled_nearest`)
+    /// writes through this pointer, so swapping it redirects the whole frame.
     buf: *mut u8,
+    /// The physical framebuffer the display scans out (always).
+    front: *mut u8,
     buf_len: usize,
     info: FrameBufferInfo,
     col: usize,       // current character column
@@ -260,6 +266,7 @@ impl VgaBuffer {
     pub fn new(buf: &mut [u8], info: FrameBufferInfo) -> Self {
         VgaBuffer {
             buf: buf.as_mut_ptr(),
+            front: buf.as_mut_ptr(),
             buf_len: buf.len(),
             info,
             col: 0,
@@ -269,6 +276,37 @@ impl VgaBuffer {
             fg: Color::BRIGHT_WHITE,
             bg: Color::BLACK,
         }
+    }
+
+    /// Turn double buffering on: draws now land in `back` while the physical
+    /// framebuffer (`front`) stays frozen at the last [`present`](Self::present)ed
+    /// frame, so the scanout never observes a partial redraw.  Returns false
+    /// (and stays single-buffered) if `back` is null, too small, or already on.
+    pub fn begin_double_buffer(&mut self, back: *mut u8) -> bool {
+        if back.is_null() || self.buf != self.front {
+            return false;
+        }
+        self.buf = back;
+        true
+    }
+
+    /// Copy the render target over the physical framebuffer — the present.
+    /// A no-op when not double buffering (render target == front).
+    pub fn present(&mut self) {
+        if self.buf == self.front {
+            return;
+        }
+        // SAFETY: `buf` (the back buffer) and `front` are distinct live
+        // framebuffer-sized buffers, so the copy is non-overlapping.
+        unsafe {
+            core::ptr::copy_nonoverlapping(self.buf, self.front, self.buf_len);
+        }
+    }
+
+    /// Turn double buffering off: the render target goes back to being the
+    /// physical framebuffer.  The last presented frame stays on screen.
+    pub fn end_double_buffer(&mut self) {
+        self.buf = self.front;
     }
 
     fn cols(&self) -> usize {
@@ -831,6 +869,37 @@ pub fn dims() -> (i32, i32) {
         (w.info.width as i32, w.info.height as i32)
     } else {
         (0, 0)
+    }
+}
+
+/// Back buffer for double-buffered GUI rendering.  Sized for up to
+/// 1920×1080 at 4 bpp; a framebuffer larger than this simply stays
+/// single-buffered ([`begin_double_buffer`] returns false for it).
+static mut BACK_BUF: [u8; 1920 * 1080 * 4] = [0; 1920 * 1080 * 4];
+
+/// Enable double buffering for GUI rendering — called by `gui_acquire` when a
+/// task takes exclusive screen ownership.  See [`VgaBuffer::begin_double_buffer`].
+pub fn begin_double_buffer() -> bool {
+    let mut w = lock_or_die("vga::begin_double_buffer");
+    match w.as_mut() {
+        Some(b) => b.begin_double_buffer(core::ptr::addr_of_mut!(BACK_BUF) as *mut u8),
+        None => false,
+    }
+}
+
+/// Present the rendered frame to the physical framebuffer — called by
+/// `fb_present`.  A no-op when not double buffering.
+pub fn present() {
+    if let Some(w) = lock_or_die("vga::present").as_mut() {
+        w.present();
+    }
+}
+
+/// Disable double buffering — called by `gui_release`.  The render target
+/// reverts to the physical framebuffer; the last presented frame stays up.
+pub fn end_double_buffer() {
+    if let Some(w) = lock_or_die("vga::end_double_buffer").as_mut() {
+        w.end_double_buffer();
     }
 }
 

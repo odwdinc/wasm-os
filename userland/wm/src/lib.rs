@@ -30,6 +30,9 @@ extern "C" {
     fn gui_acquire() -> i32;
     fn mouse_state() -> i64;
     fn fb_dims() -> i64;
+    // Present the frame: a no-op single-buffered, a one-shot back->front copy
+    // while the kernel double buffers the display for the GUI owner.
+    fn fb_present();
     fn fb_rect(x: i32, y: i32, w: i32, h: i32, rgb: i32);
     fn fb_text(x: i32, y: i32, ptr: i32, len: i32, fg: i32, bg: i32, scale: i32);
     fn fb_pixel(x: i32, y: i32) -> i32;
@@ -1603,6 +1606,9 @@ pub extern "C" fn main() {
     state.layout(mode);
     discover_icons(&mut state); // DE epic: one icon per `.wasm` app on disk
     paint_all(&mut state);
+    // Present the opening frame: draws went to the back buffer (GUI mode), so
+    // without this the desktop would not appear until the first damage redraw.
+    unsafe { fb_present() };
 
     // Damage-only redraw: GUI mode already protects the framebuffer from the
     // kernel's text path, so idle frames cost nothing and the screen never
@@ -1714,6 +1720,11 @@ pub extern "C" fn main() {
             draw_menu(&state);
             draw_alert(&state);
             draw_cursor(&state.cursor);
+            // Present the composited frame.  The kernel double buffers the
+            // display for the GUI owner, so this is a one-shot back->front copy
+            // and the scanout only ever sees whole frames — no partial-damage
+            // flash while the mouse moves or a window resizes.
+            unsafe { fb_present() };
         }
 
         unsafe { sleep_ms(0) }; // cooperative yield — the NES frame-loop pattern
