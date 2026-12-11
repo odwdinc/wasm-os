@@ -131,12 +131,19 @@ unregressed. All 191 host-side tests pass. Kernel warning count unchanged (49).
    has it (the f32 `roundss` arms work); TCG's base CPU does not. Recorded as
    an unchecked CPU-capability assumption, not a JIT bug; the CPUID check +
    fallback (or a loud reject) is left open. See `AGENTS.md` § JIT notes.
-2. **Host-call errors return 0 silently.** `emit_host_call_check` maps
-   `JIT_HOST_STATUS == 2` — which covers *both* `InterpError::Exited` and any
-   other host error — to "set `JIT_YIELDED`, return 0". So a failing host call
-   is indistinguishable from a 0 result, the same bug class. Not fixed in
-   Sprint 1 because it touches the yield/exit protocol that every working module
-   depends on; it deserves its own change with its own verification.
+2. **Host-call errors return 0 silently — fixed 2026-12-11.** `emit_host_call_check`
+   mapped `JIT_HOST_STATUS == 2` — which covered *both* `InterpError::Exited` and
+   any other host error — to "set `JIT_YIELDED`, return 0", so a failing host call
+   was indistinguishable from one that returned 0. Both host trampolines
+   (`jit_call_host`, and the host path of `jit_call_indirect_dispatch`) now call
+   `trap_fiber(e)` for a non-`Exited`/non-`Yielded` error, the Rust-side half of
+   Sprint 1's trap stub, so the shell prints the interpreter's own message.
+   `Exited` keeps its existing unwind-and-record path untouched. **This is
+   defensive hardening, not a live-bug fix:** every `Err` a host fn returns today
+   is a `StackUnderflow`/`StackOverflow`, which valid wasm under correct JIT stack
+   bookkeeping cannot produce, so no fixture triggers it. Verified unregressed:
+   `de_probe` PASS (incl. `exitcode = 3`), `counter` paced, `trap_uncompiled`
+   traps, gb 249/249.
 3. **`JIT_REJECT_OPS` is never reset between modules — fixed 2026-12-11.** The
    `[jit] reject stats:` line after a later compile used to report *stale*
    counts from earlier ones (observed: NES and gb both reporting `0xFC(2)` left

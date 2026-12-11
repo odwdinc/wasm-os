@@ -162,10 +162,13 @@ pub unsafe extern "C" fn jit_call_host(fn_ptr: usize, mem_ptr: *mut u8, mem_len:
             JIT_HOST_STATUS = 2;
             0
         }
-        Err(_) => {
-            JIT_HOST_STATUS = 2;
-            0
-        }
+        // A real host error must not look like `Exited`.  Both used to set
+        // `JIT_HOST_STATUS = 2`, which `emit_host_call_check` answers with a
+        // fabricated 0 and an unwound stack — so a failing host call was
+        // indistinguishable from a successful one returning 0 (E1 finding
+        // #2).  Trap with the interpreter's own error instead, the same way
+        // the uncompiled-slot path traps for `call_indirect` below.
+        Err(e) => crate::wasm::engine::trap_fiber(e),
     }
 }
 
@@ -287,11 +290,9 @@ pub unsafe extern "C" fn jit_call_indirect_dispatch(
                 JIT_YIELDED     = true;
                 0
             }
-            Err(_) => {
-                JIT_HOST_STATUS = 2;
-                JIT_YIELDED     = true;
-                0
-            }
+            // Same as `jit_call_host`: trap with the real error rather than
+            // setting `JIT_YIELDED` and fabricating a 0 (E1 finding #2).
+            Err(e) => crate::wasm::engine::trap_fiber(e),
         }
     } else {
         // The target is in the WASM table but was never compiled and is not a
