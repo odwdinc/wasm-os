@@ -97,26 +97,30 @@ pub fn feed(sc: u8) {
             0x9D      => { CTRL.store(false, Ordering::Relaxed); return; }
             _ => {}
         }
-        if sc & 0x80 != 0 { return; } // key-release
-
         let shift = SHIFT.load(Ordering::Relaxed);
         let ctrl  = CTRL.load(Ordering::Relaxed);
+
+        if sc & 0x80 != 0 {
+            // Key-release: the shell queues never see it (unchanged), but the
+            // E2 gamepad layer clears held bits from it — the break code
+            // decodes through the same table as the make code, so press and
+            // release always map to the same button.  The hook's return value
+            // is ignored: a release is consumed either way.
+            if let Some(hook) = ROUTE_KEY_HOOK {
+                let key = decode_key(sc & 0x7F, shift);
+                if !matches!(key, Key::CtrlC | Key::Unknown) {
+                    let mods = (shift as u16) | ((ctrl as u16) << 1) | KEY_RELEASE;
+                    if let Some((a, b)) = key_to_event(key, mods) {
+                        hook(a, b);
+                    }
+                }
+            }
+            return;
+        }
+
         let key = match sc {
-            0x0E => Key::Backspace,
-            0x1C => Key::Enter,
             0x2E if ctrl => Key::CtrlC,
-            0x4B => Key::ArrowLeft,
-            0x4D => Key::ArrowRight,
-            0x48 => Key::ArrowUp,
-            0x50 => Key::ArrowDown,
-            0x53 => Key::Delete,
-            0x47 => Key::Home,
-            0x4F => Key::End,
-            0x0F => Key::Tab,
-            _ => match scancode_to_char(sc, shift) {
-                Some(c) => Key::Char(c),
-                None    => Key::Unknown,
-            },
+            _ => decode_key(sc, shift),
         };
 
         // DE epic (Sprint 0): keyboard focus routing.  When the WM has set a
@@ -145,6 +149,37 @@ pub fn feed(sc: u8) {
             KEY_Q[(KEY_QHEAD + KEY_QLEN) % KBD_QUEUE_CAP] = key;
             KEY_QLEN += 1;
         }
+    }
+}
+
+/// Marker bit in the modifier field of a *release* event offered to the
+/// routing hook (E2 epic, Sprint 0): the gamepad layer clears the held
+/// button bit from it.  Mirrors `wasm::input::MOD_RELEASE` and
+/// `wasm::gamepad::REL_MASK` (asserted equal by
+/// `wasm-test/tests/keyboard_routing.rs`).  Releases never reach the shell
+/// queues (the driver returns before enqueueing either way).
+pub const KEY_RELEASE: u16 = 0x8000;
+
+/// Decode a set-1 make or break scancode (the caller masks the release bit
+/// off a break code) to a [`Key`].  Shared by [`feed`]'s make and release
+/// paths so a press and its release always decode identically — the E2
+/// gamepad layer relies on that symmetry to clear held bits.
+fn decode_key(sc: u8, shift: bool) -> Key {
+    match sc {
+        0x0E => Key::Backspace,
+        0x1C => Key::Enter,
+        0x4B => Key::ArrowLeft,
+        0x4D => Key::ArrowRight,
+        0x48 => Key::ArrowUp,
+        0x50 => Key::ArrowDown,
+        0x53 => Key::Delete,
+        0x47 => Key::Home,
+        0x4F => Key::End,
+        0x0F => Key::Tab,
+        _ => match scancode_to_char(sc, shift) {
+            Some(c) => Key::Char(c),
+            None    => Key::Unknown,
+        },
     }
 }
 

@@ -29,7 +29,7 @@ use super::loader::{load, find_export, read_memory_min_pages, for_each_func_impo
 use super::interp::{Interpreter, InterpError, HostFn, MAX_FUNCS, MAX_TYPES, MAX_TABLE,
                     STACK_DEPTH, read_i32_leb128};
 use super::ipc;
-use super::{console, input, surface};
+use super::{console, gamepad, input, surface};
 use alloc::vec::Vec;
 
 // ── Per-task fiber stacks (cooperative coroutine switching) ───────────────────
@@ -923,6 +923,13 @@ fn host_read_char(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Resul
     crate::drivers::mouse::pump();
 
     let code: i32 = if let Some(k) = try_sc() {
+        // E2 epic (Sprint 0): the raw-scancode input path also feeds the
+        // global gamepad state — a synchronous-`run` app that polls
+        // `read_char` per frame drives the gamepad API without any focus
+        // routing.  (The focused path updates the state through the routing
+        // hook instead; a focused task's `read_char` never sees a routed
+        // key, so the two paths cannot double-update.)
+        gamepad::press_scancode(k);
         k.into()
     } else {
         0
@@ -2190,6 +2197,13 @@ fn host_input_focus(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Res
 /// move with x/y in a/b, kind 3 = button with mask in a and 1/0
 /// press/release in b).  0 on success, -1 invalid or dead handle (a no-op —
 /// the WM closes the window instead), -2 queue full (event dropped).
+///
+/// E2 epic (Sprint 0): kind 4 ([`input::EV_GAMEPAD`]) injects controller
+/// input into the *global* gamepad state instead — `a` = a single button
+/// bit (`gamepad::BTN_*`), `b` = 1 press / 0 release.  The handle is still
+/// validated for liveness (the ABI is uniform), but the state is not
+/// per-task; an argument that is not a single button bit is -3.  Gamepad
+/// events are state, never queued.
 fn host_input_push(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
     if *vsp < 4 { return Err(InterpError::StackUnderflow); }
     let b = vstack[*vsp - 1] as u16;
@@ -2199,6 +2213,14 @@ fn host_input_push(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Resu
     *vsp -= 4;
     if handle >= MAX_INSTANCES || !crate::wasm::task::is_task_slot(handle) {
         return push_result(vstack, vsp, -1);
+    }
+    if kind == input::EV_GAMEPAD {
+        // A single button bit: 1..=0x80 with exactly one bit set.
+        if a == 0 || a > 0x80 || (a & (a - 1)) != 0 {
+            return push_result(vstack, vsp, -3);
+        }
+        gamepad::inject(a as u8, b != 0);
+        return push_result(vstack, vsp, 0);
     }
     let ok = input::push(handle, input::Event { kind, a, b });
     push_result(vstack, vsp, if ok { 0 } else { -2 })
@@ -2213,6 +2235,63 @@ fn host_input_next(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Resu
     let cur = unsafe { CURRENT_TASK_SLOT };
     let packed = input::pop(cur).map(|ev| ev.pack()).unwrap_or(0);
     push_result(vstack, vsp, packed)
+}
+
+/// The keyboard routing hook (DE epic, installed by `init_host_fns`): route
+/// the decoded key through the DE focus queues **and** update the global
+/// gamepad state (E2 epic, Sprint 0).  `input::route_key` returns `true`
+/// when a focus consumed the event; a release (`MOD_RELEASE` in `b`) is
+/// never queued and only clears the held button bit.  A press updates the
+/// gamepad only when focused — with no focus the shell keeps everything
+/// (the synchronous-`run` path feeds the state from `read_char` instead).
+fn route_key_hook(a: u16, b: u16) -> bool {
+    let consumed = input::route_key(a, b);
+    gamepad::apply_key(a, b, consumed);
+    consumed
+}
+
+// ── E2 epic (Sprint 0): gamepad host API ──────────────────────────────────────
+//
+// The controller-state layer (`wasm::gamepad`) exposed to apps: one global
+// bitmask in the `stdctl` layout, fed by the keyboard routing hook, by
+// `read_char`'s raw-scancode path, and by `EV_GAMEPAD` injection.  Emulator
+// and game code consumes these fns instead of raw keys — the epic's design
+// principle.
+
+/// `gamepad_state() → i32` — the held controller-button bitmask: `stdctl`-
+/// shaped bits (A = 1<<0 … RIGHT = 1<<7, NULL = 0).  Pumps the i8042 like
+/// `read_char` so a polling task sees keys at full immediacy under the
+/// synchronous `run` path (the scheduler pumps it under `task-run` anyway).
+fn host_gamepad_state(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
+    if *vsp >= STACK_DEPTH { return Err(InterpError::StackOverflow); }
+    crate::drivers::mouse::pump();
+    push_result(vstack, vsp, gamepad::state() as i64)
+}
+
+/// `gamepad_held(bit) → i32` — 1 if the given single button bit
+/// (`gamepad::BTN_*`, 1<<n) is held, else 0; -1 when the argument is not a
+/// single button bit (fail loud, the E1 philosophy — a typo'd constant
+/// must not silently read as "not held").
+fn host_gamepad_held(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
+    if *vsp < 1 { return Err(InterpError::StackUnderflow); }
+    let bit = vstack[*vsp - 1];
+    *vsp -= 1;
+    if bit < 1 || bit > 0x80 || (bit & (bit - 1)) != 0 {
+        return push_result(vstack, vsp, -1);
+    }
+    // Pump like `gamepad_state` — an app may poll per-button without the
+    // bitmask read.
+    crate::drivers::mouse::pump();
+    push_result(vstack, vsp, if gamepad::held(bit as u8) { 1 } else { 0 })
+}
+
+/// `gamepad_present() → i32` — the connected-button mask: which buttons the
+/// current source supports (0 = no controller connected).  The keyboard
+/// source maps all 8 (`gamepad::BTN_ALL`); a future USB/Bluetooth gamepad
+/// sets its own button set.
+fn host_gamepad_present(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
+    if *vsp >= STACK_DEPTH { return Err(InterpError::StackOverflow); }
+    push_result(vstack, vsp, gamepad::present() as i64)
 }
 
 /// Push an i64 result (DE host fns are all result-returning).
@@ -2269,8 +2348,9 @@ pub fn init_host_fns() {
 
     // DE epic (Sprint 0): install the keyboard focus-routing hook so decoded
     // keys reach the focused task's input queue (driver stays pure — the
-    // hook is `None` in host-side test builds).
-    crate::drivers::keyboard::set_route_hook(Some(input::route_key));
+    // hook is `None` in host-side test builds).  E2 epic (Sprint 0): the
+    // hook also updates the global gamepad state (see `route_key_hook`).
+    crate::drivers::keyboard::set_route_hook(Some(route_key_hook));
 
     // DE epic (Sprint 0): task lifecycle, disk enumeration, console
     // capture, input routing — registry 54 → 63 of 96.
@@ -2288,6 +2368,11 @@ pub fn init_host_fns() {
     register_host("env", "input_focus",  host_input_focus);
     register_host("env", "input_push",   host_input_push);
     register_host("env", "input_next",   host_input_next);
+
+    // E2 epic (Sprint 0): gamepad host API — registry 67 → 70 of 96.
+    register_host("env", "gamepad_state",   host_gamepad_state);
+    register_host("env", "gamepad_held",    host_gamepad_held);
+    register_host("env", "gamepad_present", host_gamepad_present);
 
     register_host("net", "listen",      host_net_listen);
     register_host("net", "connect",     host_net_connect);

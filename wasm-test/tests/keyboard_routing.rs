@@ -53,6 +53,30 @@ fn keycode_constants_agree_across_files() {
     assert_eq!(keyboard::KEY_RIGHT,    input::KEY_RIGHT);
     assert_eq!(keyboard::KEY_HOME,     input::KEY_HOME);
     assert_eq!(keyboard::KEY_END,      input::KEY_END);
+    // E2 epic (Sprint 0): the release marker — driver producer, input-ABI
+    // filter (and `wasm/gamepad.rs`'s `REL_MASK`, asserted in tests/gamepad.rs).
+    assert_eq!(keyboard::KEY_RELEASE, input::MOD_RELEASE);
+}
+
+#[test]
+#[serial]
+fn releases_are_never_routed_to_a_task() {
+    reset();
+    set_focus(FOCUSED);
+    set_route_hook(Some(route_key));
+
+    // Enter make, then its break code: the make is queued, the release is
+    // consumed (route_key filters MOD_RELEASE) and never queued — the E2
+    // gamepad layer owns held-state; the DE queue ABI has no releases.
+    feed(0x1C);
+    feed(0x9C);
+    let e = pop(FOCUSED).expect("enter make routed");
+    assert_eq!(e.a, input::KEY_ENTER);
+    assert_eq!(pop(FOCUSED), None, "the release must not be queued");
+    // Shell queues saw nothing either (releases return early in `feed`).
+    assert!(try_next_key().is_none());
+    assert!(try_sc().is_none());
+    reset();
 }
 
 #[test]

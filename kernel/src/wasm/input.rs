@@ -52,6 +52,14 @@ pub const EV_MOUSE_MOVE: u16 = 2;
 /// `b` = 1 pressed / 0 released.
 #[allow(dead_code)] // WM-side ABI (Sprint 3/4), unused inside the kernel
 pub const EV_MOUSE_BUTTON: u16 = 3;
+/// Gamepad injection (E2 epic, Sprint 0): `env.input_push(handle, 4, bit,
+/// down)` sets/clears a button bit in the *global* gamepad state
+/// (`wasm::gamepad`) — `a` = a single button bit (`gamepad::BTN_*`),
+/// `b` = 1 press / 0 release.  The handle is validated for liveness (the
+/// ABI is uniform) but the state is not per-task: this is the source a
+/// test — and later a USB/Bluetooth gamepad driver — injects controller
+/// input through.  Gamepad events are state, never queued.
+pub const EV_GAMEPAD: u16 = 4;
 
 /// Printable characters use their ASCII code in the key event's `a` field.
 /// Special keys use codes ≥ 0x8000 so they never collide with ASCII.
@@ -85,6 +93,13 @@ pub const KEY_END: u16 = 0x8006;
 pub const MOD_SHIFT: u16 = 1;
 #[allow(dead_code)]
 pub const MOD_CTRL: u16 = 2;
+/// Marker bit in a key event's `b` field marking a key *release* (E2 epic,
+/// Sprint 0): the driver offers releases to the routing hook with this bit
+/// set so the gamepad layer can clear held bits.  Releases are never queued
+/// for tasks (the DE ABI has no release concept) and never reach the shell
+/// queues.  Mirrors `drivers::keyboard::KEY_RELEASE` and
+/// `wasm::gamepad::REL_MASK` (asserted equal host-side).
+pub const MOD_RELEASE: u16 = 0x8000;
 
 /// One queued input event.  `a`/`b` are 16-bit fields (keycode + modifiers,
 /// or window-local coordinates); [`pack`] renders the i64 the app sees.
@@ -218,7 +233,17 @@ impl InputState {
     /// queue still consumes: the key is dropped, exactly like the shell
     /// queues drop overflow.  With no focus set, returns `false` and the
     /// caller enqueues to the shell as before.
+    ///
+    /// A *release* event (`MOD_RELEASE` in `b`, E2 epic Sprint 0) is never
+    /// queued — it returns `true` (consumed) and the gamepad layer clears
+    /// the held bit from it.
     pub fn route_key(&mut self, a: u16, b: u16) -> bool {
+        // E2 epic (Sprint 0): a release event (MOD_RELEASE in the modifier
+        // field) is never queued — the gamepad layer consumes it (via the
+        // engine's hook bridge) to clear the held bit.  Returning `true`
+        // keeps the driver from enqueueing it anywhere (it wouldn't anyway:
+        // releases return early in `feed`).
+        if b & MOD_RELEASE != 0 { return true; }
         if self.focus == usize::MAX { return false; }
         self.push(self.focus, Event { kind: EV_KEY, a, b });
         true

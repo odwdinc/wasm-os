@@ -46,6 +46,8 @@ Two caveats carried over from the source docs and honored here:
 |---|------|----------|-------|-------|--------------------------------|
 | E1 | [JIT & Runtime Correctness Hardening](E1_JIT_Correctness_Agile_plan.md) | **P0** | correctness foundation | 15 | JIT epic, gb-wasm/doom bring-up, DE Sprint 0/5, MVP backlog |
 | E2 | [Input & Playability](E2_Input_Playability_Agile_plan.md) | **P1** | make the apps usable | 9 | WM Sprint 4, DE Sprint 4, NES/GB/DOOM bring-up |
+
+**E2 restructure (2026-12-11):** the plan now opens with **Sprint 0 — Gamepad host API** (a kernel-side controller-state layer + `env.gamepad_*` fns), and every later sprint consumes that API instead of raw keys (`read_char` scancodes, `input_next` key events) — raw keys stay the shell's and console apps' business. Item 2.9 (gamepad host API) is promoted from "inferred" to the sprint-0 deliverable. **Sprint 0 landed 2026-12-11** (`kernel/src/wasm/gamepad.rs` + `env.gamepad_state`/`gamepad_held`/`gamepad_present`, registry 67 → 70); Sprints 1–4 are the remaining work.
 | E3 | [Audio](E3_Audio_Agile_plan.md) | **P1** | a missing sensory dimension | 6 | GB bring-up, WM/DE out-of-scope |
 | E4 | [Window Server & Client SDK](E4_Window_Server_SDK_Agile_plan.md) | **P2** | architectural unification | 8 | WM + DE "the big follow-on epic" |
 | E5 | [Robustness & Known Issues](E5_Robustness_Known_Issues_Agile_plan.md) | **P2** | fix the open anomalies | 10 | WM Sprint 0–3, DE Sprint 0/4, architecture |

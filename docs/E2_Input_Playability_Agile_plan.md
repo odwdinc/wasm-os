@@ -1,6 +1,10 @@
 # Epic E2 — Input & Playability
 
-> **Status:** Proposed (derived from a deferred-work audit, 2026-12-11).
+> **Status:** Proposed (derived from a deferred-work audit, 2026-12-11;
+> restructured 2026-12-11 to add Sprint 0 and lead with the gamepad API).
+> **Sprint 0 (gamepad host API): COMPLETE 2026-12-11** — kernel layer landed,
+> verified under MCP QEMU (probe + live keyboard + NES golden); Sprints 1–4
+> consume the API.
 > **Priority:** **P1 — high user-visible value.**
 > **Consolidates deferred work from:** WM Sprint 4, DE Sprint 4, and the
 > NES / Game Boy / DOOM bring-ups. Source index:
@@ -32,8 +36,32 @@ Concretely:
   the plumbing exists but has never been tested (`AGENTS.md:5`).
 
 This epic turns the video demos into **playable** software. It is mostly
-userland work (the kernel path is proven), with a small amount of new host API
-for gamepad-style input and cursor feedback.
+userland work (the kernel path is proven), plus one new kernel layer: a
+**gamepad state host API** that every app then consumes instead of raw keys —
+the API is the contract, the apps are its clients.
+
+---
+
+## Design principle: the gamepad API is the input contract
+
+The emulators' native input shapes are all controller-shaped: NES `stdctl`
+(button bitmask, `poll() → u8`), the GB joypad (bitmask latched per presented
+frame), DOOM (key events + mouse deltas). Today the only way to feed them is raw
+keys — `read_char`'s scancodes or `input_next`'s event codes — which means every
+app re-derives its own scancode table, and a scancode remap or a second keyboard
+layout would force edits in three userland crates.
+
+Sprint 0 therefore builds the **gamepad host API** first: one kernel-side
+state layer + a small, stable ABI that presents keyboard and (later) any
+gamepad-style source as a **controller bitmask**. After Sprint 0 the rule for
+this epic is strict:
+
+> **Apps consume the gamepad API, never raw keys.** Raw-key input
+> (`read_char`, `input_next` key events) stays the shell's and the console
+> apps' business; emulator and game code talks to the gamepad API only.
+
+The API is designed so a future USB / Bluetooth gamepad is a *second source*
+behind the same ABI, not a rewrite of the clients.
 
 ---
 
@@ -66,57 +94,140 @@ for gamepad-style input and cursor feedback.
 
 ## Proposed scope
 
-### Sprint 1 — NES input (the quickest win)
-- Replace `NoInputPoller` with a poller backed by `env.read_char` /
-  `env.input_next`, mapping PS/2 scancodes to `stdctl` bits (the commented-out
-  mapping at `lib.rs:197` is the starting point).
-- Wire the "NES keyboard mode" so a focused NES window's keyboard drives the
-  controller (item 2.2). Decide the arg/mode convention (this also exercises the
-  **launch-args** gap from E6 — a mode flag needs an arg path).
-- Verify live: drive the NES with the WM-routed keyboard (MCP `key_send` or real
-  PS/2), assert the game responds, and keep the golden frame-12 checksum green on
-  the no-input path.
+### Sprint 0 — Gamepad host API (the kernel layer; prerequisite for everything below)
+
+**Goal:** One kernel-side gamepad state layer + a small stable ABI, so every
+app in this epic consumes the *same* controller-shaped API instead of raw keys.
+
+**Deliverables:**
+- [x] `kernel/src/wasm/gamepad.rs` (new — pure core + `static mut` wrapper, the
+      `input.rs` / `surface.rs` pattern): a controller state — 8 buttons
+      (UP/DOWN/LEFT/RIGHT/A/B/START/SELECT) + a connected mask — plus a
+      **keycode-set-1 → button-bit mapping** table shared by both input paths
+      (the routing hook's decoded codes and `read_char`'s raw scancodes).
+      *Landed 2026-12-11.* Canonical layout = `stdctl` `1<<n` (A=1<<0 …
+      RIGHT=1<<7, NULL 0); canonical keyboard mapping = arrows → D-pad,
+      `a`/`s` → A/B, Enter → START, Tab → SELECT (this supersedes the draft
+      tables in nes-wasm / gb-wasm, which their sprints replace).  Two tables
+      (decoded keycodes for the focused path + releases, raw set-1 make
+      scancodes for the `run` path) kept in sync by a host-side test.
+- [x] Kernel-side key→button routing: the existing `ROUTE_KEY_HOOK`
+      (`drivers/keyboard.rs` → `input::route_key`) also updates the gamepad
+      state on the focused task's behalf — same rule as the keyboard router:
+      Ctrl+C never routed, no focus set = shell keeps everything.
+      *Landed 2026-12-11.*  The driver now decodes break codes through the
+      same table as makes and offers them to the hook with a `MOD_RELEASE`
+      marker (`0x8000`), so press and release always map identically and a
+      held bit can never stick; `input::route_key` never queues a release.
+      The engine's `route_key_hook` is the installed hook (route → apply).
+- [x] Host fns (new `env` entries): `gamepad_state()` → packed button bitmask
+      (`stdctl`-shaped: `1<<n`, NULL 0); `gamepad_held(button) → i32`;
+      `gamepad_present() → i32`. Registry 67 → **70** / 96 capacity.
+      *Landed 2026-12-11.*  `gamepad_held` returns -1 for a non-single-bit
+      argument (fail loud, the E1 philosophy); `gamepad_present` returns the
+      connected mask (0xFF today — the keyboard source maps all 8).  Both
+      `gamepad_state` and `gamepad_held` pump the i8042 (like `read_char`) so
+      a polling app drives input under the synchronous `run` path too.
+- [x] Injected events become a source too: `input_push` gains a gamepad kind
+      (or `gamepad_*` push variants), so a test — and later a USB/Bluetooth
+      gamepad driver — can inject controller input without any keyboard.
+      *Landed 2026-12-11.*  `input::EV_GAMEPAD = 4`: `input_push(handle, 4,
+      bit, down)` sets/clears a bit in the global state (handle validated for
+      liveness, state not per-task); an invalid button bit is -3.  Gamepad
+      events are state, never queued.
+- [x] Test coverage: host-side unit tests (mapping table, state updates,
+      Ctrl+C/never-routed invariants), a `qemu.rs` E2E probe (`gamepad_probe`,
+      the `de_probe` pattern), and a kernel-side golden check that the
+      no-input path (`state == 0`) is untouched.
+      *Landed 2026-12-11.*  `wasm-test/tests/gamepad.rs` (9 tests: mirrored
+      constants, both mapping tables + their agreement, state semantics, the
+      driver→hook→bridge composition, the release-never-queued filter);
+      `keyboard_routing.rs` gained the release-marker agreement + a
+      releases-are-never-routed test.  `userland/test/gamepad_probe.wat` +
+      `qemu_test_gamepad` self-check the host-fn matrix to
+      `GAMEPAD_PROBE PASS` (injection, all 8 buttons, the invalid-arg and
+      dead-handle matrices, injection-never-queues, the normal queue path).
+      `userland/test/gamepad_live.wat` is the live monitor (the gamepad
+      analog of `kbdtest`) used to verify the PS/2 → IRQ → pump → feed →
+      hook → gamepad path with real keys.
+
+**Success:** A probe app can read a controller bitmask; injected events drive
+it; the kernel still boots and the NES golden frame-12 path is unaffected.
+**✓ Verified 2026-12-11 (MCP QEMU, KVM):** `GAMEPAD_PROBE PASS` (all 18
+checks); the live monitor showed every button mapping correctly under real
+PS/2 injection (UP=16, DOWN=32, LEFT=64, RIGHT=128, A=1, B=2, START=8,
+SELECT=4, combined masks 3/192, releases → 0) and Ctrl+C killed the *focused*
+monitor (never-routed invariant); NES golden frame-12 exact
+(`nz=32272 cks=17e70da5`, 156/156, `ops/frame=0`); 202/202 host-side tests
+green.
+
+### Sprint 1 — NES input (the quickest win, on the API)
+
+- [ ] Replace `NoInputPoller` with a poller backed by the **gamepad API** —
+      `stdctl::Joystick::poll()` returns the bitmask from `gamepad_state()`
+      directly (the commented-out `stdctl` mapping at `lib.rs:197` names the
+      exact bits; the keyboard→bits table now lives in the kernel, not in
+      nes-wasm).
+- [ ] Wire the "NES keyboard mode" (item 2.2): arg-driven, with the keyboard
+      driving the same API. Decide the arg/mode convention (this also exercises
+      the **launch-args** gap from E6 — a mode flag needs an arg path).
+- [ ] Verify live: drive the NES with the WM-routed keyboard (MCP `key_send` or
+      real PS/2), assert the game responds; keep the golden frame-12 checksum
+      green on the no-input path.
 
 ### Sprint 2 — DOOM input
-- Uncomment and implement `mod input` in `userland/doom/src`: map the routed
-  keyboard (and optionally mouse) to DOOM's event queue (`I_GetEvent` /
-  `sendevents`).
-- Wire it through the existing `env.input_next` convention (content-local
-  coordinates, per DE Sprint 4).
-- Verify: launch DOOM as a task, focus its window, play; then **verify demo
-  playback** (`G_DeferedPlayDemo`) actually advances past the static pages —
-  capture a screenshot mid-demo to close item 2.4.
-- Note: DOOM needs the gitignored `data/doom1.wad` on the FAT disk
-  (`AGENTS.md:149`) — supply it before testing.
 
-### Sprint 3 — Game Boy joypad
-- Exercise the existing joypad plumbing (item 2.5): route focused keyboard to the
-  GB's `rgy` joypad input and verify a game responds.
-- Add a host-side or QEMU test so the path is covered (it has never been tested).
+- [ ] Re-implement the `mod input` path in `userland/doom/src`: DOOM's shim
+      currently calls `wasm_read_char` in `I_GetEvent`
+      (`doom-src/i_wasm.c:370`) — rewire it to the gamepad API so DOOM's key
+      events come from controller-shaped input, plus mouse deltas for the
+      turn/aim axis (routed mouse events, per DE Sprint 4).
+- [ ] Wire it through `env.input_next` (content-local coordinates, per DE
+      Sprint 4) for mouse; buttons via `gamepad_state`.
+- [ ] Verify: launch DOOM as a task, focus its window, play; then **verify demo
+      playback** (`G_DeferedPlayDemo`) actually advances past the static pages —
+      capture a screenshot mid-demo to close item 2.4.
+- [ ] Note: DOOM needs the gitignored `data/doom1.wad` on the FAT disk
+      (`AGENTS.md:149`) — supply it before testing.
+
+### Sprint 3 — Game Boy joypad (on the API)
+
+- [ ] Exercise the existing joypad plumbing (item 2.5) against the **gamepad
+      API**: replace gb-wasm's `key_bit` scancode table
+      (`userland/gb-wasm/src/lib.rs:97`) with `gamepad_held`/`gamepad_state`
+      reads, keeping the per-frame latch (`HOLD_FRAMES`) and the drain-once-
+      per-frame discipline; verify a game responds.
+- [ ] Add a host-side and/or QEMU test so the path is covered (it has never
+      been tested).
 
 ### Sprint 4 — Input ergonomics
-- **Queue fairness (2.7):** add backpressure or priority so a mouse-move flood
-  cannot starve keys (e.g. coalesce mouse moves, or reserve queue capacity for
-  key events).
-- **Cursor shapes (2.6):** a minimal set — resize arrows at window edges, I-beam
-  over text — driven by the WM's existing hit-testing. (Full theming stays in E6.)
-- **Gamepad host API (2.9, optional):** if a gamepad-style input source is wanted,
-  add an `env` host fn; otherwise keyboard mapping is sufficient for the
-  emulators.
+
+- [ ] **Queue fairness (2.7):** add backpressure or priority so a mouse-move
+      flood cannot starve keys (e.g. coalesce mouse moves, or reserve queue
+      capacity for key events). The gamepad API is a second reason to care: a
+      flood must not eat the state the API publishes.
+- [ ] **Cursor shapes (2.6):** a minimal set — resize arrows at window edges,
+      I-beam over text — driven by the WM's existing hit-testing. (Full theming
+      stays in E6.)
+- [ ] **Gamepad source expansion (2.9, optional):** with the API in place, a
+      real USB/Bluetooth gamepad driver becomes a *source* that feeds the same
+      state layer; otherwise keyboard mapping is sufficient for the emulators.
 
 ---
 
 ## Success criteria
 
-1. `nes.wasm` launched as a task responds to the focused window's keyboard
+1. The gamepad API exists (pure core + host fns + tests + probe) and is the
+   **only** input path any emulator or game in this epic consumes.
+2. `nes.wasm` launched as a task responds to the focused window's keyboard
    (D-pad + A/B/Start/Select), with the golden checksum still green on the
    no-input path.
-2. `doom.wasm` is playable from its focused window, and demo playback is observed
+3. `doom.wasm` is playable from its focused window, and demo playback is observed
    advancing (screenshot evidence).
-3. `gb.wasm` joypad input is exercised by at least one test.
-4. A mouse-move flood no longer starves keyboard events in a polling app.
-5. Cursor changes shape over resize edges.
-6. Regression sweep green.
+4. `gb.wasm` joypad input is exercised by at least one test.
+5. A mouse-move flood no longer starves keyboard events in a polling app.
+6. Cursor changes shape over resize edges.
+7. Regression sweep green.
 
 ---
 
@@ -128,6 +239,11 @@ for gamepad-style input and cursor feedback.
 - **Depends on (soft):** the launch-args fix (E6, item 6.x) if a mode flag is
   passed as an arg; otherwise keyboard-mode can be a compile-time or
   `args_get`-free convention.
+- **Risk — API design.** The Sprint-0 ABI must be small and stable *before* the
+  apps consume it; a late bit re-layout (e.g. `stdctl`'s `1<<n` ordering vs the
+  GB's `BIT_*` ordering) would force churn in three userland crates. Pick one
+  canonical layout in Sprint 0 and mirror it (the `input.rs` `#[path]` host-test
+  trick is the guard).
 - **Risk — content-local coordinates.** DE Sprint 4 delivers mouse events in
   content-local pixels, not surface-native; an app that renders a surface must
   map them itself (`de_work.md:451`). DOOM/NES render to their own framebuffers,

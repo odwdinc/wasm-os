@@ -771,3 +771,26 @@ fn qemu_test_de() -> Result<(), Error> {
     harness.expect_literal("> ")?;
     Ok(())
 }
+
+// ── E2 epic Sprint 0: gamepad host API E2E ───────────────────────────────────
+//
+// `gamepad_probe` exercises the gamepad host API from inside a live task:
+// present/state/held queries, `EV_GAMEPAD` injection through `input_push`
+// (press/release, all 8 buttons, the invalid-argument matrix, the dead-handle
+// rejection), and the guarantee that gamepad injection is state — never
+// queued.  Self-checks to `GAMEPAD_PROBE PASS` on serial.
+
+#[test]
+#[serial]
+fn qemu_test_gamepad() -> Result<(), Error> {
+    let mut guard = get_harness()?;
+    let harness = guard.as_mut().unwrap();
+
+    harness.send_line("task-run gamepad_probe.wasm")?;
+    harness.expect_literal("GAMEPAD_PROBE PASS")?;
+    // The probe kills its own child before exiting, so the pool is empty.
+    harness.send_line("tasks")?;
+    harness.expect_literal("(no tasks)")?;
+    harness.expect_literal("> ")?;
+    Ok(())
+}

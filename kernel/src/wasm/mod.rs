@@ -23,3 +23,4 @@ pub mod ipc;
 pub mod console;
 pub mod input;
 pub mod surface;
+pub mod gamepad;
