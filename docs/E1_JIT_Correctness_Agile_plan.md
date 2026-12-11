@@ -1,7 +1,92 @@
 # Epic E1 — JIT & Runtime Correctness Hardening
 
-> **Status:** Proposed (derived from a deferred-work audit, 2026-12-11).
+> **Status:** **Sprint 1 complete** (2026-12-11) — the silent-`return 0` class is
+> closed and verified under KVM. Sprint 2 in progress. Sprints 3–4 not started.
+> Derived from a deferred-work audit, 2026-12-11.
 > **Priority:** **P0 — correctness foundation. Do this first.**
+>
+> **Corrections to the audit below** (found while implementing Sprint 1, all
+> recorded in `AGENTS.md` § *JIT notes*): item 1.5's opcode list is wrong (those
+> bytes are float opcodes, not sub-word `i64` load/store); item 1.8's option (b)
+> is not "the less invasive fix" — the interpreter fallback it refers to does not
+> exist for calls made *from* JIT code; and a guest-crashing `INT_MIN / -1` #DE
+> fault was missing entirely. Two further pre-existing bugs surfaced that the
+> audit did not list at all: a JIT `#UD` on `i32.popcnt`, and host-call errors
+> returning 0 silently (see *New findings* below).
+
+---
+
+## Sprint 1 — DONE (2026-12-11)
+
+**Policy chosen: trap loudly at the call site.** Not the interpreter fallback
+(option b) and not all-or-nothing publication — see the correction above for why
+(b) is a sprint-sized job rather than a guard fix.
+
+What changed:
+
+| File | Change |
+|---|---|
+| `kernel/src/wasm/engine.rs` | `jit_trap_unreachable()` → generalized `jit_trap(code, detail) -> !` with `JIT_TRAP_{UNREACHABLE,DIV_BY_ZERO,MEM_OOB,UNCOMPILED}`; new `trap_fiber(err)` for Rust-side callers that already know the error. Both end the fiber with the matching `InterpError` so `task_step` destroys the task and the shell prints `error: …`. |
+| `kernel/src/wasm/interp.rs` | New `InterpError::UncompiledFunction`. Removed the stray `i64.div_s(MIN, -1)` trap so the interpreter matches the i32 arms and the JIT. `Yielded`'s doc no longer claims indirect-call failures route through it. |
+| `kernel/src/jit/compile.rs` | New `emit_trap()` and `emit_div_rem()`. All 8 divide sites, the OOB guard, `emit_jit_call`'s empty-slot path, and all 4 `jit_call_indirect_dispatch` failure paths now trap. Removed the dead `jit_null_slot_dbg` / `JIT_NULL_SLOT_COUNT` (the trap prints the same line, and the counter could only reach 1 before the fiber died). |
+
+Two latent bugs fixed while in there, neither in the audit:
+
+- **`INT_MIN / -1` raised #DE** — a guest *crash*, not a trap, on `i32.div_s`,
+  `i32.rem_s`, `i64.div_s` and `i64.rem_s`. WASM defines these as wrapping, so
+  `emit_div_rem` computes them directly.
+- **The rel8 branch displacements silently truncated.** The zero-divisor and OOB
+  guards used `jcc rel8` + `patch_byte`; the trap block grew past 127 bytes once
+  it started calling a stub, which would have turned a forward jump into a
+  backward one. Both are rel32 now.
+
+Verified under KVM via the MCP QEMU (`qemu_test_jit_traps`):
+
+| Module | Result |
+|---|---|
+| `trap.wasm` | `error: unreachable executed` (pre-existing case unregressed) |
+| `trap_div.wasm` / `trap_div_i64.wasm` | `error: integer divide by zero` |
+| `trap_oob.wasm` / `trap_oob_store.wasm` | `[jit] trap: memory access out of bounds (ea=0x20000)` + `error: memory access out of bounds` |
+| `trap_uncompiled.wasm` | `[jit] fn abs=0 REJECTED … op=0xFC` → `[jit] trap: call to uncompiled fn abs=0` → `error: call to a function the JIT rejected (uncompiled slot)` |
+| `trap_indirect.wasm` | `table_size=1`, `in_table=true` → `[jit] indirect call: abs=0 not dispatchable` → same `error:` line. Proves `trap_fiber` works from the Rust trampoline, not only from JIT-emitted code. |
+| `div_edge.wasm` | all 8 values exact: `-2147483648`, `0`, `-9223372036854775808`, `0`, `3`, `-1`, `1073741824`, `142857142857` |
+
+No regressions: NES golden frame-12 checksum exact (`nz=32272 cks=17e70da5`),
+156/156 functions, `ops/frame=0`, 19–20 ms/frame; gb-wasm 249/249 rendering
+`POKEMON RED`; `fib 10`→55, `fib 20`→6765; primes/collatz/arith/hello unchanged.
+Kernel warning count unchanged (49).
+
+**Not yet runtime-verified:** items 1.9–1.15 are untouched by design (Sprint 3/4).
+
+---
+
+## New findings (not in the audit)
+
+1. **JIT `#UD` on `i32.popcnt` — pre-existing, guest crash.** Minimal repro:
+   `(func (export "main") (drop (i32.popcnt (i32.const 7))))` →
+   `[EXCEPTION] vec=6 … rip=<inside the JIT code buffer>`,
+   `last interp->jit: fn=0`. Confirmed pre-existing by re-running against a
+   stashed (unmodified) kernel — identical `vec=6` and identical `rip_offset`.
+   The interpreter supports `i32.popcnt`, so this is a JIT/interpreter
+   divergence; nes/gb/doom do not reach it, which is why it survived. The
+   emitted encoding (`F3 0F B8 C0`) looks correct on paper, so the fault is
+   probably elsewhere in the emitted sequence. **Suggests a new Sprint 4 item.**
+2. **Host-call errors return 0 silently.** `emit_host_call_check` maps
+   `JIT_HOST_STATUS == 2` — which covers *both* `InterpError::Exited` and any
+   other host error — to "set `JIT_YIELDED`, return 0". So a failing host call
+   is indistinguishable from a 0 result, the same bug class. Not fixed in
+   Sprint 1 because it touches the yield/exit protocol that every working module
+   depends on; it deserves its own change with its own verification.
+3. **`JIT_REJECT_OPS` is never reset between modules**, so the `[jit] reject
+   stats:` line after a later compile reports *stale* counts from earlier ones
+   (observed: NES and gb both reporting `0xFC(2)` left over from a trap test).
+   Misleading during diagnosis.
+4. **Rejected functions are re-compiled on every pass** of `compile_jit`'s
+   multi-pass loop, so each rejection prints its `REJECTED` line once per pass
+   (observed twice for a single function). Cosmetic, but it inflates the reject
+   counters too.
+
+---
 > **Consolidates deferred work from:** the JIT epic (`JIT_Agile_plan.md`,
 > `jit_work.md`), the gb-wasm / DOOM bring-ups, DE Sprints 0 & 5, and the MVP
 > backlog. Source index: [Deferred_Work_Index.md](Deferred_Work_Index.md).

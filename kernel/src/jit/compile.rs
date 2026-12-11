@@ -203,25 +203,28 @@ pub unsafe extern "C" fn jit_call_indirect_dispatch(
         0
     };
 
+    // Every failure path below **traps**.  They used to set `JIT_YIELDED` and
+    // `return 0`, which made the engine resume the task — re-running the
+    // identical failing call and yielding again, forever.  That is an infinite
+    // loop with no error line, i.e. the "quieter still" half of E1 Sprint 1
+    // item 1.4.  The errors match what the interpreter raises for the same
+    // conditions (`interp.rs`, `OP_CALL_INDIRECT`).
     let tbl_size = JIT_WASM_TABLE_SIZE;
     if table_idx >= tbl_size {
         crate::println!("[jit] indirect call OOB: idx={} >= size={}", table_idx, tbl_size);
-        JIT_YIELDED = true;
-        return 0;
+        crate::wasm::engine::trap_fiber(InterpError::IndirectCallNull);
     }
 
     let table_ptr = &raw const JIT_WASM_TABLE;
     let abs_fn_idx = (*table_ptr)[table_idx as usize];
     if abs_fn_idx == u32::MAX {
         crate::println!("[jit] indirect call to null entry, idx={}", table_idx);
-        JIT_YIELDED = true;
-        return 0;
+        crate::wasm::engine::trap_fiber(InterpError::IndirectCallNull);
     }
     let abs = abs_fn_idx as usize;
     if abs >= crate::jit::JIT_TABLE_SIZE {
         crate::println!("[jit] indirect call: abs_idx={} out of range", abs);
-        JIT_YIELDED = true;
-        return 0;
+        crate::wasm::engine::trap_fiber(InterpError::FuncIndexOutOfRange);
     }
 
     // Runtime signature check — mirrors the interpreter's
@@ -238,8 +241,7 @@ pub unsafe extern "C" fn jit_call_indirect_dispatch(
             table_idx, abs, expected_type, sig
         );
         JIT_REJECT_TYPE_MISMATCH += 1;
-        JIT_YIELDED = true;
-        return 0;
+        crate::wasm::engine::trap_fiber(InterpError::IndirectCallTypeMismatch);
     }
 
     // Try JIT path first.
@@ -292,10 +294,12 @@ pub unsafe extern "C" fn jit_call_indirect_dispatch(
             }
         }
     } else {
+        // The target is in the WASM table but was never compiled and is not a
+        // host import — the indirect twin of `emit_jit_call`'s empty-slot path.
+        // Trap and name it rather than returning 0.  E1 Sprint 1, item 1.4.
         JIT_CI_NO_JIT_COUNT += 1;
         crate::println!("[jit] indirect call: abs={} not dispatchable (jit=0, host=0)", abs);
-        JIT_YIELDED = true;
-        0
+        crate::wasm::engine::trap_fiber(InterpError::UncompiledFunction);
     }
 }
 
@@ -459,31 +463,145 @@ fn jit_yielded_addr() -> u64 {
 fn jit_fn_table_addr() -> u64 {
     addr_of_mut!(crate::jit::JIT_FN_TABLE) as u64
 }
-#[inline(always)]
-fn jit_null_slot_dbg_addr() -> u64 {
-    jit_null_slot_dbg as *const () as usize as u64
+/// Address of the engine's trap stub, called from JIT'd code for every wasm
+/// trap — `unreachable`, integer divide by zero, out-of-bounds memory access,
+/// and a call into a `JIT_FN_TABLE` slot the compiler rejected.
+fn jit_trap_addr() -> u64 {
+    crate::wasm::engine::jit_trap as *const () as usize as u64
 }
 
-/// Address of the engine's trap stub, called from JIT'd code for wasm
-/// `unreachable` (see `OP_UNREACHABLE` and `engine::jit_trap_unreachable`).
-fn jit_trap_unreachable_addr() -> u64 {
-    crate::wasm::engine::jit_trap_unreachable as *const () as usize as u64
+/// Where `engine::jit_trap`'s second argument comes from.
+enum TrapDetail {
+    /// A compile-time immediate (a function index, or 0 for "no payload").
+    Imm(u64),
+    /// The value already in RAX — the out-of-bounds effective address.  Using
+    /// this avoids a redundant move, and more importantly avoids clobbering RAX
+    /// before the stub has read it.
+    Rax,
 }
 
-/// Diagnostic: a direct JIT call resolved `JIT_FN_TABLE[callee_idx]` to NULL,
-/// so the callee was skipped and 0 was returned in its place.  This is
-/// indistinguishable from a callee that legitimately returns 0, so report it
-/// rather than letting it masquerade as a real result.
-#[no_mangle]
-pub extern "C" fn jit_null_slot_dbg(callee_idx: u64) {
-    unsafe { JIT_NULL_SLOT_COUNT += 1; }
-    if unsafe { JIT_NULL_SLOT_COUNT } <= 20 {
-        crate::println!("[jit] NULL SLOT: direct call to uncompiled fn idx={}", callee_idx);
+/// Emit a call to `engine::jit_trap(code, detail)`.
+///
+/// The stub marks the fiber failed and switches back to the engine, so it
+/// never returns to this fiber.  The RSP dance mirrors the original
+/// `OP_UNREACHABLE` stub: the WASM operand stack *is* the x86 stack and is not
+/// guaranteed 16-byte aligned at an arbitrary opcode, so park it in RBX
+/// (callee-saved, restored by the epilogue), align, call, restore.  RBX is
+/// already used this way at every other JIT→Rust call site (`memory.grow`,
+/// `memory.copy`, host calls), so clobbering it here is consistent.
+fn emit_trap(buf: &mut CodeBuf, code: u64, detail: TrapDetail) {
+    buf.emit_mov_rr(Reg::Rbx, Reg::Rsp);   // save WASM stack ptr
+    buf.emit_and_rsp_align16();
+    buf.emit_mov_ri64(Reg::Rdi, code);
+    match detail {
+        TrapDetail::Imm(v) => buf.emit_mov_ri64(Reg::Rsi, v),
+        // RAX holds the payload; move it into the argument register before RAX
+        // is overwritten with the stub address.
+        TrapDetail::Rax    => buf.emit_mov_rr(Reg::Rsi, Reg::Rax),
+    }
+    buf.emit_mov_ri64(Reg::Rax, jit_trap_addr());
+    buf.emit_call_r(Reg::Rax);
+    buf.emit_mov_rr(Reg::Rsp, Reg::Rbx);   // dead; keeps the trampoline shape
+}
+
+/// Emit a complete WASM integer divide or remainder.
+///
+/// On entry the operands are already popped: **divisor in RCX, dividend in
+/// RAX**.  Two things must hold before the hardware divides, and both used to
+/// be "handled" by returning 0 instead:
+///
+///  1. **The divisor is non-zero** → trap `DivisionByZero`, matching the
+///     interpreter.  This guard used to emit `mov rsp, r12; xor rax, rax; ret`
+///     — a silent 0 indistinguishable from a real quotient (E1 Sprint 1).
+///  2. **The signed case is not `INT_MIN / -1`.**  x86 `idiv` raises #DE when
+///     the quotient does not fit the destination, which is exactly
+///     `i32::MIN / -1` and `i64::MIN / -1`.  That is a *fault*, not a trap, so
+///     before this fix those two divisions crashed the guest outright.  WASM
+///     defines them as wrapping rather than trapping (`x / -1 == -x`,
+///     `x % -1 == 0`), so they are computed here.  The interpreter already
+///     agreed for i32 and for the i64 remainder; E1 Sprint 1 removed its stray
+///     `i64.div_s` trap so the two match.
+///
+/// `signed`/`res64` pick the x86 form; `want_rem` selects the remainder (whose
+/// result lands in RDX, and which is always 0 for a `-1` divisor).
+///
+/// The zero-divisor trap block is emitted *inline* between the guard and the
+/// division, skipped by a forward `JNZ` — the same shape the original guard
+/// used, but rel32 instead of rel8.  The rel8 form silently truncated when the
+/// trap block grew past 127 bytes, turning a forward jump into a backward one.
+fn emit_div_rem(buf: &mut CodeBuf, signed: bool, res64: bool, want_rem: bool) {
+    // ── Guard 1: zero divisor ──────────────────────────────────────────────
+    if res64 {
+        buf.emit_test_rr(Reg::Rcx);            // test rcx, rcx
+    } else {
+        buf.emit_u8(0x85); buf.emit_u8(0xC9);  // test ecx, ecx
+    }
+    buf.emit_u8(0x0F); buf.emit_u8(0x85);      // JNZ rel32 → .normal
+    let jnz_patch = buf.emit_rel32_placeholder();
+
+    // .trap: divisor == 0.  Reached by fall-through only; never returns.
+    emit_trap(buf, crate::wasm::engine::JIT_TRAP_DIV_BY_ZERO, TrapDetail::Imm(0));
+    let normal = buf.pos();
+    buf.patch_rel32(jnz_patch, jnz_patch + 4, normal);
+
+    // ── Guard 2 (signed only): divisor == -1 must never reach idiv ─────────
+    let mut minus_one_patch: Option<usize> = None;
+    if signed {
+        if res64 { buf.emit_rex_w(); }
+        buf.emit_u8(0x81); buf.emit_u8(0xF9); // cmp rcx/ecx, imm32
+        buf.emit_u32(0xFFFF_FFFF);            // -1 (imm32 sign-extends to 64)
+        buf.emit_u8(0x0F); buf.emit_u8(0x84); // JZ rel32 → .minus_one
+        let p = buf.emit_rel32_placeholder();
+        minus_one_patch = Some(p);
+    }
+
+    // .normal: the real division.
+    if signed {
+        if res64 { buf.emit_rex_w(); buf.emit_u8(0x99); } // cqo
+        else     { buf.emit_u8(0x99); }                   // cdq
+    } else if res64 {
+        buf.emit_xor_rr(Reg::Rdx, Reg::Rdx);              // xor rdx, rdx
+    } else {
+        buf.emit_u8(0x31); buf.emit_u8(0xD2);             // xor edx, edx
+    }
+    if res64 { buf.emit_rex_w(); }
+    buf.emit_u8(0xF7);
+    buf.emit_u8(if signed { 0xF9 } else { 0xF1 });        // idiv / div  ecx
+    buf.emit_push(if want_rem { Reg::Rdx } else { Reg::Rax });
+    buf.emit_u8(0xE9);                                   // JMP rel32 → .done
+    let jmp_patch = buf.emit_rel32_placeholder();
+
+    // .minus_one: `x / -1 == -x` and `x % -1 == 0` in two's-complement
+    // wrapping — including x == INT_MIN, where `-x` wraps back to INT_MIN,
+    // which is exactly the WASM-defined result.
+    let minus_one = buf.pos();
+    if want_rem {
+        buf.emit_xor_rr(Reg::Rax, Reg::Rax);              // 0
+    } else if res64 {
+        buf.emit_neg(Reg::Rax);                           // neg rax
+    } else {
+        // 32-bit form, mirroring the `idiv ecx` width above.  The upper half of
+        // RAX is left as the dividend had it; every consumer of an i32 result
+        // masks to 32 bits, so this matches the surrounding convention without
+        // pretending to normalise it.  (Normalising i32 results at all is a
+        // separate, pre-existing question — see the E1 notes.)
+        buf.emit_u8(0xF7); buf.emit_u8(0xD8);             // neg eax
+    }
+    buf.emit_push(Reg::Rax);
+
+    let done = buf.pos();
+    buf.patch_rel32(jmp_patch, jmp_patch + 4, done);
+    if let Some(p) = minus_one_patch {
+        buf.patch_rel32(p, p + 4, minus_one);
     }
 }
 
-/// Count of direct JIT calls that hit an empty `JIT_FN_TABLE` slot.
-pub static mut JIT_NULL_SLOT_COUNT: u64 = 0;
+// E1 Sprint 1 removed `jit_null_slot_dbg` and `JIT_NULL_SLOT_COUNT`.  A direct
+// call into an empty `JIT_FN_TABLE` slot no longer prints-and-returns-0; it
+// traps via `emit_trap(JIT_TRAP_UNCOMPILED, idx)`, whose stub prints the same
+// line (`[jit] trap: call to uncompiled fn abs=N`) before ending the task.  A
+// counter could only ever reach 1 before the fiber died, so it carried no
+// information the trap line did not.
 
 /// Diagnostic: opcode byte and body offset of the last instruction
 /// `jit_compile_body` decoded, so a `false` return can be localised.
@@ -529,10 +647,10 @@ pub extern "C" fn jit_trace_ret(fn_idx: u64, rsp: u64, rax: u64) {
     unsafe { JIT_TRACE_COUNT += 1; }
     if unsafe { JIT_TRACE_COUNT } <= JIT_TRACE_LIMIT {
         crate::println!(
-            "[jit-trace] fn={} EXIT  rsp={:#x} rax={:#x} yielded={} exited={} oob={} nullslot={}",
+            "[jit-trace] fn={} EXIT  rsp={:#x} rax={:#x} yielded={} exited={} oob={}",
             fn_idx, rsp, rax,
             unsafe { JIT_YIELDED }, unsafe { JIT_EXITED },
-            unsafe { JIT_OOB_COUNT }, unsafe { JIT_NULL_SLOT_COUNT },
+            unsafe { JIT_OOB_COUNT },
         );
     }
 }
@@ -1054,15 +1172,16 @@ pub fn jit_compile_body(
                 // the task, and the caller ran on in a corrupted state.  Call
                 // the engine's trap stub instead; it never returns.
                 //
+                // E1 Sprint 1: this was the *only* trap converted.  Its three
+                // siblings (zero divisor, out-of-bounds, uncompiled call slot)
+                // kept the silent-`return 0` shape until this sprint; all four
+                // now go through `emit_trap`.
+                //
                 // Parsing still continues past the opcode: code after
                 // `unreachable` is dead, but pending jz/jmp placeholders from
                 // enclosing if/block frames must still be patched at their
                 // `OP_END`.
-                buf.emit_mov_rr(Reg::Rbx, Reg::Rsp); // save WASM stack ptr
-                buf.emit_and_rsp_align16();
-                buf.emit_mov_ri64(Reg::Rax, jit_trap_unreachable_addr());
-                buf.emit_call_r(Reg::Rax);
-                buf.emit_mov_rr(Reg::Rsp, Reg::Rbx); // dead; keeps the trampoline shape
+                emit_trap(buf, crate::wasm::engine::JIT_TRAP_UNREACHABLE, TrapDetail::Imm(0));
             }
 
             opcode::OP_BLOCK => {
@@ -1471,77 +1590,27 @@ pub fn jit_compile_body(
                 buf.emit_push(Reg::Rax);
             }
 
+            // All four i32 divides share `emit_div_rem`: zero divisor traps,
+            // and `i32::MIN / -1` is computed (wrapping) instead of raising #DE.
             opcode::OP_I32_DIV_S => {
                 buf.emit_pop(Reg::Rcx);  // divisor
                 buf.emit_pop(Reg::Rax);  // dividend
-                // Zero-divisor guard: test ecx, ecx; jnz .ok; trap; .ok:
-                buf.emit_u8(0x85); buf.emit_u8(0xC9); // test ecx, ecx
-                buf.emit_u8(0x75); // jnz rel8 (skip trap if nonzero)
-                let skip_pos = buf.pos(); buf.emit_u8(0);
-                let trap_start = buf.pos();
-                buf.emit_mov_rr(Reg::Rsp, Reg::R12);
-                buf.emit_mov_ri32(Reg::Rax, 0);
-                buf.emit_epilogue();
-                let trap_end = buf.pos();
-                buf.patch_byte(skip_pos, (trap_end - trap_start) as u8);
-                // cdq (sign-extend eax into edx:eax)
-                buf.emit_u8(0x99);
-                // idiv ecx
-                buf.emit_u8(0xF7); buf.emit_u8(0xF9);
-                buf.emit_push(Reg::Rax);
+                emit_div_rem(buf, /*signed=*/true,  /*res64=*/false, /*want_rem=*/false);
             }
             opcode::OP_I32_DIV_U => {
                 buf.emit_pop(Reg::Rcx);
                 buf.emit_pop(Reg::Rax);
-                // Zero-divisor guard: test ecx, ecx; jnz .ok; trap; .ok:
-                buf.emit_u8(0x85); buf.emit_u8(0xC9); // test ecx, ecx
-                buf.emit_u8(0x75); // jnz rel8
-                let skip_pos = buf.pos(); buf.emit_u8(0);
-                let trap_start = buf.pos();
-                buf.emit_mov_rr(Reg::Rsp, Reg::R12);
-                buf.emit_mov_ri32(Reg::Rax, 0);
-                buf.emit_epilogue();
-                let trap_end = buf.pos();
-                buf.patch_byte(skip_pos, (trap_end - trap_start) as u8);
-                // xor edx, edx
-                buf.emit_u8(0x31); buf.emit_u8(0xD2);
-                // div ecx
-                buf.emit_u8(0xF7); buf.emit_u8(0xF1);
-                buf.emit_push(Reg::Rax);
+                emit_div_rem(buf, /*signed=*/false, /*res64=*/false, /*want_rem=*/false);
             }
             opcode::OP_I32_REM_S => {
                 buf.emit_pop(Reg::Rcx);
                 buf.emit_pop(Reg::Rax);
-                // Zero-divisor guard: test ecx, ecx; jnz .ok; trap; .ok:
-                buf.emit_u8(0x85); buf.emit_u8(0xC9); // test ecx, ecx
-                buf.emit_u8(0x75); // jnz rel8
-                let skip_pos = buf.pos(); buf.emit_u8(0);
-                let trap_start = buf.pos();
-                buf.emit_mov_rr(Reg::Rsp, Reg::R12);
-                buf.emit_mov_ri32(Reg::Rax, 0);
-                buf.emit_epilogue();
-                let trap_end = buf.pos();
-                buf.patch_byte(skip_pos, (trap_end - trap_start) as u8);
-                buf.emit_u8(0x99); // cdq
-                buf.emit_u8(0xF7); buf.emit_u8(0xF9); // idiv ecx → remainder in edx
-                buf.emit_push(Reg::Rdx);
+                emit_div_rem(buf, /*signed=*/true,  /*res64=*/false, /*want_rem=*/true);
             }
             opcode::OP_I32_REM_U => {
                 buf.emit_pop(Reg::Rcx);
                 buf.emit_pop(Reg::Rax);
-                // Zero-divisor guard: test ecx, ecx; jnz .ok; trap; .ok:
-                buf.emit_u8(0x85); buf.emit_u8(0xC9); // test ecx, ecx
-                buf.emit_u8(0x75); // jnz rel8
-                let skip_pos = buf.pos(); buf.emit_u8(0);
-                let trap_start = buf.pos();
-                buf.emit_mov_rr(Reg::Rsp, Reg::R12);
-                buf.emit_mov_ri32(Reg::Rax, 0);
-                buf.emit_epilogue();
-                let trap_end = buf.pos();
-                buf.patch_byte(skip_pos, (trap_end - trap_start) as u8);
-                buf.emit_u8(0x31); buf.emit_u8(0xD2); // xor edx, edx
-                buf.emit_u8(0xF7); buf.emit_u8(0xF1); // div ecx → remainder in edx
-                buf.emit_push(Reg::Rdx);
+                emit_div_rem(buf, /*signed=*/false, /*res64=*/false, /*want_rem=*/true);
             }
 
             // ── i64 arithmetic ────────────────────────────────────────────────
@@ -1595,69 +1664,24 @@ pub fn jit_compile_body(
                 buf.emit_modrm_rr(Reg::Rax, Reg::Rax); // popcnt rax, rax
                 buf.emit_push(Reg::Rax);
             }
+            // All four i64 divides share `emit_div_rem`.  `i64::MIN / -1` used
+            // to reach a bare `idiv rcx` and raise #DE — a guest crash, not a
+            // trap — because the guard only tested for a zero divisor.
             opcode::OP_I64_DIV_S => {
                 buf.emit_pop(Reg::Rcx); buf.emit_pop(Reg::Rax);
-                // Zero-divisor guard: test rcx, rcx; jnz .ok; trap; .ok:
-                buf.emit_test_rr(Reg::Rcx); // test rcx, rcx (64-bit)
-                buf.emit_u8(0x75); // jnz rel8
-                let skip_pos = buf.pos(); buf.emit_u8(0);
-                let trap_start = buf.pos();
-                buf.emit_mov_rr(Reg::Rsp, Reg::R12);
-                buf.emit_mov_ri32(Reg::Rax, 0);
-                buf.emit_epilogue();
-                let trap_end = buf.pos();
-                buf.patch_byte(skip_pos, (trap_end - trap_start) as u8);
-                buf.emit_rex_w(); buf.emit_u8(0x99); // cqo
-                buf.emit_rex_w(); buf.emit_u8(0xF7); buf.emit_u8(0xF9); // idiv rcx
-                buf.emit_push(Reg::Rax);
+                emit_div_rem(buf, /*signed=*/true,  /*res64=*/true, /*want_rem=*/false);
             }
             opcode::OP_I64_DIV_U => {
                 buf.emit_pop(Reg::Rcx); buf.emit_pop(Reg::Rax);
-                // Zero-divisor guard: test rcx, rcx; jnz .ok; trap; .ok:
-                buf.emit_test_rr(Reg::Rcx);
-                buf.emit_u8(0x75); // jnz rel8
-                let skip_pos = buf.pos(); buf.emit_u8(0);
-                let trap_start = buf.pos();
-                buf.emit_mov_rr(Reg::Rsp, Reg::R12);
-                buf.emit_mov_ri32(Reg::Rax, 0);
-                buf.emit_epilogue();
-                let trap_end = buf.pos();
-                buf.patch_byte(skip_pos, (trap_end - trap_start) as u8);
-                buf.emit_xor_rr(Reg::Rdx, Reg::Rdx);
-                buf.emit_rex_w(); buf.emit_u8(0xF7); buf.emit_u8(0xF1); // div rcx
-                buf.emit_push(Reg::Rax);
+                emit_div_rem(buf, /*signed=*/false, /*res64=*/true, /*want_rem=*/false);
             }
             opcode::OP_I64_REM_S => {
                 buf.emit_pop(Reg::Rcx); buf.emit_pop(Reg::Rax);
-                // Zero-divisor guard: test rcx, rcx; jnz .ok; trap; .ok:
-                buf.emit_test_rr(Reg::Rcx);
-                buf.emit_u8(0x75); // jnz rel8
-                let skip_pos = buf.pos(); buf.emit_u8(0);
-                let trap_start = buf.pos();
-                buf.emit_mov_rr(Reg::Rsp, Reg::R12);
-                buf.emit_mov_ri32(Reg::Rax, 0);
-                buf.emit_epilogue();
-                let trap_end = buf.pos();
-                buf.patch_byte(skip_pos, (trap_end - trap_start) as u8);
-                buf.emit_rex_w(); buf.emit_u8(0x99); // cqo
-                buf.emit_rex_w(); buf.emit_u8(0xF7); buf.emit_u8(0xF9); // idiv rcx
-                buf.emit_push(Reg::Rdx);
+                emit_div_rem(buf, /*signed=*/true,  /*res64=*/true, /*want_rem=*/true);
             }
             opcode::OP_I64_REM_U => {
                 buf.emit_pop(Reg::Rcx); buf.emit_pop(Reg::Rax);
-                // Zero-divisor guard: test rcx, rcx; jnz .ok; trap; .ok:
-                buf.emit_test_rr(Reg::Rcx);
-                buf.emit_u8(0x75); // jnz rel8
-                let skip_pos = buf.pos(); buf.emit_u8(0);
-                let trap_start = buf.pos();
-                buf.emit_mov_rr(Reg::Rsp, Reg::R12);
-                buf.emit_mov_ri32(Reg::Rax, 0);
-                buf.emit_epilogue();
-                let trap_end = buf.pos();
-                buf.patch_byte(skip_pos, (trap_end - trap_start) as u8);
-                buf.emit_xor_rr(Reg::Rdx, Reg::Rdx);
-                buf.emit_rex_w(); buf.emit_u8(0xF7); buf.emit_u8(0xF1); // div rcx
-                buf.emit_push(Reg::Rdx);
+                emit_div_rem(buf, /*signed=*/false, /*res64=*/true, /*want_rem=*/true);
             }
 
             // ── Type conversions ──────────────────────────────────────────────
@@ -2305,12 +2329,14 @@ fn emit_mem_bounds_and_ea(buf: &mut CodeBuf, offset: u32, access_size: u32) {
 
     // cmp rax, rcx
     buf.emit_cmp_rr(Reg::Rax, Reg::Rcx);
-    buf.emit_u8(0x76); // JBE rel8 (jump if in-bounds)
-    let ok_skip = buf.pos(); 
-    buf.emit_u8(0);
-    
-    // Out-of-bounds trap
-    let trap_start = buf.pos();
+    // JBE rel32, not rel8: the trap block grew when it started calling the
+    // engine's trap stub, and a rel8 displacement silently truncates past 127
+    // bytes — which would turn this forward jump into a backward one and loop
+    // forever on every out-of-bounds access instead of trapping.
+    buf.emit_u8(0x0F); buf.emit_u8(0x86); // JBE rel32 (jump if in-bounds)
+    let ok_skip = buf.emit_rel32_placeholder();
+
+    // .trap: out of bounds.
 
     // Diagnostic: report the failing effective address and memory length.
     // RSP is the WASM operand stack here and is not guaranteed aligned, so
@@ -2329,12 +2355,17 @@ fn emit_mem_bounds_and_ea(buf: &mut CodeBuf, offset: u32, access_size: u32) {
     buf.emit_u8(0x83); 
     buf.emit_u8(0x03); 
     buf.emit_u8(0x01); // ADD QWORD [R11], 1
-    buf.emit_mov_rr(Reg::Rsp, Reg::R12);
-    buf.emit_xor_rr(Reg::Rax, Reg::Rax);
-    buf.emit_epilogue();
+    // Then trap.  This used to be `mov rsp, r12; xor rax, rax; ret` — a silent
+    // 0, so a trapped load handed the caller a fabricated value and a trapped
+    // store was dropped without a word.  E1 Sprint 1, item 1.2.
+    //
+    // RAX holds the failing effective address; `TrapDetail::Rax` tells
+    // `emit_trap` to read it before overwriting RAX with the stub address.  An
+    // out-of-bounds trap that does not say *where* is hard to act on.
+    emit_trap(buf, crate::wasm::engine::JIT_TRAP_MEM_OOB, TrapDetail::Rax);
     
     let trap_end = buf.pos();
-    buf.patch_byte(ok_skip, (trap_end - trap_start) as u8);
+    buf.patch_rel32(ok_skip, ok_skip + 4, trap_end);
 
     // 4. Compute absolute pointer: rax += R15 (mem base).
     buf.emit_add_rr(Reg::Rax, Reg::R15);
@@ -2754,9 +2785,11 @@ fn emit_call_indirect(buf: &mut CodeBuf, n_params: usize, n_results: usize, expe
 /// Emit a JIT→JIT call to absolute function index `callee_idx`.
 ///
 /// The callee's fn pointer is loaded at runtime from JIT_FN_TABLE[callee_idx]
-/// so recursion works regardless of compilation order.  If the slot is 0
-/// (callee not compiled), the call is diverted to `jit_null_slot_dbg`, which
-/// counts and prints the event; the call site then yields 0.
+/// so recursion works regardless of compilation order.  If the slot is 0 the
+/// callee was rejected at compile time, and the call traps with
+/// `InterpError::UncompiledFunction` naming the index — it does **not** return
+/// 0.  (E1 Sprint 1, item 1.3; see also `jit_call_indirect_dispatch`, whose
+/// empty-slot path used to set `JIT_YIELDED` and so loop forever.)
 fn emit_jit_call(
     buf: &mut CodeBuf,
     callee_idx: usize,
@@ -2815,11 +2848,13 @@ fn emit_jit_call(
     let table_slot_addr = jit_fn_table_addr() + (callee_idx as u64) * 8;
     buf.emit_load_abs64_via_r11(Reg::Rax, table_slot_addr);
 
-    // An empty slot (RAX == 0) would be indistinguishable from a callee that
-    // legitimately returns 0, so divert through a diagnostic stub that makes
-    // the missing table slot visible in the serial log.
+    // An empty slot means the callee was **rejected** at compile time.  Calling
+    // straight through it returned 0, which is indistinguishable from a callee
+    // that legitimately returns 0 — so trap instead, naming the function.
+    // E1 Sprint 1, item 1.3: this is the hole that made gb-wasm diverge (four
+    // rejected functions) and left DOOM at -O0 with 212 of 617 bogus results.
     buf.emit_test_rr(Reg::Rax);
-    buf.emit_u8(0x0F); buf.emit_u8(0x84); // JZ rel32 → .null_slot
+    buf.emit_u8(0x0F); buf.emit_u8(0x84); // JZ rel32 → .uncompiled
     let skip_pp = buf.pos(); buf.emit_u32(0);
 
     // 3. Set up call args: RDI=mem, RSI=globals, RDX=&locals[0]=RSP.
@@ -2833,13 +2868,11 @@ fn emit_jit_call(
     buf.emit_u8(0xE9); // JMP rel32 → .done
     let done_jmp = buf.pos(); buf.emit_u32(0);
 
-    // .null_slot: table slot was empty.  Report it, then yield 0 as before.
+    // .uncompiled: table slot was empty.  Trap; the stub prints the index.
     let null_start = buf.pos();
     buf.patch_rel32(skip_pp, skip_pp + 4, null_start);
-    buf.emit_mov_ri64(Reg::Rdi, callee_idx as u64);
-    buf.emit_mov_ri64(Reg::Rax, jit_null_slot_dbg_addr());
-    buf.emit_call_r(Reg::Rax);
-    buf.emit_xor_rr(Reg::Rax, Reg::Rax);
+    emit_trap(buf, crate::wasm::engine::JIT_TRAP_UNCOMPILED,
+              TrapDetail::Imm(callee_idx as u64));
     // .done:
     let done_start = buf.pos();
     buf.patch_rel32(done_jmp, done_jmp + 4, done_start);

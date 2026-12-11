@@ -144,6 +144,102 @@ fn qemu_test_hello() -> Result<(), Error> {
     Ok(())
 }
 
+/// E1 Sprint 1 — the JIT's silent-`return 0` bug class.
+///
+/// Each `trap_*` module must print an `error: …` line and end the task.  Before
+/// the fix every one of them silently returned 0 and the task carried on: that
+/// is what made gb-wasm diverge (four rejected functions returning bogus
+/// values) and left DOOM at -O0 with 212 of 617 results fabricated.  The
+/// indirect case was worse than silent — `jit_call_indirect_dispatch` set
+/// `JIT_YIELDED`, so the engine resumed the task, which re-ran the identical
+/// failing call and yielded again: an infinite loop with no error line.
+///
+/// `div_edge.wasm` is the companion that must **not** trap: `INT_MIN / -1`
+/// reached a bare `idiv`, which raises #DE — a guest crash, not a trap.
+///
+/// Assertions are on kernel output only, never on the command echo: the shell
+/// redraws its line editor character by character, so the echoed command is not
+/// a contiguous string in the serial stream.
+#[test]
+#[serial]
+fn qemu_test_jit_traps() -> Result<(), Error> {
+    let mut guard = get_harness()?;
+    let harness = guard.as_mut().unwrap();
+
+    // ── the original Sprint-F trap regression still works ────────────────────
+    harness.send_line("run trap.wasm")?;
+    harness.expect_literal("error: unreachable executed")?;
+    harness.expect_literal("> ")?;
+
+    // ── zero divisor, both widths (the guards are distinct emit sites) ───────
+    harness.send_line("run trap_div.wasm")?;
+    harness.expect_literal("[jit] compiled 1/1 functions")?;
+    harness.expect_literal("error: integer divide by zero")?;
+    harness.expect_literal("> ")?;
+
+    harness.send_line("run trap_div_i64.wasm")?;
+    harness.expect_literal("error: integer divide by zero")?;
+    harness.expect_literal("> ")?;
+
+    // ── out of bounds: load and store, and the trap names the address ────────
+    harness.send_line("run trap_oob.wasm")?;
+    harness.expect_literal("[jit] trap: memory access out of bounds (ea=0x20000)")?;
+    harness.expect_literal("error: memory access out of bounds")?;
+    harness.expect_literal("> ")?;
+
+    harness.send_line("run trap_oob_store.wasm")?;
+    harness.expect_literal("error: memory access out of bounds")?;
+    harness.expect_literal("> ")?;
+
+    // ── a call into an empty JIT_FN_TABLE slot: direct, then indirect ────────
+    // `0xFC` sub 0x10 is `table.size`, which the JIT's 0xFC handler does not
+    // decode (only sub 0–7, 9, 10, 11) — so the callee is rejected and its slot
+    // stays empty.  Table ops are not on any roadmap, so this rejection is
+    // stable and the test cannot silently stop testing the hole.
+    harness.send_line("run trap_uncompiled.wasm")?;
+    harness.expect_literal("[jit] fn abs=0 REJECTED at ip=0 op=0xFC")?;
+    harness.expect_literal("[jit] compiled 1/2 functions")?;
+    harness.expect_literal(
+        "[jit] trap: call to uncompiled fn abs=0 (rejected at load)",
+    )?;
+    harness.expect_literal(
+        "error: call to a function the JIT rejected (uncompiled slot)",
+    )?;
+    harness.expect_literal("> ")?;
+
+    // `in_table=true` is the dangerous case: the rejected function really is
+    // referenced, so the empty slot is reachable.  The element segment is what
+    // makes `table_size` non-zero — a bare `(table 1 funcref)` leaves it 0 and
+    // the dispatch traps as a null entry instead, testing the wrong path.
+    harness.send_line("run trap_indirect.wasm")?;
+    harness.expect_literal("[jit] compiled 1/2 functions")?;
+    harness.expect_literal("table_size=1")?;
+    harness.expect_literal(
+        "[jit] indirect call: abs=0 not dispatchable (jit=0, host=0)",
+    )?;
+    harness.expect_literal(
+        "error: call to a function the JIT rejected (uncompiled slot)",
+    )?;
+    harness.expect_literal("> ")?;
+
+    // ── the companion that must NOT trap ─────────────────────────────────────
+    harness.send_line("run div_edge.wasm")?;
+    harness.expect_literal("[jit] compiled 1/1 functions")?;
+    // i32::MIN/-1, i32::MIN%-1, i64::MIN/-1, i64::MIN%-1, then the ordinary
+    // cases.  The first line #DE'd the guest before the fix.
+    harness.expect_literal("-2147483648")?;
+    harness.expect_literal("0")?;
+    harness.expect_literal("-9223372036854775808")?;
+    harness.expect_literal("0")?;
+    harness.expect_literal("3")?;
+    harness.expect_literal("-1")?;
+    harness.expect_literal("1073741824")?;
+    harness.expect_literal("142857142857")?;
+    harness.expect_literal("> ")?;
+
+    Ok(())
+}
+
 #[test]
 #[serial]
 fn qemu_test_arith() -> Result<(), Error> {

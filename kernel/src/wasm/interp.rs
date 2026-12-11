@@ -230,15 +230,31 @@ pub enum InterpError {
     MemOutOfBounds,
     /// Integer division or remainder by zero.
     DivisionByZero,
+    /// A call resolved to a `JIT_FN_TABLE` slot the JIT never filled, because
+    /// the callee's body was **rejected** at compile time (an unsupported
+    /// opcode, or a capacity limit).
+    ///
+    /// E1 Sprint 1: this used to be indistinguishable from a callee that
+    /// legitimately returned 0 — `emit_jit_call` called straight through the
+    /// empty slot and `jit_call_indirect_dispatch` set `JIT_YIELDED`, which
+    /// re-ran the same call forever.  Both now trap here instead.
+    UncompiledFunction,
     /// A float-to-integer conversion was out of range or produced NaN.
     InvalidConversion,
     /// An opcode with the given byte value is not implemented.
     UnknownOpcode(u8),
     /// Not a real error — interpretation suspended.  Raised when a
-    /// JIT-compiled host call sets the JIT yield flag (including
-    /// indirect-call dispatch failures).  `env.yield` / `env.sleep_ms` do not use this path: they
-    /// switch fiber stacks in the engine and return `Ok(())`.  Interpreter
-    /// state is intact; call [`Interpreter::resume`] to continue.
+    /// JIT-compiled host call sets the JIT yield flag.  `env.yield` /
+    /// `env.sleep_ms` do not use this path: they switch fiber stacks in the
+    /// engine and return `Ok(())`.  Interpreter state is intact; call
+    /// [`Interpreter::resume`] to continue.
+    ///
+    /// E1 Sprint 1: indirect-call dispatch failures (OOB table index, null
+    /// table entry, signature mismatch, target not dispatchable) no longer
+    /// arrive here — they trap via [`InterpError::UncompiledFunction`] /
+    /// [`InterpError::IndirectCallNull`] instead.  Routing them through
+    /// `Yielded` meant the engine resumed the task, which re-ran the identical
+    /// failing call and yielded again: an infinite loop, not a trap.
     Yielded,
     /// Not a real error — the module called `env.exit`.
     /// Treated as clean completion by the engine.
@@ -268,6 +284,7 @@ impl InterpError {
             Self::CallStackOverflow     => "call stack overflow",
             Self::MemOutOfBounds        => "memory access out of bounds",
             Self::DivisionByZero        => "integer divide by zero",
+            Self::UncompiledFunction    => "call to a function the JIT rejected (uncompiled slot)",
             Self::InvalidConversion     => "invalid float-to-integer conversion",
             Self::UnknownOpcode(_)      => "unknown opcode",
             Self::Yielded               => "task yielded",
@@ -1608,7 +1625,12 @@ impl<'a> Interpreter<'a> {
                 opcode::OP_I64_DIV_S  => {
                     let b = self.v_pop()?; let a = self.v_pop()?;
                     if b == 0 { return Err(InterpError::DivisionByZero); }
-                    if a == i64::MIN && b == -1 { return Err(InterpError::DivisionByZero); }
+                    // No MIN/-1 trap.  WASM defines `i64.div_s(INT64_MIN, -1)`
+                    // as INT64_MIN (the quotient wraps; it does not trap), and
+                    // `wrapping_div` already gives exactly that.  This arm used
+                    // to return `DivisionByZero` here, which diverged from the
+                    // i32 arms below (which never trapped) and from the JIT,
+                    // whose `idiv` would have raised #DE.  See E1 Sprint 1.
                     self.v_push(a.wrapping_div(b))?;
                 }
                 opcode::OP_I64_DIV_U  => {

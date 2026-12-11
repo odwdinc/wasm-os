@@ -656,25 +656,77 @@ fn host_yield(_vstack: &mut [i64], _vsp: &mut usize, _mem: &mut [u8]) -> Result<
     Ok(())
 }
 
-/// Trap entry called from JIT'd code when the wasm body executes an opcode the
-/// interpreter would trap on.  Mirrors the interpreter's
-/// `Err(InterpError::Unreachable)`: mark the fiber failed and switch back to
-/// the engine, so `task_step`'s `Err(_)` branch destroys the task and the
-/// shell reports the error.
+/// Trap codes carried by JIT-emitted calls to [`jit_trap`].
 ///
-/// The JIT used to emit a plain `return 0` for `unreachable`, which let
-/// execution continue past the trap: a userland `panic()` — whose handler ends
-/// in `unreachable` — returned from the handler instead of ending the task, so
-/// the caller ran on in a corrupted state (`gb-wasm` re-panicked in a loop
-/// until the guest halted).  See `OP_UNREACHABLE` in `jit/compile.rs`.
+/// Each trapping opcode bakes its code into the call site as an immediate, so
+/// the stub picks the matching `InterpError` without a runtime lookup table.
+pub const JIT_TRAP_UNREACHABLE: u64 = 0;
+pub const JIT_TRAP_DIV_BY_ZERO: u64 = 1;
+pub const JIT_TRAP_MEM_OOB:     u64 = 2;
+pub const JIT_TRAP_UNCOMPILED:  u64 = 3;
+
+/// Trap entry called from JIT'd code when the wasm body does something the
+/// interpreter would trap on.  Mirrors the interpreter's `Err(InterpError)`:
+/// mark the fiber failed and switch back to the engine, so `task_step`'s
+/// `Err(_)` branch destroys the task and the shell prints `error: <message>`.
 ///
-/// Never returns: the switch back to the engine ends this fiber.
+/// E1 Sprint 1 generalised this from a single `unreachable`-only stub.  The
+/// JIT's *other* traps — zero divisor, out-of-bounds memory access, and a call
+/// into a `JIT_FN_TABLE` slot the compiler rejected — each used to emit a plain
+/// `return 0`, so a trapped module computed a wrong answer with no error and no
+/// log line.  That is the bug class this whole stub exists to prevent; the
+/// original `unreachable` case is why it was added at all (a userland `panic()`
+/// — whose handler ends in `unreachable` — returned from the handler instead of
+/// ending the task, and `gb-wasm` re-panicked in a loop until the guest
+/// halted).
+///
+/// `detail` carries an opcode-specific payload: the absolute index of the
+/// rejected function for [`JIT_TRAP_UNCOMPILED`], the failing effective address
+/// for [`JIT_TRAP_MEM_OOB`], 0 otherwise.
 #[no_mangle]
-pub extern "C" fn jit_trap_unreachable() -> ! {
+pub extern "C" fn jit_trap(code: u64, detail: u64) -> ! {
+    let err = match code {
+        JIT_TRAP_DIV_BY_ZERO => InterpError::DivisionByZero,
+        JIT_TRAP_MEM_OOB     => {
+            // `detail` is the failing effective address: the JIT leaves it in
+            // RAX at the bounds check and `emit_trap` moves it across before
+            // RAX is reused for the stub address.
+            crate::println!("[jit] trap: memory access out of bounds (ea={:#x})", detail);
+            InterpError::MemOutOfBounds
+        }
+        JIT_TRAP_UNCOMPILED  => {
+            // Name the hole.  A silent `return 0` from an uncompiled slot is
+            // indistinguishable from a callee that legitimately returns 0, so
+            // the index has to reach the serial log or the trap is undiagnosable.
+            crate::println!(
+                "[jit] trap: call to uncompiled fn abs={} (rejected at load)", detail
+            );
+            InterpError::UncompiledFunction
+        }
+        _ => InterpError::Unreachable,
+    };
+    trap_fiber(err)
+}
+
+/// Mark the running fiber failed with `err` and switch back to the engine, so
+/// `task_step`'s `Err(_)` branch destroys the task and the shell prints
+/// `error: <message>`.  Never returns.
+///
+/// This is the Rust-side half of the trap path: [`jit_trap`] is the
+/// `extern "C"` entry JIT-emitted code calls, but kernel code that already
+/// knows the exact `InterpError` — the `call_indirect` dispatch trampoline, for
+/// instance — calls this directly instead of round-tripping through a numeric
+/// code.
+///
+/// E1 Sprint 1: the trampoline's failure paths used to set `JIT_YIELDED` and
+/// `return 0`.  The yield flag made the engine *resume* the task, which re-ran
+/// the identical failing call and yielded again — an infinite loop rather than
+/// a trap, and with no error line at all.
+pub fn trap_fiber(err: InterpError) -> ! {
     unsafe {
         FIBER_DONE = true;
         FIBER_OK   = false;
-        FIBER_ERR  = InterpError::Unreachable;
+        FIBER_ERR  = err;
         task_context_switch(&raw mut TASK_RSP[CURRENT_TASK_SLOT], ENGINE_RSP);
     }
     // The switch above does not return to this fiber.  If it ever did, halting
