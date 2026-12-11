@@ -44,6 +44,16 @@ impl CommandLineEditor {
     }
 
     fn insert_char(&mut self, c: char) {
+        // Livelock canary (E1 finding #7): this `String` lives in
+        // `scheduler::run`'s stack frame; when its length goes corrupt the
+        // shell livelocks in the draw path instead of printing anything.
+        // Trap with a diagnosis at the moment of corruption instead.
+        if self.buffer.len() > 65536
+            || self.buffer.capacity() < self.buffer.len()
+            || (self.buffer.len() > 0 && self.buffer.as_ptr() as usize == 0)
+        {
+            self.die_corrupt();
+        }
         if self.cursor_pos < self.buffer.len() {
             self.buffer.insert(self.cursor_pos, c);
         } else {
@@ -51,6 +61,28 @@ impl CommandLineEditor {
         }
         self.cursor_pos += 1;
         self.needs_render = true;
+    }
+
+    /// Print everything the corruption canary needs and hang.  Reached only
+    /// from [`insert_char`](Self::insert_char)'s sanity check.
+    #[cold]
+    #[inline(never)]
+    fn die_corrupt(&self) -> ! {
+        let rsp: usize;
+        unsafe {
+            core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nostack, preserves_flags));
+        }
+        let (ers, slot, running, trsp, tick) = crate::wasm::engine::debug_switch_state();
+        crate::println!(
+            "EDITOR CORRUPT: len={} cap={} ptr={:x} cursor={} self={:x} rsp={:x}",
+            self.buffer.len(), self.buffer.capacity(), self.buffer.as_ptr() as usize,
+            self.cursor_pos, self as *const Self as usize, rsp);
+        crate::println!(
+            "  switch: ENGINE_RSP={:x} slot={} running={} TASK_RSP={:x} tick={}",
+            ers, slot, running, trsp, tick);
+        loop {
+            core::hint::spin_loop();
+        }
     }
 
     fn move_left(&mut self) {

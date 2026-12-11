@@ -4,9 +4,10 @@
 > class is closed and f32 is JIT-compiled and bit-exact against the interpreter,
 > both verified under KVM. **Sprint 3 partly done:** `sleep_ms` timing and
 > pacing-under-`run` are fixed (criterion 5 met) and memory reclamation is done
-> (criterion 4 met, `38c3e7c` — per-slot bounded arenas); a **pre-existing shell
-> livelock while DOOM renders** (new finding #7) is open and needs its own
-> investigation. Sprint 4 not started. The Sprint-1 "DOOM no longer runs" regression is
+> (criterion 4 met, `38c3e7c` — per-slot bounded arenas). The **shell livelock
+> while DOOM renders** (new finding #7) is **fixed** — the preemption watchdog
+> no longer suspends a task holding the VGA spinlock. Sprint 4 not started.
+> The Sprint-1 "DOOM no longer runs" regression is
 > **resolved** — it was the JIT's no-op address mask, not a DOOM bug (see *New
 > findings* #5).
 > Derived from a deferred-work audit, 2026-12-11.
@@ -189,32 +190,35 @@ unregressed. All 191 host-side tests pass. Kernel warning count unchanged (49).
    counted imports correctly. **Fixed in Sprint 2.** Any earlier host-side test
    that used a module with imports and passed for the wrong reason should be
    re-checked; `i32_ops.rs` and friends have no imports, so they were unaffected.
-7. **Shell livelocks while DOOM renders — pre-existing at HEAD (found
-   2026-12-11), OPEN.** Repro: `task-run doom.wasm`, let the title render, then
-   type a command (e.g. `task-kill 0`): the shell's echo stops after ~3 chars
-   and the guest livelocks in the shell's own draw path — samples land in
-   `vga::draw_text`/`fill_rect` and in `String::insert` over the shell's
-   stack-allocated line buffer, whose length field is garbage (~2^39), i.e. a
-   livelock over corrupted cursor/line-buffer state rather than one pinned
-   instruction. Not kill-specific in itself (a 3-char `mem` slipped through
-   once, and `mem`+Enter executed fine when sent ~1 s after spawn), but it
-   reproduced with DOOM in 3 of 5 attempts (a 3-char `mem` and a 24-char
-   command both completed cleanly, so it is a race, not a fixed trigger) and
-   the identical sequence kills `nes.wasm` cleanly (`task 0 killed`, golden
-   checksum exact). **Bisected
-   against the Sprint-3 reclamation work and cleared**: it reproduces
-   identically on plain HEAD (`597ce11`, arena work stashed) and with arena
-   routing disabled, which also rules out the arenas' 4 MiB BSS addition as a
-   latent-OOB victim. Root cause unknown. Suspects, in no particular order:
-   (a) the preemptive fiber switch / PIT watchdog interleaving with the
-   shell's draw path (a spinlock held across a switch would deadlock; a
-   corrupted save/restore would livelock); (b) register/state clobber across
-   DOOM's SSE-heavy JIT code and the kernel's fiber switch, which saves GPRs
-   but not xmm; (c) a wild write from DOOM code paths that only became live
-   once the address-mask fix (`5f81cc4`) stopped DOOM silently reading zeros.
-   It blocks `task-kill` on DOOM and any shell input while it runs; needs its
-   own investigation before the DE/DOOM suites can exercise kill paths under
-   load.
+7. **Shell livelocks while DOOM renders — RESOLVED 2026-12-11; the preemption
+   watchdog could suspend a task holding the VGA spinlock.** Repro:
+   `task-run doom.wasm`, let the title render, then type a command: the
+   shell's echo stopped mid-line and the guest went silent. Intermittent
+   (~half of attempts — a 3-char `mem` and a 24-char command sometimes
+   slipped through), and the identical sequence killed `nes.wasm` cleanly.
+   **Bisected against the Sprint-3 reclamation work and cleared**: it
+   reproduces identically on plain HEAD (`597ce11`, arena work stashed) and
+   with arena routing disabled, which also rules out the arenas' 4 MiB BSS
+   addition as a latent-OOB victim. **Root cause:** the watchdog force-
+   switches a task that runs past its 50 ms quantum — and it could fire while
+   DOOM's fiber was *inside* `vga::blit_rgb32` holding the `WRITER` spinlock
+   (DOOM's attract-mode page-load step is one such long step). The stub
+   switches to the engine, but the main loop's next shell echo takes the same
+   lock and spin-waits for it — and that spin **blocks the scheduler that
+   would have resumed the holder to release the lock**: deadlock by
+   construction, every waiter frozen behind a holder that can never run.
+   **Fix:** `note_pit_tick` returns early when `vga::writer_held()` — the
+   watchdog never suspends a task holding the lock. Lock holds are ~1 ms and
+   every frame ends in a yield, so deferring the quantum by a few ticks costs
+   nothing and the watchdog still wedges a task that never yields. Verified:
+   8+ input bursts and two `task-kill 0`s with DOOM rendering, zero hangs;
+   NES golden checksum exact; DOOM renders and kills clean. Two latent bugs
+   the hunt exposed are fixed alongside: the **panic handler printed through
+   `println!`, i.e. through `WRITER`** — any panic inside a locked section
+   re-entered the spinlock and hung silently; it now writes the message to the
+   serial port raw first. And the VGA lock sites are named (`lock_or_die`)
+   with a holder record and a bounded-spin report, so the next lock surprise
+   identifies itself on serial instead of going quiet.
 
 ---
 > **Consolidates deferred work from:** the JIT epic (`JIT_Agile_plan.md`,

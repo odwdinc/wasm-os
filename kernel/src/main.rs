@@ -215,6 +215,14 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
+    // Serial first, VGA second: a panic raised while `WRITER` is held (any
+    // panic inside `vga::_print`/`draw_text`/`blit_*`, or a panic handler
+    // invoked from there) would otherwise re-enter the same spinlock in
+    // `println!` and hang silently — no message, no stop, just a quiet
+    // guest.  The raw serial path bypasses the lock entirely.
+    crate::drivers::serial::write_str("KERNEL PANIC: ");
+    crate::drivers::serial::write_str(
+        &alloc::format!("{:?}\n", info.location().map(|l| (l.file(), l.line()))));
     println!("KERNEL PANIC: {}", info);
     loop {}
 }

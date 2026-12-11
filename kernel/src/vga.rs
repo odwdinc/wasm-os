@@ -747,10 +747,67 @@ impl Write for VgaBuffer {
 
 static WRITER: Mutex<Option<VgaBuffer>> = Mutex::new(None);
 
+/// E1 finding #7 diagnostic: bounded spin before taking [`WRITER`].
+///
+/// Legitimate hold times are microseconds to ~1 ms (one framebuffer blit).
+/// If the lock stays held for orders of magnitude longer than that, whoever
+/// holds it is never going to release it and every waiter livelocks silently
+/// — which is exactly what the shell's echo does when it stops mid-command
+/// while DOOM renders.  Report the site and hang so the serial shows what
+/// happened instead of the guest just going quiet.
+/// `true` while any context holds [`WRITER`] — read by the preemption
+/// watchdog (`engine::note_pit_tick`) so it never force-suspends a task
+/// mid-blit (E1 finding #7: that suspended holder deadlocks every waiter,
+/// including the scheduler that would have resumed it).
+pub fn writer_held() -> bool {
+    WRITER.is_locked()
+}
+
+/// Who took `WRITER` last, for the deadlock report below.  Written only
+/// while the lock is held, so it is race-free by construction.
+static mut WRITER_HOLDER: (&'static str, usize, bool) = ("<none>", 0, false);
+
+/// E1 finding #7 diagnostic: bounded spin before taking [`WRITER`].
+///
+/// Legitimate hold times are microseconds to ~1 ms (one framebuffer blit).
+/// If the lock stays held for orders of magnitude longer than that, whoever
+/// holds it is never going to release it and every waiter livelocks silently
+/// — which is exactly what the shell's echo does when it stops mid-command
+/// while DOOM renders.  Report the site and hang so the serial shows what
+/// happened instead of the guest just going quiet.
+///
+/// The report goes to the **serial port directly**, bypassing the VGA path:
+/// printing through [`crate::println!`] would take `WRITER` again and spin
+/// forever on the very lock we are reporting about (the same re-entrancy the
+/// kernel's panic handler used to have — see `main.rs`).
+#[cold]
+fn lock_or_die(name: &'static str) -> spin::mutex::MutexGuard<'static, Option<VgaBuffer>> {
+    let mut spins: u64 = 0;
+    while WRITER.is_locked() {
+        spins += 1;
+        if spins > 1_000_000_000 {
+            let (holder, hslot, hrun) = unsafe { WRITER_HOLDER };
+            crate::drivers::serial::write_str(&alloc::format!(
+                "VGA DEADLOCK: {} waited on WRITER > 1e9 spins; never released. \
+                 holder={} slot={} running={}\n",
+                name, holder, hslot, hrun));
+            loop {
+                core::hint::spin_loop();
+            }
+        }
+    }
+    let g = WRITER.lock();
+    unsafe {
+        WRITER_HOLDER = (name, crate::wasm::engine::current_task_slot(),
+                         crate::wasm::engine::task_running());
+    }
+    g
+}
+
 /// Initialise the global writer from the bootloader framebuffer.
 /// Must be called before any print!/println! use.
 pub fn init(buf: &mut [u8], info: FrameBufferInfo) {
-    let mut w = WRITER.lock();
+    let mut w = lock_or_die("init");
     *w = Some(VgaBuffer::new(buf, info));
     if let Some(vga) = w.as_mut() {
         vga.clear_screen();
@@ -763,14 +820,14 @@ pub fn clear_screen() {
     if GUI_ACTIVE.load(Ordering::Relaxed) {
         return;
     }
-    if let Some(w) = WRITER.lock().as_mut() {
+    if let Some(w) = lock_or_die("clear_screen").as_mut() {
         w.clear_screen();
     }
 }
 
 /// Framebuffer dimensions in pixels.  Returns `(0, 0)` if not initialised.
 pub fn dims() -> (i32, i32) {
-    if let Some(w) = WRITER.lock().as_ref() {
+    if let Some(w) = lock_or_die("dims").as_ref() {
         (w.info.width as i32, w.info.height as i32)
     } else {
         (0, 0)
@@ -784,7 +841,7 @@ pub fn dims() -> (i32, i32) {
 /// Acquires the framebuffer lock **once** for the whole operation.
 pub fn blit_rgb32(buf: &[u8], width: usize, height: usize) {
     if buf.len() < width.saturating_mul(height).saturating_mul(4) { return; }
-    if let Some(w) = WRITER.lock().as_mut() {
+    if let Some(w) = lock_or_die("blit_rgb32").as_mut() {
         let bpp    = w.info.bytes_per_pixel;
         let stride = w.info.stride;
         let bgr    = matches!(w.info.pixel_format, PixelFormat::Bgr);
@@ -831,7 +888,7 @@ pub fn blit_scaled_nearest(
 ) {
     if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 { return; }
     if src_stride < src_w * 4 { return; }
-    if let Some(w) = WRITER.lock().as_mut() {
+    if let Some(w) = lock_or_die("blit_scaled_nearest").as_mut() {
         let bpp    = w.info.bytes_per_pixel;
         let stride = w.info.stride;
         let bgr    = matches!(w.info.pixel_format, PixelFormat::Bgr);
@@ -879,7 +936,7 @@ pub fn set_pixel(x: i32, y: i32, rgb: u32) {
     let r = ((rgb >> 16) & 0xFF) as u8;
     let g = ((rgb >>  8) & 0xFF) as u8;
     let b = ( rgb        & 0xFF) as u8;
-    if let Some(w) = WRITER.lock().as_mut() {
+    if let Some(w) = lock_or_die("set_pixel").as_mut() {
         w.put_pixel(x as usize, y as usize, r, g, b);
     }
 }
@@ -888,7 +945,7 @@ pub fn set_pixel(x: i32, y: i32, rgb: u32) {
 /// size (`w`, `h`) pixels, clipped to the framebuffer.  One lock acquisition.
 /// Backs the `fb_rect` host fn (WM epic, Sprint 1).
 pub fn fill_rect(x: i32, y: i32, w: i32, h: i32, rgb: u32) {
-    if let Some(vb) = WRITER.lock().as_mut() {
+    if let Some(vb) = lock_or_die("fill_rect").as_mut() {
         vb.fill_rect(x, y, w, h, rgb);
     }
 }
@@ -897,7 +954,7 @@ pub fn fill_rect(x: i32, y: i32, w: i32, h: i32, rgb: u32) {
 /// (`x`, `y`) using the kernel 8×8 FONT.  `fg`/`bg` are `0x00RRGGBB`; `scale`
 /// is clamped to 1 or 2.  One lock acquisition.  Backs the `fb_text` host fn.
 pub fn draw_text(x: i32, y: i32, s: &[u8], fg: u32, bg: u32, scale: u32) {
-    if let Some(vb) = WRITER.lock().as_mut() {
+    if let Some(vb) = lock_or_die("draw_text").as_mut() {
         vb.draw_text(x, y, s, fg, bg, scale);
     }
 }
@@ -906,7 +963,7 @@ pub fn draw_text(x: i32, y: i32, s: &[u8], fg: u32, bg: u32, scale: u32) {
 /// assertion hook for the WM selftest (golden-pixel checks).  One lock.
 pub fn get_pixel(x: i32, y: i32) -> u32 {
     if x < 0 || y < 0 { return 0; }
-    if let Some(vb) = WRITER.lock().as_ref() {
+    if let Some(vb) = lock_or_die("get_pixel").as_ref() {
         let bpp = vb.info.bytes_per_pixel;
         let off = (y as usize).saturating_mul(vb.info.stride).saturating_add(x as usize).saturating_mul(bpp);
         if off + bpp > vb.buf_len { return 0; }
@@ -939,7 +996,7 @@ pub fn _print(args: core::fmt::Arguments) {
     // sequence split across multiple write_str calls (which write_fmt does
     // for each literal piece and argument in a format string separately).
     let s = alloc::format!("{}", args);
-    if let Some(w) = WRITER.lock().as_mut() {
+    if let Some(w) = lock_or_die("_print").as_mut() {
         w.parse_ansi(&s);
     }
 }

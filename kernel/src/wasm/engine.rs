@@ -133,6 +133,15 @@ static mut TASK_PREEMPTED: [bool; MAX_INSTANCES] = [false; MAX_INSTANCES];
 pub fn note_pit_tick(ticks: u64) {
     unsafe {
         if !TASK_RUNNING { return; }
+        // E1 finding #7 (the DOOM shell-livelock): never force-suspend a
+        // task that holds the VGA `WRITER` spinlock.  The shell's echo takes
+        // the same lock from the main loop, and a spin-wait for it blocks
+        // the scheduler — so suspending the holder mid-blit would freeze
+        // every waiter and prevent the holder ever being resumed to release
+        // the lock.  Lock hold times are ~1 ms (one frame blit) and a frame
+        // always ends in a yield, so deferring the quantum by a few ticks is
+        // free; the watchdog still wedges a task that never yields.
+        if crate::vga::writer_held() { return; }
         let slot = CURRENT_TASK_SLOT;
         if ticks.wrapping_sub(TASK_START_TICK[slot]) >= QUANTUM_TICKS {
             save_task_jit_state(slot); // freeze JIT host-call state across the forced switch
@@ -141,6 +150,31 @@ pub fn note_pit_tick(ticks: u64) {
             FIBER_DONE = false;   // engine sees a plain Yielded
             PREEMPT_FLAG = true;  // ISR stub performs the switch
         }
+    }
+}
+
+/// The pool slot of the currently executing task, for diagnostics.
+pub fn current_task_slot() -> usize {
+    unsafe { CURRENT_TASK_SLOT }
+}
+
+/// `true` while a task fiber is executing (the watchdog's own guard).
+pub fn task_running() -> bool {
+    unsafe { TASK_RUNNING }
+}
+
+/// Debug accessor for the fiber-switch statics, read by the shell editor's
+/// corruption canary (`command_line_editor.rs::insert_char`) when the
+/// line-buffer `String` is found invalid — E1 finding #7's livelock.
+pub fn debug_switch_state() -> (usize, usize, bool, usize, u64) {
+    unsafe {
+        (
+            ENGINE_RSP,
+            CURRENT_TASK_SLOT,
+            TASK_RUNNING,
+            TASK_RSP[CURRENT_TASK_SLOT.min(MAX_INSTANCES - 1)],
+            crate::drivers::pit::ticks(),
+        )
     }
 }
 
