@@ -608,3 +608,82 @@ boot).
 `env.fb_blit_us`, `env.fb_blit_calls`, `env.jit_miss_count`,
 `env.func_call_count` — registered in `init_host_fns()` (now 26 `env` + 14
 `net` = 40 of 48 slots). `AGENTS.md` and the README tables updated.
+---
+
+## 2026-12-10 — gb-wasm video: JIT capacity limits and the `unreachable` trap
+
+Bringing up `userland/gb-wasm` (the `rgy` Game Boy emulator) end-to-end
+surfaced two kernel JIT bugs that only LLVM-compiled Rust userland hits.
+Outcome recorded in `AGENTS.md` § "JIT notes"; detail here.
+
+### 8.1 Capacity limits — the gb-wasm blocker (FIXED)
+
+gb.wasm compiled **245/249** and rendered nothing. The four rejected functions
+were rgy's biggest: `Cpu::decode`, `Mmu::io_read`, `Mmu::io_write`,
+`Hardware::vram_update`. Rejection left an **empty `JIT_FN_TABLE` slot**, and
+`emit_jit_call` *silently returns 0* for an empty slot — so every direct call
+into those functions returned a bogus value and the emulator diverged instead
+of running. (The `NULL SLOT` debug print only fires for *direct* calls;
+indirect ones are quieter still.)
+
+Why the old limits were too small: rustc lowers a large `match` into a chain of
+nested `block`s — one per arm — plus jump-table `br_table`s. Measured on gb.wasm:
+
+| metric | old limit | gb.wasm max | new limit |
+|---|---|---|---|
+| nested control frames (`MAX_JIT_CTRL`) | 64 | **495** (`Cpu::decode`) | 512 |
+| forward-branch patches per block (`MAX_PATCHES`) | 48 | **371** | 512 |
+| `br_table` entries | 32 | **257** | 512 |
+
+The control-frame array moved from the stack to BSS (`static mut JIT_CTRL`,
+**+2.0 MiB**): at 512 frames an on-stack array is a ~2 MiB stack frame, i.e.
+the entire `TASK_STACK_SIZE` fiber budget — the exact stack-clash failure mode
+documented in `docs/de_work.md` Bug 2/3. Result: **249/249**, and video works
+(Nintendo logo → animated title screen, 144 scanlines/frame) at ~11 ms/frame.
+
+Two diagnostics added while bisecting this, both kept:
+
+* `[jit] fn abs=N REJECTED at ip=.. op=0x.. (body_len=..)` in the multi-pass
+  compile loop in `interp.rs`, driven by `JIT_LAST_OP`/`JIT_LAST_IP` recorded
+  at the top of the bytecode loop in `compile.rs`. Before this, a rejection
+  printed only a count, and the failing opcode had to be found by hand.
+* Per-limit rejection reasons (control depth / patch count / `br_table`).
+
+Note `test.wasm` still rejects **9/470** for genuinely unsupported opcodes
+(sub-word `i64` load/store: 0x8B, 0x92, 0x93, 0xBC, 0xBD) and still hits the
+NULL-slot silent-0 path (fn idx 106) — pre-existing, unrelated to capacity.
+
+### 8.2 The latent `unreachable` bug (FIXED)
+
+`OP_UNREACHABLE` emitted a plain early return with 0. Per spec `unreachable`
+*traps*, and the interpreter returned `Err(InterpError::Unreachable)`; the JIT
+did not. The consequence is not subtle for Rust userland, because a `panic()`
+handler ends in `unreachable`: the JIT'd handler **returned to its caller**
+instead of killing the task, which continued on corrupted state. Observed as
+gb-wasm re-panicking in a loop until the guest halted.
+
+Fix: `OP_UNREACHABLE` now calls `engine::jit_trap_unreachable()`, which sets
+`FIBER_DONE`/`FIBER_ERR = InterpError::Unreachable` and switches back to the
+engine — so `task_step` sees `Err(RunError::Interp)` and destroys the task,
+and the shell prints `error: unreachable executed`. Verified with the new
+`userland/test/trap.wat` (`run trap.wasm`).
+
+**Still open — same bug class.** The zero-divisor and out-of-bounds JIT guards
+emit the identical silent-`return 0` shape, and `emit_jit_call`'s NULL-slot
+path is unchanged. A module with an unsupported opcode therefore gets a hole
+that silently returns 0 rather than a trap or a load failure. Those want the
+same trap-stub treatment, or the compiler should refuse to publish the module
+at all when any function is rejected.
+
+### 8.3 Non-kernel findings worth keeping
+
+* `rgy`'s `clock()` must return **microseconds**; returning milliseconds made
+  `FreqControl::adjust` spin forever (the emulator never advanced a frame).
+  gb-wasm uses `Config::native_speed(true)` plus its own frame pacer.
+* `Hardware::load_ram(size)` must return `vec![0u8; size]` — rgy's MBC3 indexes
+  SRAM at `ram[bank * 0x2000 + off]` up to `0x7fff`, so an empty vec traps on
+  the first SRAM read (a `panic()` flood, then a halt, via the bug in 8.2).
+* Frame pacing under the shell's synchronous `run` is inert: `commands/run.rs`
+  treats a yield as a no-op and resumes immediately, never consulting
+  `TaskState::Sleeping`. Measured 10–16 ms/frame under `run gb.wasm` while
+  chasing a pacer bug that did not exist. Spawn as a task to exercise pacing.
