@@ -275,13 +275,13 @@ sit behind it.
 | 1.6 | f32/f64 arithmetic never JIT-compiled | `jit_work.md:207`, `JIT_Agile_plan.md:137` | Float ops are rejected; load/store handled only as opaque bit patterns, never as float math (the interpreter *does* support full float) | NES/gb are integer-only; the gap was harmless until DOOM |
 | 1.7 | `trunc_sat` is an empty no-op stub | `jit_work.md:215` | `0xFC` sub 0–7 (`i32/i64.trunc_sat_f32/f64_s/u`) compile to `{}` — they do nothing | "Harmless for nes.wasm (no float opcodes)" |
 | 1.8 | Module rejection leaves a hole instead of failing | `jit_work.md:675`, `AGENTS.md:135` | A module with any rejected function should either trap on call or refuse to publish — not run with a silent-0 hole | Two candidate fixes named, neither implemented |
-| 1.9 | Operand-size hardening left "deliberately" incomplete | `jit_work.md:455` | `OP_I64_EQZ`, the four `OP_I64_{DIV,REM}_{S,U}` guards, the `JIT_YIELDED` check, and the null-slot check were not converted to 32-bit-safe encodings | Judged already-safe; the null-slot one is the same defect as 1.3 |
-| 1.10 | Shadow-mode cross-check skipped for the entry function | `jit_work.md:526` | The `jit_shadow` dual-run (JIT vs interpreter) is not applied to the entry path | "It is the hot path now" — running it would defeat the gain |
+| 1.9 | Operand-size hardening left "deliberately" incomplete — **resolved 2026-12-11** | `jit_work.md:455` | `OP_I64_EQZ`, the four `OP_I64_{DIV,REM}_{S,U}` guards, the `JIT_YIELDED` check, and the null-slot check were not converted to 32-bit-safe encodings | **Verified + documented (Sprint 4)**, no code change: the `emit_test32` doc comment now records site-by-site why each remaining plain 64-bit `test` is safe — those operands are genuinely 64-bit (an i64 slot is canonical because every i64-producing op writes the whole slot; a function pointer is 64-bit), so the i32 dirty-high-half hazard cannot arise; every i32 variant goes through `emit_test32`/`emit_icmp32`. The `JIT_YIELDED`/null-slot checks are not value comparisons at all |
+| 1.10 | Shadow-mode cross-check skipped for the entry function — **resolved 2026-12-11** | `jit_work.md:526` | The `jit_shadow` dual-run (JIT vs interpreter) is not applied to the entry path | **Done (Sprint 4)** — the entry stays unshadowed by design (hot path; covered end-to-end by nes-wasm's golden checksum), but the callee-side cross-check is now a CI gate: `tools/shadow_check.sh` builds `--features jit_shadow` and fails on any `[jit_shadow] MISMATCH`. The cross-check lives in the interpreter's OP_CALL path and the entry has been JIT-compiled since Sprint 6, so a fully-compiled module never fires it — the gate drives `userland/test/shadow.wat`, whose `main` uses JIT-rejected `f32.min`, forcing the entry to be interpreted so every helper call is dual-run and compared |
 | 1.11 | `sleep_ms(100)` returns after ~0–1 ms — **fixed 2026-12-11** | `jit_work.md:211` | Same root cause as 1.12: under `run` the sleep was never waited out. `run.rs` now waits it on the PIT counter and the guest's `debug_assert!`s pass unmodified (`Sleep elapsed: ~101ms`) | Misread as a JIT/timer bug; it is the synchronous run loop ignoring `sleep_ms` |
 | 1.12 | Frame pacing inert under synchronous `run` — **fixed 2026-12-11** | `AGENTS.md:137`, `jit_work.md:686` | `commands/run.rs` treated a yield as a no-op and never consulted the pending sleep. It now consumes `take_pending_sleep_ms()` and waits it out (Ctrl+C polled inside), so `run counter.wasm` paces ~1 s instead of ~0 | Chose "honor `Sleeping`" over "document as unpaced", per criterion 5 |
 | 1.13 | Bump heap never frees | `de_work.md:742`, `architecture.md:392` | `dealloc` is a no-op; module bytes, wasm linear memory, and task `Vec`s are reclaimed only at guest reboot | **Fixed 2026-12-11 (`38c3e7c`)** — per-slot bounded arenas (8 × 512 KiB BSS); spawn-time allocations carve from the owner slot's arena and `destroy` resets it wholesale; overflow falls through to the global heap. See *Sprint 3* |
 | 1.14 | JIT code buffer never rewound | `de_work.md:692`, `architecture.md:392` | The 8 MiB JIT buffer only grows; already reached 84% in one spawn-heavy session | Monitored via the `mem` command rather than fixed |
-| 1.15 | JIT opcode coverage + regression tests open | `CONTRIBUTING.md:91`, `:94`, `:251` | The reject list is non-empty and unknown-at-write-time; "teach the JIT one more opcode" is framed as open contributor work; JIT regression tests listed as a starting point | Staged work left for contributors |
+| 1.15 | JIT opcode coverage + regression tests open — **resolved 2026-12-11** | `CONTRIBUTING.md:91`, `:94`, `:251` | The reject list is non-empty and unknown-at-write-time; "teach the JIT one more opcode" is framed as open contributor work; JIT regression tests listed as a starting point | **Done (Sprint 4)** — `docs/jit_opcode_coverage.md` is the committed coverage list (compiled / rejected / compiled-with-a-documented-divergence, with ground-truth full-compile counts); `wasm-test/tests/qemu.rs::qemu_test_jit_coverage` asserts known-good modules compile N/N with zero rejects; `wasm-test/tests/shadow_fixture.rs` checks the shadow fixture's constants host-side against the interpreter |
 
 **Perf footnote (soft):** the NES 16 ms/frame target is "essentially met" at
 **17–18 ms under KVM** (`JIT_Agile_plan.md:3`, `README.md:24`) — a 1–2 ms overshoot
@@ -339,13 +339,29 @@ silently forgotten.
 - **Pacing under `run`:** **DONE 2026-12-11** — chose "honor `Sleeping`" over
   "document as unpaced". `run` paces; `task-run` remains for interleaving.
 
-### Sprint 4 — Coverage & hygiene
+### Sprint 4 — Coverage & hygiene  — **DONE 2026-12-11**
 - Close the **operand-size hardening** items (1.9) or document why each is safe.
+  **Done** — verified site-by-site and documented in the `emit_test32` doc
+  comment (`kernel/src/jit/compile.rs`): the remaining plain 64-bit `test`s are
+  genuinely 64-bit operands with canonical slots, so the i32 dirty-high-half
+  hazard cannot arise; every i32 variant goes through `emit_test32`/`emit_icmp32`.
+  No code change. See deferred item 1.9.
 - Commit a **JIT opcode-coverage list** (which opcodes are rejected, if any) and
   a **JIT regression test** that asserts a known module compiles N/N with zero
-  rejects.
+  rejects. **Done** — `docs/jit_opcode_coverage.md` (compiled / rejected /
+  compiled-with-a-documented-divergence, plus ground-truth full-compile counts)
+  and `wasm-test/tests/qemu.rs::qemu_test_jit_coverage` (pins `n == m` for
+  hello/fib/f32/div_edge/counter and the absolute counts for hello/fib).
 - Re-enable the **shadow-mode cross-check** in CI (not the hot entry path) as a
-  correctness gate.
+  correctness gate. **Done** — `tools/shadow_check.sh` builds the kernel with
+  `--features jit_shadow` into `target-shadow/`, boots it headless, drives
+  `userland/test/shadow.wat` (whose JIT-rejected `f32.min` entry forces the
+  interpreter to dispatch — the only shape that fires the cross-check, since the
+  entry has been JIT-compiled since Sprint 6) plus hello/f32 as sanity checks,
+  and fails on any `[jit_shadow] MISMATCH` or a missing `SHADOW SELFTEST PASS`.
+  `wasm-test/tests/shadow_fixture.rs` checks the fixture's constants host-side
+  against the interpreter. TCG is acceptable for this gate (it asserts
+  correctness, not timing), so it is the one place a shell-launched QEMU is fine.
 
 ---
 

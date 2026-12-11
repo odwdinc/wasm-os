@@ -284,6 +284,44 @@ fn qemu_test_f32() -> Result<(), Error> {
     Ok(())
 }
 
+/// E1 Sprint 4 (item 1.15): the JIT opcode-coverage regression.
+///
+/// Known-good modules must compile **N/N with zero rejects**.  A rejected
+/// function leaves an empty `JIT_FN_TABLE` slot — the silent-hole class that
+/// made gb-wasm diverge and DOOM bogus — so a coverage module that loses one
+/// function fails here instead of showing up as a behaviour change somewhere
+/// else.  The banner is the assertion: `compiled n/m` with `n < m` means
+/// `m - n` rejections, and the `[jit] reject stats:` line that follows names
+/// the opcode.  `want: Some(_)` pins the absolute count for the modules whose
+/// full-compile count is ground truth (observed under KVM); `None` modules
+/// only assert self-consistency (`n == m`).
+#[test]
+#[serial]
+fn qemu_test_jit_coverage() -> Result<(), Error> {
+    let mut guard = get_harness()?;
+    let harness = guard.as_mut().unwrap();
+
+    for (name, want) in [
+        ("hello.wasm", Some(1)),
+        ("fib.wasm", Some(2)),
+        ("f32.wasm", None),
+        ("div_edge.wasm", None),
+        ("counter.wasm", None),
+    ] {
+        harness.send_line(&format!("run {}", name))?;
+        let caps = harness.expect_capture(r"\[jit\] compiled (\d+)/(\d+) functions")?;
+        let n: usize = cap_str(&caps, 1).parse().expect("compiled count is numeric");
+        let m: usize = cap_str(&caps, 2).parse().expect("total count is numeric");
+        assert_eq!(n, m, "{}: {} of {} functions were rejected", name, m - n, m);
+        if let Some(w) = want {
+            assert_eq!(n, w, "{}: compiled count changed from the ground truth", name);
+        }
+        harness.expect_literal("> ")?;
+    }
+
+    Ok(())
+}
+
 /// Pure parsing check for `qemu_test_f32`'s line matcher — no QEMU involved.
 ///
 /// The pattern has to (a) take a whole number rather than a fragment, (b) not

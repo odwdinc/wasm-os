@@ -2616,6 +2616,16 @@ fn emit_icmp32(buf: &mut CodeBuf, cond: Cond) {
 /// leaves bit 32 set even though the WASM result wraps to 0.  A 64-bit
 /// `test rax, rax` then reports "non-zero" for a value that is zero to WASM.
 /// This is the same defect class as [`emit_icmp32`].
+///
+/// The remaining plain `test`s in this file stay 64-bit **on purpose**
+/// (E1 item 1.9, verified site-by-site 2026-12-11): `OP_I64_EQZ`, the
+/// zero-divisor and `-1` guards of [`emit_div_rem`] when `res64` is set,
+/// and the null-slot function-pointer check in [`emit_jit_call`].  Their
+/// operands are genuinely 64-bit — an i64 is zero iff all 64 bits are, and
+/// every i64-producing op writes the whole slot, so those slots are
+/// canonical; a function pointer is a 64-bit quantity.  A dirty high half
+/// (the i32 hazard above) cannot arise for them.  Every i32 variant of the
+/// same check goes through [`emit_test32`] or [`emit_icmp32`].
 fn emit_test32(buf: &mut CodeBuf, reg: Reg) {
     // Rax/Rcx are encodings 0/1, so `0x85 /r` (TEST r/m32, r32) needs no REX.
     buf.emit_u8(0x85);
