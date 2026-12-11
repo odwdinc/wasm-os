@@ -418,6 +418,23 @@ fn alert_lines(kind: wm_core::AlertKind) -> (&'static [&'static [u8]], usize) {
     }
 }
 
+/// True when `r` lies entirely within a *live* GUI window's content area — the
+/// region `paint_windows` re-composites from the kernel surface.  Such a rect
+/// is not the desktop's to restore (see [`restore_rect`]).
+fn in_gui_content(s: &WmState, r: Rect) -> bool {
+    for i in 0..s.windows.len() {
+        if let Some(win) = s.windows[i] {
+            if s.gui[i].has_surface() {
+                let c = win.content();
+                if r.x >= c.x && r.y >= c.y && r.right() <= c.right() && r.bottom() <= c.bottom() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Restore whatever was underneath a dirty rect: gray desktop below the menu
 /// bar, and the menu-bar strip (idempotent full redraw) if the rect touches it.
 /// Windows are repainted wholesale afterwards by [`paint_windows`], so this
@@ -427,6 +444,13 @@ fn restore_rect(r: Rect, w: i32, h: i32, s: &WmState) {
         Some(r) => r,
         None => return,
     };
+    // A rect fully inside a live GUI window's content is not the desktop's to
+    // restore: `paint_windows` re-composites the app's surface over it right
+    // after (and `draw_gui` only touches the letterbox bars).  Graying it here
+    // would flash gray over the app's frame on a single-buffered display.
+    if in_gui_content(s, r) {
+        return;
+    }
     let desk_top = r.y.max(MENUBAR_H);
     if r.bottom() > desk_top {
         unsafe { fb_rect(r.x, desk_top, r.w, r.bottom() - desk_top, DESKTOP_GRAY as i32) };

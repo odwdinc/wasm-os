@@ -9,9 +9,9 @@
 //! buttons.  Immediate mode via `fb_rect`/`fb_text` only.
 //! (The optional 2 px drop shadow is a stretch item — skipped.)
 use crate::wm_core::{
-    format_exit_banner, fmt_u32, ConsoleView, GuiView, Rect, TaskManagerView, Window, FOCUS_NONE,
-    LINE_MAX, TITLEBAR_H, TM_COL_ID, TM_COL_NAME, TM_COL_STATE, TM_COL_UP, TM_COL_WIN, TM_HDR_H,
-    TM_HEADERS, TM_ROW_H, tm_kill_btn, tm_refresh_btn, tm_row_rect,
+    format_exit_banner, fmt_u32, letterbox_rect, ConsoleView, GuiView, Rect, TaskManagerView,
+    Window, FOCUS_NONE, LINE_MAX, TITLEBAR_H, TM_COL_ID, TM_COL_NAME, TM_COL_STATE, TM_COL_UP,
+    TM_COL_WIN, TM_HDR_H, TM_HEADERS, TM_ROW_H, tm_kill_btn, tm_refresh_btn, tm_row_rect,
 };
 // Inverted-video highlight + disabled grey: the same pair the menu hover, the
 // alert's default button and the dropdown's disabled items use (crate-root
@@ -109,7 +109,13 @@ fn draw_gui(win: &Window, g: &GuiView) {
     unsafe {
         let c = win.content();
         if !g.exited {
-            fb_rect(c.x, c.y, c.w, c.h, CON_BG as i32);
+            // Letterbox surround only.  The composited sub-rect is left
+            // untouched so `win_blit` — called immediately after by
+            // `paint_windows` — overwrites the app's frame in place.  Erasing
+            // it to black here would flash black over the frame on a
+            // single-buffered display: once per surface update *and* once per
+            // cursor move, because the damage path repaints every window.
+            fill_letterbox_bars(c, letterbox_rect(c, g.native_w, g.native_h));
             return;
         }
         fb_rect(c.x, c.y, c.w, c.h, WIN_BG as i32);
@@ -127,6 +133,28 @@ fn draw_gui(win: &Window, g: &GuiView) {
         let x = c.x + (c.w - n as i32 * row) / 2;
         let y = c.y + (c.h - row) / 2;
         fb_text(x, y, buf.as_ptr() as i32, n as i32, WIN_FG as i32, WIN_BG as i32, 1);
+    }
+}
+
+/// Fill the bars around an app's aspect-correct frame: `content` minus the
+/// composited sub-rect `lb`.  The bars are always black, so on a steady frame
+/// this is a no-op; it exists so the surround is defined before the first
+/// composite and after a resize.  Deliberately does *not* touch the sub-rect —
+/// see [`draw_gui`].
+fn fill_letterbox_bars(c: Rect, lb: Rect) {
+    unsafe {
+        if lb.y > c.y {
+            fb_rect(c.x, c.y, c.w, lb.y - c.y, CON_BG as i32);
+        }
+        if c.bottom() > lb.bottom() {
+            fb_rect(c.x, lb.bottom(), c.w, c.bottom() - lb.bottom(), CON_BG as i32);
+        }
+        if lb.x > c.x {
+            fb_rect(c.x, lb.y, lb.x - c.x, lb.h, CON_BG as i32);
+        }
+        if c.right() > lb.right() {
+            fb_rect(lb.right(), lb.y, c.right() - lb.right(), lb.h, CON_BG as i32);
+        }
     }
 }
 
