@@ -13,6 +13,7 @@ name = "gb"
 [dependencies]
 rgy = { git = "https://github.com/YushiOMOTE/rgy" }
 wee_alloc = { version = "0.4", default-features = false }
+ufmt = "0.2"
 
 [profile.release]
 opt-level = 3
