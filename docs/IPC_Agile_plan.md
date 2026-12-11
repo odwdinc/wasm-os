@@ -1,14 +1,15 @@
 # Epic: IPC — WASM apps calling functions in other WASM apps
 
-> **Status (2026-12-10).** **Sprints 0–1 complete** — kernel IPC core in
-> (`wasm/ipc.rs` mailbox + 7 `ipc.*` host fns, registry 47 → 54/64, blocked
-> task state, deadline pump, death cleanup; 20 unit tests) and the first
-> live cross-task RPC demonstrated (`userland/ipc_srv` + `userland/ipc_cli`
-> under QEMU: happy path, error matrix, timeout, death).  Sprint 1 also
-> surfaced and fixed two kernel bugs the one-module-at-a-time era hid:
-> entry-arg underflow and **JIT multi-module context contamination** (per-slot
-> JIT ctx snapshots + per-task host-call state — details in the work log).
-> Next: Sprint 2 (E2E suite, cycle detection, `ipc dump`, docs). Work log in
+> **Status (2026-12-10).** **Epic complete — Sprints 0–2.**  Sprint 0:
+> kernel IPC core (`wasm/ipc.rs` mailbox + 7 `ipc.*` host fns, registry
+> 47 → 54/64, blocked task state, deadline pump, death cleanup).  Sprint 1:
+> first live cross-task RPC (`userland/ipc_srv` + `userland/ipc_cli` under
+> QEMU: happy path, error matrix, timeout, death) — and two kernel bugs the
+> one-module-at-a-time era hid, fixed (entry-arg underflow; **JIT
+> multi-module context contamination** — per-slot JIT ctx snapshots +
+> per-task host-call state).  Sprint 2: the full error matrix as a QEMU E2E
+> test (`qemu_test_ipc`), cycle detection (`-9` blocked-chain walk at block
+> time), the `ipc dump` shell command, and docs.  Details in the work log
 > [`ipc_work.md`](ipc_work.md), following the
 > [`WM_Agile_plan.md`](WM_Agile_plan.md) / [`jit_work.md`](jit_work.md)
 > convention.
@@ -27,11 +28,11 @@
 
 ## Milestone 1 (the ask)
 
-- [ ] `ipc.call` — caller blocks, callee responds, result returned (Sprint 0/1)
+- [x] `ipc.call` — caller blocks, callee responds, result returned (Sprint 0/1)
 - [x] Callee-side poll API (`recv`/`arg`/`respond`) (Sprint 0)
-- [ ] Error paths: unknown callee, self-call, timeout, callee death, busy (Sprint 0/2)
-- [ ] Userland service + client example apps (Sprint 1)
-- [ ] QEMU E2E suite + `ipc dump` debug command + docs (Sprint 2)
+- [x] Error paths: unknown callee, self-call, timeout, callee death, busy (Sprint 0/2)
+- [x] Userland service + client example apps (Sprint 1)
+- [x] QEMU E2E suite + `ipc dump` debug command + docs (Sprint 2)
 
 | Milestone item | Sprint |
 |---|---|
@@ -301,20 +302,31 @@ regression green (98 tests incl. 9 QEMU E2E).
 ### Sprint 2 — E2E, hardening, docs
 
 **Deliverables:**
-- [ ] `wasm-test/tests/qemu.rs::qemu_test_ipc` — full path + error matrix:
+- [x] `wasm-test/tests/qemu.rs::qemu_test_ipc` — full path + error matrix:
       happy (`7`), unknown callee (`-1`), self-call (`-2`), timeout (`-3`,
       srv hang mode + short deadline), callee death (`-4`, `task-kill`
-      mid-call), busy (`-5`, two cli's racing one srv)
-- [ ] Cycle detection: blocked-chain walk at block time → `-9` (A→B→A can no
-      longer wedge both tasks; both get their turn back immediately)
-- [ ] `ipc` shell command (`ipc dump`): per-slot mailbox + blocked table
-- [ ] Docs: `architecture.md` § "IPC (`wasm/ipc.rs`)" + Host Interface table;
+      mid-call), busy (`-5`).  *Deviation: the plan's "two cli's racing one
+      srv" can't exist with the 2-slot pool, and a timed-out caller that
+      exits has its request swept by its own `destroy` — so busy is
+      demonstrated with a new `ipc_cli 3` mode: after the timeout the still
+      **alive** caller resubmits and gets `-5` (the same kernel path), while
+      a live `ipc dump` inside its sleep window shows the stale request.*
+- [x] Cycle detection: blocked-chain walk at block time → `-9` (A→B→A can no
+      longer wedge both tasks).  Implemented as `IpcState::would_cycle`,
+      called from `submit` before arming the block; unit-tested at the core
+      level (the engine fast path it rejects through is the one every other
+      pre-block error already uses).
+- [x] `ipc` shell command (`ipc dump`): per-slot mailbox + blocked table
+      (`kernel/src/shell/commands/ipc.rs` + `engine::instance_name` +
+      `IpcState::dump`)
+- [x] Docs: `architecture.md` § "IPC (`wasm/ipc.rs`)" + Host Interface table;
       `AGENTS.md` ipc host-fn table + registry count + epic status;
       `docs/ipc_work.md` work log
 
-**Success:** all E2E cases green under the MCP QEMU; regression sweep green
-(hello/arith/collatz/counter/fib/primes/httpd/wm/nes golden tests); docs
-landed.
+**Success:** ✅ all E2E cases green (`qemu_test_ipc` drives the whole matrix
+in one session, including a live `ipc dump` assertion twice); regression
+sweep green — 103 tests (ipc 24, qemu E2E 10, userland 9, mouse 6, keyboard
+7, i32_ops 10, wm_core 37); docs landed.
 
 ---
 

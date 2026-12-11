@@ -177,3 +177,73 @@ this kernel has had.
 
 **Next:** Sprint 2 — QEMU E2E suite for the IPC matrix, cycle detection
 (`-9`), `ipc dump` shell command, architecture/AGENTS docs.
+
+---
+
+## 2026-12-10 — Sprint 2: E2E matrix, cycle guard, `ipc dump`, docs (epic complete)
+
+**Delivered:** the full error matrix as a live QEMU E2E test, the A→B→A
+cycle guard (`-9`), the `ipc dump` debug command, and the architecture /
+AGENTS / plan docs.  Regression: **103 tests green** (ipc 24, qemu E2E 10,
+userland 9, mouse 6, keyboard 7, i32_ops 10, wm_core 37).
+
+| Piece | Where |
+|---|---|
+| Cycle guard: `would_cycle` blocked-chain walk, called from `submit` at block time → `-9` | `kernel/src/wasm/ipc.rs` (+ `blocked_on` accessor) |
+| `ipc dump`: per-slot mailbox + blocked-record table | `kernel/src/shell/commands/ipc.rs` (new) + dispatch, help line |
+| `IpcState::dump` snapshot + `SlotDump` (everything the command prints, flat copy) | `ipc.rs` |
+| Instance-name accessor for the command | `engine.rs::instance_name` |
+| E2E: happy + `-1/-2/-7/-6` + `-3` (with live `ipc dump` mid-block) + `-4` (kill mid-call) + `-5` | `wasm-test/tests/qemu.rs::qemu_test_ipc` |
+| Busy demo mode: timeout → 2 s alive window → resubmit → `-5` | `userland/ipc_cli/ipc_cli.wat` (mode 3, `env.sleep_ms` import) |
+| Cycle + dump unit tests (4 new; one Sprint 0 test re-aimed) | `wasm-test/tests/ipc.rs` |
+
+### E2E coverage (`qemu_test_ipc`, one shared QEMU session)
+
+1. happy: `add(3,4)=7 sub(9,4)=5 mul(6,7)=42 fib(10)=55 fib(20)=6765`
+2. fast-path errors: unknown callee `-1`, self `-2`, argc `-7`, bad ptr `-6`
+3. timeout `-3`: hang-mode srv + 5 s deadline; **while the client is
+   blocked**, `ipc dump` shows both sides — srv's mailbox `request from
+   slot 1 - func "add", argc 2 3 4` and the client's `blocked: waiting on
+   slot 0, deadline tick N`
+4. death `-4`: `task-kill` the hang server mid-call
+5. busy `-5`: new `ipc_cli 3` mode — timeout, 2 s sleep (dump shows the
+   stale request still in the mailbox), resubmit → `-5`
+
+### Deviations / findings worth remembering
+
+- **The plan's busy scenario ("two cli's racing one srv") is impossible**
+  with `MAX_INSTANCES = 2` — a server plus two clients can't coexist.  And
+  a timed-out caller that *exits* doesn't leave a stale request either:
+  its `destroy` → `cancel_waiters_for` sweeps its own outgoing request
+  (step 2).  Stale requests only outlive the caller while the caller is
+  still alive — so the E2E demos `-5` with a live resubmitter, which is
+  also the honest user-visible behaviour.
+- **Cycle detection landed in the pure core, not the engine wrapper**:
+  `submit` walks the chain itself, so the `-9` status is recorded through
+  the same `note_error` path as every other fast-path rejection.  With
+  2 slots the walk is the A→B→A shape; the `IPC_SLOTS` hop bound is
+  belt-and-braces for a future request queue.  Not reachable E2E with the
+  current userland (only `ipc_cli` calls, and its callee name is fixed) —
+  covered by unit tests instead.
+- **`dead_caller_that_was_itself_blocked` had to be re-aimed**: the Sprint 0
+  version hand-built the A→B→A wedge (both blocked) to exercise
+  `cancel_waiters` cleanup — a state the cycle guard now rejects at submit
+  time, which is exactly the point of the guard.  The test now asserts the
+  rejection + the reachable cleanup paths.
+- **Test-side gotcha (cost two 180 s timeouts):** the serial stream through
+  the test PTY has `\r\r\n` line endings (kernel serial driver emits
+  `\r\n`, the PTY's ONLCR doubles the CR), and the shell prompt is drawn
+  as `\r\x1b[0K> \x1b[{col}G` by the line editor.  Anchor multi-line
+  captures on the prompt bytes (`\x1b\[0K> `), never on `\n>`.
+
+### Verification
+
+- `cargo build --package kernel`: clean (warnings all the established
+  `static_mut_refs` pattern).
+- `wasm-test`: 103/103 green, including the 10-test QEMU E2E session
+  (~18 s with the two 5 s deadline waits).
+- Disk image rebuilt via `tools/build-image.sh debug`; `ipc_cli.wasm`
+  rebuilt via `wat2wasm` (mode 3).
+
+**Epic status:** complete (Sprints 0–2).  Future work per the plan: request
+queues, caller identity, more slots.

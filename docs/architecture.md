@@ -165,6 +165,8 @@ IRQ-driven mouse with a software demux against the keyboard:
 | `<name> [args...]` | `shell/mod.rs` | Auto-spawn: if `<name>.wasm` exists on the filesystem, equivalent to `task-run <name>.wasm [args...]` |
 | `task-kill <id>` | `tasks.rs` | Kill a task by ID (alias: `kill`) |
 | `tasks` | `tasks.rs` | List all tasks with state |
+| `mouse [dx dy btn]` | `mouse.rs` | Cursor state; `<dx> <dy> <btn>` injects a PS/2-style packet |
+| `ipc [dump]` | `ipc.rs` | Per-slot IPC mailbox + blocked-record table (`ipc dump`) |
 
 ### Filesystem (`fs/`)
 
@@ -244,6 +246,37 @@ See [wasm-runtime.md](wasm-runtime.md) for full details.
 - **`engine.rs`** — instance pool, host function registry, `spawn`/`start_task`/`resume_task`/`destroy` API; per-task 256 KiB fiber stacks for cooperative yield/resume
 - **`interp.rs`** — stack machine interpreter; fixed-size arrays plus heap-boxed call frames
 - **`task.rs`** — cooperative task wrapper; integrates with `scheduler.rs`
+- **`ipc.rs`** — inter-task RPC mailbox state machine (pure core; § IPC below)
+
+### IPC (`wasm/ipc.rs`)
+
+Inter-task RPC — a task calls an exported function of another task by name.
+One single-slot mailbox per *callee* plus one blocked record per *caller*;
+the kernel only moves messages — it never re-enters another task's
+interpreter.  Epic plan: [IPC_Agile_plan.md](IPC_Agile_plan.md).
+
+- **Caller** (`ipc.call`): resolves the callee task by name, validates the
+  export against the callee module, copies the request into the callee's
+  mailbox, then blocks through the same fiber switch `env.yield` uses.  It
+  resumes inside the host fn with the callee's result, or a
+  timeout/deadline/error code.
+- **Callee** (`ipc.recv` / `argc` / `arg` / `func_name` / `respond`): polls
+  its mailbox from its own loop, dispatches via normal internal wasm calls,
+  responds.  Identity is the function *name*, not an export index.
+- **Scheduler** (`ipc::pump()` each iteration): expires deadlines → `-3`.
+- **Lifecycle** (`engine::destroy` → `ipc::cancel_waiters_for`): waiters on
+  a dead callee unblock with `-4`; the dead slot's own mailbox and blocked
+  record are swept, so slot reuse can never inherit them.
+- **Cycle guard** (`IpcState::would_cycle`, checked at block time): a
+  blocked-chain walk rejects A→B→A with `-9` — at `MAX_INSTANCES = 2` the
+  two-task wedge cannot form.
+- **Debug**: the `ipc` shell command (`ipc dump`) prints each slot's
+  mailbox + blocked record.
+
+Timeout ≠ cancellation: a timed-out request stays in the callee mailbox
+until the callee responds to it (late responses are dropped) or the caller
+dies (its destroy sweeps it).  One request per callee; a request queue is
+future work.
 
 ### JIT (`jit/`)
 
@@ -334,6 +367,21 @@ All imports are resolved by name at instantiation time via the host function reg
 | `"net"."udp_recv"` | `(param i32 i32 i32) → i32` | Receive UDP datagram (handle, ptr, cap); returns byte count, or 0 if none pending or on error (non-blocking) |
 | `"net"."udp_close"` | `(param i32) → i32` | Close UDP socket; always returns 0 |
 
-The registry capacity is `MAX_HOST_FUNCS = 64`; 47 are registered (33 `env` + 14 `net`
-built-ins).  Additional functions can be registered via `engine::register_host`
+**IPC host functions (registered under `"ipc"`):**
+
+Inter-task RPC (see § IPC above).  The caller blocks in a kernel mailbox;
+the callee polls and responds from its own loop.
+
+| Import | Signature | Description |
+|---|---|---|
+| `"ipc"."call"` | `(param i32 i32 i32 i32 i32 i32 i32) → i64` | Blocking RPC `(callee_name_ptr, callee_name_len, func_name_ptr, func_name_len, args_ptr, argc, timeout_ms)`; returns the callee's result, or a negative error code (`-1` no task, `-2` self, `-3` timeout, `-4` callee died, `-5` mailbox busy, `-6` bad ptr, `-7` argc, `-8` not exported, `-9` call cycle, `-10` foreground context); `timeout_ms ≤ 0` blocks forever |
+| `"ipc"."status"` | `() → i32` | Last `ipc.call` status for this task: 0 = ok, negative = error code (disambiguates a legitimately-negative result) |
+| `"ipc"."recv"` | `() → i32` | 1 if a request is pending for this task, 0 if none (peek, non-blocking) |
+| `"ipc"."argc"` | `() → i32` | Arg count of the pending request (0 if none) |
+| `"ipc"."arg"` | `(param i32) → i32` | Arg `i` of the pending request (0 if out of range) |
+| `"ipc"."func_name"` | `(param i32 i32) → i32` | Copy the pending request's function name into memory (dst, cap); returns bytes copied, -1 if none |
+| `"ipc"."respond"` | `(param i64) → i32` | Complete the pending request with `result` and unblock the caller; 0 on success, -1 if no request is pending |
+
+The registry capacity is `MAX_HOST_FUNCS = 64`; 54 are registered (33 `env` + 14 `net`
++ 7 `ipc` built-ins).  Additional functions can be registered via `engine::register_host`
 before any module is spawned.
