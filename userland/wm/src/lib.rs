@@ -46,6 +46,10 @@ extern "C" {
     fn task_list(dst: i32, cap: i32) -> i32;
     fn console_read(handle: i32, dst: i32, cap: i32, clear: i32) -> i32;
     fn task_exit_code(handle: i32) -> i32;
+    // DE epic (Sprint 3): GUI window surfaces.
+    fn win_attach(handle: i32, w: i32, h: i32) -> i32;
+    fn win_blit(surf: i32, dx: i32, dy: i32, dw: i32, dh: i32) -> i32;
+    fn win_version(surf: i32) -> i32;
     fn input_focus(handle: i32) -> i32;
 }
 
@@ -377,6 +381,13 @@ fn alert_lines(kind: wm_core::AlertKind) -> (&'static [&'static [u8]], usize) {
             &[b"Could not launch" as &[u8], b"app (pool full?)" as &[u8]],
             2,
         ),
+        // DE epic (Sprint 3): the app *did* launch — the kernel surface pool
+        // (4 slots) is full, so it cannot render windowed.  Distinct from
+        // `Error` so the user is not told the launch failed.
+        wm_core::AlertKind::NoSurface => (
+            &[b"Surface pool full" as &[u8], b"app cannot window" as &[u8]],
+            2,
+        ),
     }
 }
 
@@ -416,9 +427,26 @@ fn paint_windows(s: &WmState) {
     for i in order {
         if i != usize::MAX {
             if let Some(win) = s.windows[i] {
-                let con = if win.task.is_some() { Some(&s.console[i]) } else { None };
+                let g = &s.gui[i];
+                let gui = if g.is_gui() { Some(g) } else { None };
+                let con = if win.task.is_some() && gui.is_none() {
+                    Some(&s.console[i])
+                } else {
+                    None
+                };
                 let focused = s.focus_idx == i as u32;
-                draw::draw_window(&win, con, focused);
+                draw::draw_window(&win, con, gui, focused);
+                // DE epic (Sprint 3): composite the app's surface into the
+                // aspect-correct sub-rect (letterboxed).  The window layer is
+                // repainted wholesale on damage, so re-compositing here keeps the
+                // on-screen pixels matching the surface; z-order is preserved
+                // because higher windows paint after and overwrite the overlap.
+                // Skipped once the task has died — `engine::destroy` detached
+                // the surface, so there is nothing left to composite.
+                if let Some(g) = gui.filter(|g| g.has_surface()) {
+                    let dst = wm_core::letterbox_rect(win.content(), g.native_w, g.native_h);
+                    unsafe { win_blit(g.surf, dst.x, dst.y, dst.w, dst.h) };
+                }
             }
         }
     }
@@ -561,6 +589,31 @@ fn sync_focus(s: &WmState) {
         if handle != LAST_ROUTED {
             input_focus(handle);
             LAST_ROUTED = handle;
+        }
+    }
+}
+
+// ── Launch argument ────────────────────────────────────────────────────────────
+
+/// DE epic (Sprint 3): a GUI app renders into its kernel surface, not the
+/// framebuffer, so a new frame is invisible until the WM re-composites it.
+/// Poll each live GUI window's `win_version`; on a change, damage the window's
+/// content rect so the damage redraw (`paint_windows` → `win_blit`) shows the
+/// new frame.  This is the only sync between the app's blit cadence and the
+/// WM's redraw — no locks are held across tasks.  Windows whose task has died
+/// are skipped: the kernel detached their surface, so there is no version left
+/// to poll and `win_version` would only ever report the out-of-range 0.
+fn sync_gui_frames(s: &mut WmState) {
+    for i in 0..s.windows.len() {
+        if !s.gui[i].has_surface() {
+            continue;
+        }
+        let cur = unsafe { win_version(s.gui[i].surf) } as u32;
+        if cur != s.gui[i].last_version {
+            s.gui[i].last_version = cur;
+            if let Some(win) = s.windows[i] {
+                s.dirty.add(win.content());
+            }
         }
     }
 }
@@ -1144,6 +1197,34 @@ pub extern "C" fn main() {
             // flags bit0 = enable console capture (Sprint 2 console windows).
             let handle = unsafe { task_spawn(nbuf.as_ptr() as i32, nlen as i32, 0, 0, 1) };
             state.complete_spawn(icon, handle);
+            // DE epic (Sprint 3): known GUI apps get a window surface at their
+            // native size; the WM composites it into the window (paint_windows).
+            // Console apps (not in the GUI table) keep the Sprint-2 terminal.
+            if handle >= 0 {
+                let gui_size = state
+                    .icons
+                    .get(icon)
+                    .and_then(|o| o.as_ref())
+                    .and_then(|ic| wm_core::gui_native_size(ic.name()));
+                if let Some((nw, nh)) = gui_size {
+                    let surf = unsafe { win_attach(handle, nw, nh) };
+                    if surf >= 0 {
+                        if let Some(wi) = state
+                            .windows
+                            .iter()
+                            .position(|w| w.as_ref().map_or(false, |w| w.task == Some(handle as u32)))
+                        {
+                            state.mark_gui(wi, surf, nw, nh);
+                        }
+                    } else {
+                        // DE epic (Sprint 3): the surface pool (4 slots) is full,
+                        // or the native size is over the kernel cap.  The task is
+                        // running and its window is open — it just cannot render
+                        // windowed — so say so rather than failing silently.
+                        state.open_alert(wm_core::AlertKind::NoSurface);
+                    }
+                }
+            }
         }
         if let Some(handle) = state.take_kill() {
             unsafe { task_kill(handle as i32) };
@@ -1155,6 +1236,10 @@ pub extern "C" fn main() {
         drain_consoles(&mut state);
         scan_exits(&mut state);
         sync_focus(&state);
+        // DE epic (Sprint 3): poll GUI surface versions — a new app frame lives
+        // in the surface, not the framebuffer, so damage the window to force a
+        // re-composite.
+        sync_gui_frames(&mut state);
 
         if !state.dirty.is_empty() {
             // Damage redraw: restore each dirty rect's underlying desktop /

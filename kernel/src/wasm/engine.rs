@@ -29,7 +29,7 @@ use super::loader::{load, find_export, read_memory_min_pages, for_each_func_impo
 use super::interp::{Interpreter, InterpError, HostFn, MAX_FUNCS, MAX_TYPES, MAX_TABLE,
                     STACK_DEPTH, read_i32_leb128};
 use super::ipc;
-use super::{console, input};
+use super::{console, input, surface};
 use alloc::vec::Vec;
 
 // ── Per-task fiber stacks (cooperative coroutine switching) ───────────────────
@@ -1167,7 +1167,15 @@ fn host_fb_blit(vstack: &mut [i64], vsp: &mut usize, mem: &mut [u8]) -> Result<(
     // accesses, so neither the WASM offset nor the host backing buffer need
     // any particular alignment.
     let t0 = crate::drivers::pit::rdtsc();
-    crate::vga::blit_rgb32(&mem[ptr..end], width, height);
+    // DE epic (Sprint 3): if this task owns a window surface, redirect the blit
+    // into it (the WM composites the surface into a window); otherwise blit to
+    // the global framebuffer exactly as before — `task-run nes` is unchanged.
+    let slot = unsafe { CURRENT_TASK_SLOT };
+    if let Some(idx) = crate::wasm::surface::surface_of_task(slot) {
+        crate::wasm::surface::blit_frame(idx, &mem[ptr..end], width, height);
+    } else {
+        crate::vga::blit_rgb32(&mem[ptr..end], width, height);
+    }
     FB_BLIT_CYCLES.fetch_add(crate::drivers::pit::rdtsc().saturating_sub(t0), Ordering::Relaxed);
     FB_BLIT_CALLS.fetch_add(1, Ordering::Relaxed);
     Ok(())
@@ -1746,6 +1754,8 @@ fn host_ipc_status(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Resu
 /// counts must match the engine pool (same contract as the IPC assert).
 const _: () = assert!(console::CONSOLE_SLOTS == MAX_INSTANCES);
 const _: () = assert!(input::INPUT_SLOTS == MAX_INSTANCES);
+// DE epic (Sprint 3): the surface redirect map is per-task-slot too.
+const _: () = assert!(surface::TASK_SLOTS == MAX_INSTANCES);
 
 /// `task_spawn(name_ptr, name_len, args_ptr, argc, flags) → i32`
 ///
@@ -1978,6 +1988,64 @@ fn host_task_exit_code(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> 
     push_result(vstack, vsp, exit_code(handle) as i64)
 }
 
+// ── DE epic (Sprint 3): GUI window surfaces ───────────────────────────────────
+//
+// A GUI app (nes/gb/doom) renders full frames via `env.fb_blit`.  When the WM
+// attaches a surface to the app's slot (`win_attach`), `host_fb_blit` redirects
+// those frames into the surface; the WM then composites the surface into its
+// window (`win_blit`, scaled nearest-neighbour) and polls `win_version` to know
+// when a new frame has landed.  The app is never modified.
+
+/// `win_attach(handle, w, h) → i32` — attach a GUI window surface of logical
+/// size `w × h` to the task at pool handle `handle`.  Returns the surface index
+/// (≥ 0), or -1 when the handle/size is invalid or the surface pool is full (the
+/// WM shows an alert).  See [`surface::SurfaceState::attach`].
+fn host_win_attach(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
+    if *vsp < 3 { return Err(InterpError::StackUnderflow); }
+    let h      = vstack[*vsp - 1] as usize;
+    let w      = vstack[*vsp - 2] as usize;
+    let handle = vstack[*vsp - 3] as usize;
+    *vsp -= 3;
+    // The wrapper maps pool-exhaustion / bad args to -1.
+    push_result(vstack, vsp, surface::attach(handle, w, h) as i64)
+}
+
+/// `win_blit(surf, dx, dy, dw, dh) → i32` — composite GUI surface `surf` into
+/// the global framebuffer at the destination rect `(dx, dy, dw, dh)`, scaled
+/// nearest-neighbour and clipped to the screen (one lock).  Aspect ratio is the
+/// WM's job — it passes the letterboxed rect.  0 on success, -1 invalid surface.
+fn host_win_blit(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
+    if *vsp < 5 { return Err(InterpError::StackUnderflow); }
+    let dh   = vstack[*vsp - 1] as usize;
+    let dw   = vstack[*vsp - 2] as usize;
+    let dy   = vstack[*vsp - 3] as i32;
+    let dx   = vstack[*vsp - 4] as i32;
+    let surf = vstack[*vsp - 5] as usize;
+    *vsp -= 5;
+    let (sw, sh) = surface::dims(surf);
+    if sw == 0 || sh == 0 { return push_result(vstack, vsp, -1); }
+    match surface::buffer(surf) {
+        Some(buf) => {
+            // The surface is stored at a fixed SURF_MAX_W stride, not packed.
+            let stride = surface::SURF_MAX_W * surface::SURF_BPP;
+            crate::vga::blit_scaled_nearest(buf, sw, sh, stride, dx, dy, dw, dh);
+            push_result(vstack, vsp, 0)
+        }
+        None => push_result(vstack, vsp, -1),
+    }
+}
+
+/// `win_version(surf) → i32` — the surface's version counter, bumped on every
+/// redirected blit.  The WM compares this to its last-seen value to decide when
+/// to re-composite; it is the only sync between the app's blit cadence and the
+/// WM's redraw (no locks are held across tasks).
+fn host_win_version(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
+    if *vsp < 1 { return Err(InterpError::StackUnderflow); }
+    let surf = vstack[*vsp - 1] as usize;
+    *vsp -= 1;
+    push_result(vstack, vsp, surface::version(surf) as i64)
+}
+
 /// `input_focus(handle) → i32` — set the keyboard-routing target to pool
 /// handle `handle` (the WM sets this to the frontmost app window).  A
 /// negative handle clears focus (the shell keeps keys again).  The handle
@@ -2094,6 +2162,10 @@ pub fn init_host_fns() {
     register_host("env", "task_list",    host_task_list);
     register_host("env", "task_self",    host_task_self);
     register_host("env", "task_exit_code", host_task_exit_code);
+    // DE epic (Sprint 3): GUI window surfaces.
+    register_host("env", "win_attach",  host_win_attach);
+    register_host("env", "win_blit",    host_win_blit);
+    register_host("env", "win_version", host_win_version);
     register_host("env", "fs_list",      host_fs_list);
     register_host("env", "console_read", host_console_read);
     register_host("env", "input_focus",  host_input_focus);
@@ -2463,6 +2535,11 @@ pub fn destroy(handle: usize) {
         // console ring deliberately survives (the WM drains a dead app's
         // final output for its exit banner); `spawn` resets it on slot reuse.
         crate::wasm::input::slot_died(handle);
+        // DE epic (Sprint 3): detach any window surface this task owned, so a
+        // dead GUI app stops redirecting its (now-gone) blits and its slot can
+        // be reused.  The WM notices the task is gone via `task_list` and stops
+        // compositing; the surface buffer is overwritten on the next attach.
+        crate::wasm::surface::detach_task(handle);
         // Drop the slot's JIT ctx snapshot (IPC epic, Sprint 1) — a reused
         // slot snapshots afresh at spawn.
         JIT_CTX[handle] = None;

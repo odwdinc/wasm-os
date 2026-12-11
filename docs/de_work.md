@@ -299,3 +299,116 @@ and thrown away.  `wm de` golden-pixels the console view + exit banner.
 | Live: focus matrix (kbdtest) | app focused → keys echoed; desktop click → focus cleared → keys to shell; window re-click → focus restored |
 
 ### Next — Sprint 3: GUI windows (surface redirection, scaled composite)
+
+---
+
+## 2026-12-11 — Sprint 3: GUI windows (surfaces + scaled composite)
+
+**Delivered:** GUI apps run *inside* their window.  A task the WM marks as a
+GUI app gets a kernel **surface** (`env.win_attach`); every `env.fb_blit` it
+issues is redirected into that surface instead of the shared framebuffer, and
+the WM composites the surface into the window's content rect — nearest-neighbour
+scaled, aspect preserved, letterboxed — with one `env.win_blit` per dirty
+frame.  **Zero app changes:** `nes`/`doom`/`gb` still call `env.fb_blit` and
+know nothing about windows, and a task with no surface attached takes today's
+global-framebuffer path unchanged (`task-run nes.wasm` is byte-identical).
+
+| Piece | Where |
+|---|---|
+| `SurfaceState` pool (4 reusable slots × 640×400×4 ≈ **3.9 MiB** BSS), `write_frame` stride copy, `static mut` wrappers | `kernel/src/wasm/surface.rs` (new, pure core + wrappers, `#[path]`-host-tested) |
+| `blit_scaled_nearest` — nearest-neighbour scale into a clipped dest rect, one `WRITER` lock, explicit `src_stride` | `kernel/src/vga.rs` |
+| `host_fb_blit` redirection (attached slot → surface, else today's path); `win_attach` / `win_blit` / `win_version`; auto-detach in `destroy`; `TASK_SLOTS == MAX_INSTANCES` assert | `kernel/src/wasm/engine.rs` |
+| `GUI_APPS` table + `gui_native_size`, `GuiView` (surf / native size / version / exited / exit_code), `letterbox_rect`, `mark_gui` / `mark_gui_exited`, `note_task_gone` GUI branch, `AlertKind::NoSurface` | `userland/wm/src/core.rs` |
+| `draw_window(…, gui: Option<&GuiView>, …)`; `draw_gui` — letterbox surround while running, centred exit banner once the task dies | `userland/wm/src/draw.rs` |
+| attach at launch, `sync_gui_frames` (version poll → damage), composite in `paint_windows`, exhaustion alert | `userland/wm/src/lib.rs` |
+| 14 host tests (pool attach/detach/exhaustion/re-attach, `write_frame` clamping) | `wasm-test/tests/surface.rs` (new) |
+| 7 new core tests (`gui_native_size`, `letterbox_rect` ×3 incl. a contain-invariant property sweep, `GuiView` liveness, GUI exit banner, `NoSurface` buttons) | `wasm-test/tests/wm_core.rs` |
+| `surface_probe.wat` — live QEMU probe of every surface fn + the error matrix | `userland/test/` |
+
+### Deviations from the plan
+
+1. **Fixed pool, not a bump arena — and 3.9 MiB, not 1.2 MiB.**  The plan
+   sketched a bump arena at ≤ 320×240×4 ≈ 1.2 MiB.  A bump arena cannot reclaim,
+   and this sprint must free a surface when its task dies (spawn/kill cycles),
+   so the pool is 4 reusable slots; and DOOM blits **640×400**, which the
+   320×240 cap would reject, so each slot is sized for it.  Same "no OOM panic —
+   `-1` when exhausted" contract the plan asked for.  Cost: ~2.7 MiB more BSS
+   than planned (still inside `-m 1G`).
+2. **No default size for an unlisted GUI app.**  The plan said "known apps
+   nes/doom/gb-wasm, else default 256×240".  `gui_native_size` returns `None`
+   for anything unlisted, so such an app gets **no surface** and its `fb_blit`
+   would hit the *global* framebuffer — stomping the WM's desktop (GUI mode
+   mutes VGA *text*, not `fb_blit`).  Latent today (nes/doom/gb are the only
+   framebuffer apps on disk) but it is a real hole; closing it means either a
+   default size or a kernel-side "GUI mode ⇒ block unattached `fb_blit`" guard.
+   **Left open for Sprint 5.**
+3. **Registry is 67, not the planned 66.**  46 `env` + 14 `net` + 7 `ipc`.  The
+   plan's Sprint-0 tally missed `task_exit_code` (Sprint 2), so its "+3 → 66"
+   was already stale.  `MAX_HOST_FUNCS` stays 96.
+4. **Exit banner instead of "repaint the last frame once more".**  The plan
+   wanted `destroy` to bump the surface version so a window showing a dying
+   app repaints it one last time.  Not implementable safely: keeping a freed
+   surface's pixels readable races with slot reuse (a stale window index would
+   then composite a *new* app's frames), and generation-counting that is more
+   machinery than the feature is worth.  Instead `note_task_gone` switches the
+   GUI window to the Sprint-2 banner state — centred **"process exited (code
+   N)"** over the window background, window stays open until closed.
+5. **`AlertKind::NoSurface` added (beyond the plan).**  Surface exhaustion gets
+   its own flavor ("Surface pool full / app cannot window") rather than reusing
+   `Error` ("Could not launch app") — the launch *succeeded*, only the windowing
+   failed.  Single OK button, like `Error`.
+
+### Notes (not deviations)
+
+- **Launch the WM with `task-run wm.wasm`, not `run wm.wasm`.**  Under the
+  synchronous `run` context the WM is a foreground instance, `is_task_slot` is
+  false, and `env.task_spawn` returns **-10** — icon clicks can never launch
+  anything.  Worth a line in the docs; cost a debugging detour.
+- `sync_gui_frames` polls `has_surface()`, not `is_gui()`, so a dead app's
+  window stops polling a detached surface (which would only ever report the
+  out-of-range 0).
+- Fixed an orphaned doc comment: Sprint 3's `sync_gui_frames` had been inserted
+  between `arg_mode`'s doc comment and its `fn`, so the comment documented the
+  wrong function.
+
+### Verification (all green)
+
+| Check | Result |
+|---|---|
+| `cargo test` (wasm-test): wm_core **67** (7 new) · surface **14** (new) · console 8 · input 12 · keyboard_routing 6 · keyboard 7 · mouse 6 · ipc 24 · i32_ops 9 · userland 10 | **163 host passed** |
+| `qemu.rs` E2E (hello·arith·collatz·counter·fib×2·primes·httpd·ipc·mouse_inject) | **10/10 passed** |
+| `surface_probe` (live QEMU): attach, redirection (version 0→1), nearest-neighbour 2×2→4×4 corner colours, error matrix (`-1`/`-1`/`-1`/`0`) | **SURFACE_PROBE PASS**, fails=0 |
+| NES golden frame-12, **unattached** path (`run nes.wasm`) | `nz=32272 cks=17e70da5` — exact |
+| NES golden frame-12, **attached** path (windowed) | `nz=32272 cks=17e70da5` — exact |
+| `wm selftest` / `wm de` (live QEMU) | **SELFTEST PASS** / **DE_SELFTEST PASS** |
+| Live: `nes` icon click → window, frame scaled inside, letterboxed | screenshot (System-1 chrome, title `nes`) |
+| Live: `doom` icon click → window, TITLEPIC scaled at 640×400 | screenshot |
+| Live: `task-kill` a GUI app → window shows the exit banner | screenshot: centred `process exited`, window stays open |
+
+### Perf (MCP QEMU, `accel=kvm`)
+
+The app's own blit stops being the bottleneck once windowed — the surface copy
+is a plain memcpy into BSS, while `vga::blit_rgb32` does per-pixel
+`write_volatile` stores into the framebuffer:
+
+| Path | `blit=` per frame | `ms/frame` |
+|---|---|---|
+| unattached (`run nes.wasm`, fullscreen `blit_rgb32`) | 908–933 µs | 15–18 |
+| attached (windowed, surface memcpy) | **19 µs** | 20 |
+
+So the Sprint-3 pacing question is no longer about `fb_blit` — it is the WM's
+`win_blit` nearest-neighbour composite, still unmeasured.  Measure that in
+Sprint 5.
+
+### Known open items (non-blocking)
+
+- Surface-pool exhaustion is wired (alert) and unit-tested for geometry, but
+  **not reachable live**: only 3 GUI apps exist on disk and the pool is 4.
+- `letterbox_rect` / `gui_native_size` / the GUI exit-banner state are covered
+  by host tests; the *rendered* banner is verified by screenshot only, not by
+  `fb_pixel` golden asserts in a `wm selftest` GUI scenario.
+- Focus is not cleared when a GUI app dies (`focus_idx` still points at the
+  window).  The kernel's `input_focus` auto-clears, so no keys leak — the WM's
+  own focus bookkeeping is Sprint 4's matrix.
+
+### Next — Sprint 4: input routing & focus

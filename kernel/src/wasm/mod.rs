@@ -22,3 +22,4 @@ pub mod opcode;
 pub mod ipc;
 pub mod console;
 pub mod input;
+pub mod surface;

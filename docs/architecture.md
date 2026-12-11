@@ -248,6 +248,46 @@ See [wasm-runtime.md](wasm-runtime.md) for full details.
 - **`task.rs`** — cooperative task wrapper; integrates with `scheduler.rs`
 - **`ipc.rs`** — inter-task RPC mailbox state machine (pure core; § IPC below)
 - **`console.rs`** / **`input.rs`** — DE-epic (Sprint 0): per-task console-capture rings and input event queues + focus registry (pure cores + wrappers); keyboard focus routing via a fn-pointer hook
+- **`surface.rs`** — DE-epic (Sprint 3): the GUI window-surface pool (§ Window surfaces below); pure `SurfaceState` + `write_frame` core with `static mut` wrappers
+
+### Window surfaces (`wasm/surface.rs`, `vga.rs`)
+
+DE-epic (Sprint 3).  GUI apps (`nes` 256×240, `doom` 640×400, `gb` 160×144)
+each render a full frame per tick with `env.fb_blit` and know nothing about
+windows.  To window them **without touching the apps**, the kernel gives a
+marked task a private pixel buffer and the WM composites it.
+
+```
+  WM task (GUI-mode owner, the only fb_* writer)
+    │ win_attach(handle, w, h)            ┌─ surface pool: 4 slots × 640×400×4
+    ├──────────────────────────────────►  │   (fixed BSS, reusable, no allocator)
+    │                                     └─ by_task[pool slot] → surface index
+    │  app task: env.fb_blit(ptr, w, h)
+    │      └─ host_fb_blit ── attached? ──yes──► copy into the surface, bump version
+    │                          └──────no──────► vga::blit_rgb32 (today's path)
+    │  WM per dirty frame: win_version(surf) changed?
+    │      └─ win_blit(surf, dx, dy, dw, dh) ─► vga::blit_scaled_nearest
+    │                                            (nearest-neighbour, clipped,
+    │                                             one WRITER lock)
+```
+
+- **Redirection is per pool slot and inert by default.**  A task with no
+  attached surface takes exactly the pre-Sprint-3 path, so `task-run nes.wasm`
+  is byte-identical (golden frame-12 checksum verified in both paths).
+- **Version is the only sync.**  `win_version` is bumped on every redirected
+  blit; the WM damages a window when it changes.  No locks are held across
+  tasks, and no pixel ever crosses into WM memory.
+- **Lifetime.**  `engine::destroy` detaches a dying task's surface so the slot
+  can be reused.  The WM notices via `task_list` and switches the window to
+  its exit-banner state rather than compositing a freed surface.
+- **Perf (KVM).**  The redirected blit is a memcpy into BSS and is ~48×
+  *cheaper* than `blit_rgb32`'s per-pixel `write_volatile`: 19 µs vs ~910 µs
+  per 256×240 frame.  The WM's `win_blit` composite is now the cost to measure.
+- **Open:** an app outside the WM's `GUI_APPS` table gets no surface, and GUI
+  mode mutes VGA *text* but not `fb_blit` — so it would paint over the desktop.
+  See `AGENTS.md` DE-epic notes (Sprint 3).
+
+Epic plan: [DE_Agile_plan.md](DE_Agile_plan.md) · work log: [de_work.md](de_work.md).
 
 ### IPC (`wasm/ipc.rs`)
 
@@ -385,9 +425,10 @@ the callee polls and responds from its own loop.
 
 **DE-epic host functions (registered under `"env"`):**
 
-Desktop Environment plumbing (Sprint 0 — plan in [DE_Agile_plan.md](DE_Agile_plan.md),
-work log in [de_work.md](de_work.md)).  All keyed by the **engine pool handle**
-returned by `task_spawn`, not a raw task id.
+Desktop Environment plumbing (Sprints 0–3 — plan in [DE_Agile_plan.md](DE_Agile_plan.md),
+work log in [de_work.md](de_work.md)).  Keyed by the **engine pool handle**
+returned by `task_spawn`, not a raw task id (the `win_*` fns excepted — those
+are keyed by the **surface index** `win_attach` returns).
 
 | Import | Signature | Description |
 |---|---|---|
@@ -400,7 +441,11 @@ returned by `task_spawn`, not a raw task id.
 | `"env"."input_focus"` | `(param i32) → i32` | Set keyboard-routing target to a pool handle (-1 = shell keeps keys); auto-clears when the focused task dies |
 | `"env"."input_push"` | `(param i32 i32 i32 i32) → i32` | `(handle, kind, a, b)` — inject an event; -1 if dead. kind: 1 key, 2 mouse move, 3 mouse button |
 | `"env"."input_next"` | `() → i64` | Pop the caller's next event, packed `(kind << 32) \| (a << 16) \| b`; 0 if none (non-blocking) |
+| `"env"."task_exit_code"` | `(param i32) → i32` | *(Sprint 2)* Exit status recorded for the task at pool handle: the `env.exit(code)` argument, or a normal return's value, else -1 (trapped / killed / never run). Survives task death until slot reuse |
+| `"env"."win_attach"` | `(param i32 i32 i32) → i32` | *(Sprint 3)* `(handle, w, h)` — claim a surface slot (4 reusable × 640×400×4) and mark the task **surface-redirected**: its `fb_blit` copies into the surface instead of the framebuffer. Returns the surface index ≥ 0, or -1 (bad handle, zero/over-max size, pool full). Auto-detaches on task death |
+| `"env"."win_blit"` | `(param i32 i32 i32 i32 i32) → i32` | *(Sprint 3)* `(surf, dx, dy, dw, dh)` — nearest-neighbour scale the surface into the framebuffer rect, clipped, one `WRITER` lock. 0 on success, -1 invalid/detached surface |
+| `"env"."win_version"` | `(param i32) → i32` | *(Sprint 3)* The surface's update counter, bumped per redirected blit; 0 when out of range |
 
-The registry capacity is `MAX_HOST_FUNCS = 96`; 63 are registered (42 `env` + 14 `net`
+The registry capacity is `MAX_HOST_FUNCS = 96`; **67** are registered (46 `env` + 14 `net`
 + 7 `ipc` built-ins).  Additional functions can be registered via `engine::register_host`
 before any module is spawned.

@@ -1044,3 +1044,155 @@ fn console_reset_on_window_reuse() {
     assert_eq!(s.console[0].count, 0);
     assert!(!s.console[0].exited);
 }
+
+// ── DE epic (Sprint 3): GUI window surfaces ───────────────────────────────────
+
+#[test]
+fn gui_native_size_known_and_unknown() {
+    assert_eq!(gui_native_size(b"nes"), Some((256, 240)));
+    assert_eq!(gui_native_size(b"doom"), Some((640, 400)));
+    assert_eq!(gui_native_size(b"gb"), Some((160, 144)));
+    // Console apps get no surface — they stay terminal windows.  There is
+    // deliberately no default size: an unlisted app is *not* windowed.
+    assert_eq!(gui_native_size(b"hello"), None);
+    assert_eq!(gui_native_size(b"wm"), None);
+    assert_eq!(gui_native_size(b""), None);
+    // Case-sensitive: the FAT root names are lowercase.
+    assert_eq!(gui_native_size(b"NES"), None);
+}
+
+#[test]
+fn letterbox_fits_by_width_then_height() {
+    // Source wider than tall relative to the content → fit by width, bars
+    // top and bottom (DOOM 640×400 into a 320×240 content rect).
+    assert_eq!(letterbox_rect(Rect::new(0, 0, 320, 240), 640, 400), Rect::new(0, 20, 320, 200));
+    // Source taller than wide relative to the content → fit by height, bars
+    // left and right (NES 256×240 into a 320×100 content rect).
+    assert_eq!(letterbox_rect(Rect::new(0, 0, 320, 100), 256, 240), Rect::new(107, 0, 106, 100));
+    // Exact aspect → the content rect exactly, no bars.
+    assert_eq!(letterbox_rect(Rect::new(0, 0, 256, 240), 256, 240), Rect::new(0, 0, 256, 240));
+    // Offsets are honoured (the rect is positioned, not just sized).
+    assert_eq!(letterbox_rect(Rect::new(10, 20, 320, 240), 640, 400), Rect::new(10, 40, 320, 200));
+}
+
+#[test]
+fn letterbox_degenerate_and_tiny() {
+    // Any non-positive input → the empty rect (the caller draws no bars).
+    assert_eq!(letterbox_rect(Rect::new(0, 0, 320, 240), 0, 240), Rect::new(0, 0, 0, 0));
+    assert_eq!(letterbox_rect(Rect::new(0, 0, 320, 240), 256, -1), Rect::new(0, 0, 0, 0));
+    assert_eq!(letterbox_rect(Rect::new(0, 0, 0, 240), 256, 240), Rect::new(0, 0, 0, 0));
+    assert_eq!(letterbox_rect(Rect::new(0, 0, 320, 0), 256, 240), Rect::new(0, 0, 0, 0));
+    // A 1×1 content rect still yields 1×1 — the `.max(1)` clamps keep the
+    // composite from asking the kernel for a zero-sized blit.
+    assert_eq!(letterbox_rect(Rect::new(0, 0, 1, 1), 640, 400), Rect::new(0, 0, 1, 1));
+}
+
+#[test]
+fn letterbox_never_exceeds_content() {
+    // Contain invariant over a spread of sizes: the result always fits inside
+    // the content rect, stays centred, and keeps the source aspect (±1 px from
+    // integer division).
+    let contents = [
+        Rect::new(0, 0, 320, 240),
+        Rect::new(40, 60, 100, 400),
+        Rect::new(0, 0, 1280, 720),
+        Rect::new(5, 5, 33, 33),
+    ];
+    let natives = [(256i32, 240i32), (640, 400), (160, 144), (1, 1), (999, 3)];
+    for &c in contents.iter() {
+        for &(nw, nh) in natives.iter() {
+            let r = letterbox_rect(c, nw, nh);
+            assert!(r.w >= 1 && r.h >= 1, "{:?} -> {:?}", c, r);
+            assert!(r.w <= c.w && r.h <= c.h, "{:?} -> {:?}", c, r);
+            assert!(r.x >= c.x && r.y >= c.y, "{:?} -> {:?}", c, r);
+            assert!(r.right() <= c.right() && r.bottom() <= c.bottom(), "{:?} -> {:?}", c, r);
+            // Centred: the two bars on each axis are equal ±1 px.
+            let (lx, rx) = (r.x - c.x, c.right() - r.right());
+            assert!((lx - rx).abs() <= 1, "{:?} -> {:?}", c, r);
+            let (ty, by) = (r.y - c.y, c.bottom() - r.bottom());
+            assert!((ty - by).abs() <= 1, "{:?} -> {:?}", c, r);
+        }
+    }
+}
+
+#[test]
+fn gui_view_liveness_is_surface_not_slot() {
+    let g = GuiView::new();
+    assert!(!g.is_gui());
+    assert!(!g.has_surface());
+    assert_eq!(g.surf, -1);
+
+    let mut s = WmState::new(1280, 720);
+    s.add_icon(b"nes");
+    s.complete_spawn(0, 7); // window 0 → task 7
+    assert!(!s.gui[0].is_gui()); // not marked until lib.rs attaches
+
+    s.mark_gui(0, 2, 256, 240);
+    assert!(s.gui[0].is_gui());
+    assert!(s.gui[0].has_surface());
+    assert_eq!((s.gui[0].native_w, s.gui[0].native_h), (256, 240));
+    assert_eq!(s.gui[0].surf, 2);
+
+    // Task dies → the kernel detached the surface: still a GUI window (it keeps
+    // its chrome and shows the banner), but nothing left to composite.
+    s.mark_gui_exited(0, 3);
+    assert!(s.gui[0].is_gui());
+    assert!(!s.gui[0].has_surface());
+    assert_eq!(s.gui[0].surf, -1);
+    assert_eq!(s.gui[0].exit_code, 3);
+
+    // Closing the window frees the slot entirely.
+    s.close(0);
+    assert!(!s.gui[0].is_gui());
+    assert!(!s.gui[0].has_surface());
+    assert_eq!(s.gui[0].surf, -1);
+}
+
+#[test]
+fn note_task_gone_switches_gui_window_to_banner() {
+    let mut s = WmState::new(1280, 720);
+    s.add_icon(b"nes");
+    s.add_icon(b"hello");
+    s.complete_spawn(0, 5); // window 0 → task 5, marked GUI below
+    s.complete_spawn(1, 6); // window 1 → task 6, stays a console window
+    assert_eq!(s.windows[0].unwrap().task, Some(5));
+    assert_eq!(s.windows[1].unwrap().task, Some(6));
+    s.mark_gui(0, 1, 256, 240);
+    s.dirty.clear();
+
+    s.note_task_gone(5, 0);
+    // GUI window: banner state, surface released, no scrollback banner.
+    assert!(s.gui[0].exited);
+    assert!(!s.gui[0].has_surface());
+    assert_eq!(s.gui[0].exit_code, 0);
+    assert!(!s.console[0].exited);
+    // The content rect is damaged so the banner renders.
+    assert!(!s.dirty.is_empty());
+    assert_eq!(s.dirty.get(0), Some(s.windows[0].unwrap().content()));
+    // Console window: unchanged Sprint-2 behaviour (task 6, not 5).
+    s.note_task_gone(6, 0);
+    assert!(s.console[1].exited);
+    assert!(!s.gui[1].is_gui());
+    assert!(s.console[1].line_at(0).map_or(false, |l| l.text() == b"process exited (code 0)"));
+    // Idempotent — the exit code is not overwritten by a repeat.
+    s.note_task_gone(5, 0);
+    assert_eq!(s.gui[0].exit_code, 0);
+
+    // A GUI app the kernel recorded no code for still gets the bare banner.
+    let mut s2 = WmState::new(1280, 720);
+    s2.add_icon(b"nes");
+    s2.complete_spawn(0, 9);
+    s2.mark_gui(0, 0, 256, 240);
+    s2.note_task_gone(9, NO_EXIT_CODE);
+    assert!(s2.gui[0].exited);
+    assert_eq!(s2.gui[0].exit_code, NO_EXIT_CODE);
+}
+
+#[test]
+fn no_surface_alert_is_single_button() {
+    // DE epic (Sprint 3): a GUI app that launched but could not get a surface
+    // gets its own flavor, so the user is not told the launch failed.
+    let r = alert_rect(1280, 720);
+    let (_, n) = alert_button_rects(AlertKind::NoSurface, r);
+    assert_eq!(n, 1); // not a Confirm (which is 2)
+}

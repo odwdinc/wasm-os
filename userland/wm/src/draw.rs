@@ -8,7 +8,7 @@
 //! a block cursor, an inverted "process exited" banner, and ▲/▼ scroll
 //! buttons.  Immediate mode via `fb_rect`/`fb_text` only.
 //! (The optional 2 px drop shadow is a stretch item — skipped.)
-use crate::wm_core::{ConsoleView, Window, TITLEBAR_H};
+use crate::wm_core::{format_exit_banner, ConsoleView, GuiView, Window, LINE_MAX, TITLEBAR_H};
 
 extern "C" {
     fn fb_rect(x: i32, y: i32, w: i32, h: i32, rgb: i32);
@@ -33,8 +33,10 @@ pub const CON_PAD: i32 = 4;
 
 /// Draw one window (chrome + content).  Call in back-to-front order.
 /// `con` is the window's console scrollback (task-bound windows only);
+/// `gui` is the window's GUI surface state (DE epic, Sprint 3) — `Some` wins
+/// over `con`, since a GUI window renders neither scrollback nor its name;
 /// `focused` shades the title bar (DE epic, Sprint 2).
-pub fn draw_window(win: &Window, con: Option<&ConsoleView>, focused: bool) {
+pub fn draw_window(win: &Window, con: Option<&ConsoleView>, gui: Option<&GuiView>, focused: bool) {
     let (x, y, w, h) = (win.x, win.y, win.w, win.h);
     unsafe {
         // Border: black frame, white interior.
@@ -58,18 +60,52 @@ pub fn draw_window(win: &Window, con: Option<&ConsoleView>, focused: bool) {
             let tx = x + (w - t.len() as i32 * 8) / 2;
             fb_text(tx, y + 8, t.as_ptr() as i32, t.len() as i32, WIN_FG as i32, bar as i32, 1);
         }
-        match con {
+        match (gui, con) {
+            // GUI surface window (DE epic, Sprint 3): the content area is the
+            // letterbox surround while the app runs, and the exit banner once
+            // its task has died.
+            (Some(g), _) => draw_gui(win, g),
             // Unbound (demo/cascade) window: the name, centred — the WM-epic
             // behaviour.  Task-bound windows get the console view below.
-            None => {
+            (None, None) => {
                 let cy = y + TITLEBAR_H + (h - TITLEBAR_H) / 2;
                 if !t.is_empty() {
                     let tx = x + (w - t.len() as i32 * 8) / 2;
                     fb_text(tx, cy - 4, t.as_ptr() as i32, t.len() as i32, WIN_FG as i32, WIN_BG as i32, 1);
                 }
             }
-            Some(con) => draw_console(win, con),
+            (None, Some(con)) => draw_console(win, con),
         }
+    }
+}
+
+/// GUI window content (DE epic, Sprint 3).  While the app runs the content
+/// area is the letterbox surround — `lib.rs` composites the app's frame into
+/// the aspect-correct sub-rect via `env.win_blit`.  Once the bound task has
+/// died the kernel has detached the surface, so there are no pixels left: the
+/// content shows the same centred exit banner a console window gets.
+fn draw_gui(win: &Window, g: &GuiView) {
+    unsafe {
+        let c = win.content();
+        if !g.exited {
+            fb_rect(c.x, c.y, c.w, c.h, CON_BG as i32);
+            return;
+        }
+        fb_rect(c.x, c.y, c.w, c.h, WIN_BG as i32);
+        let mut buf = [0u8; LINE_MAX];
+        let n = format_exit_banner(&mut buf, g.exit_code);
+        // `fb_text` clips to the *screen* only, so an over-long banner would
+        // paint past the window — clamp to what fits (the console path does the
+        // same).  A content area narrower than one glyph renders nothing.
+        let avail = ((c.w / 8).max(0)) as usize;
+        let n = n.min(avail);
+        if n == 0 {
+            return;
+        }
+        let row = 8; // 8×8 font, scale 1
+        let x = c.x + (c.w - n as i32 * row) / 2;
+        let y = c.y + (c.h - row) / 2;
+        fb_text(x, y, buf.as_ptr() as i32, n as i32, WIN_FG as i32, WIN_BG as i32, 1);
     }
 }
 

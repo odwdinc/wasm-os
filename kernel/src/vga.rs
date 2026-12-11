@@ -813,6 +813,62 @@ pub fn blit_rgb32(buf: &[u8], width: usize, height: usize) {
     }
 }
 
+/// Nearest-neighbour scale a `0x00RRGGBB` source into a destination rect on the
+/// framebuffer, in **one** lock cycle.  Used by the WM to composite a GUI app's
+/// window surface (DE epic, Sprint 3).
+///
+/// `src` holds little-endian u32 pixels (`0x00RRGGBB`, bytes `[B, G, R, 0]` — the
+/// layout `blit_rgb32` reads), laid out at `src_stride` bytes per row.  A surface
+/// is stored at a fixed `SURF_MAX_W` stride, so `src_stride` is passed explicitly
+/// rather than assumed to be `src_w * 4`.  Destination pixel `(dx + x, dy + y)`
+/// samples source pixel `(x * src_w / dst_w, y * src_h / dst_h)` (nearest
+/// neighbour), so the frame scales up or down to fit the window.  The destination
+/// is clipped to the screen; a zero dimension is a no-op.
+#[allow(clippy::too_many_arguments)]
+pub fn blit_scaled_nearest(
+    src: &[u8], src_w: usize, src_h: usize, src_stride: usize,
+    dx: i32, dy: i32, dst_w: usize, dst_h: usize,
+) {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 { return; }
+    if src_stride < src_w * 4 { return; }
+    if let Some(w) = WRITER.lock().as_mut() {
+        let bpp    = w.info.bytes_per_pixel;
+        let stride = w.info.stride;
+        let bgr    = matches!(w.info.pixel_format, PixelFormat::Bgr);
+        let scr_w  = w.info.width as i32;
+        let scr_h  = w.info.height as i32;
+        let (sw, sh, dw, dh) = (src_w as i32, src_h as i32, dst_w as i32, dst_h as i32);
+        for y in 0..dst_h {
+            // Nearest-neighbour source row, clamped into range.
+            let sy = ((y as i32 * sh) / dh).clamp(0, src_h as i32 - 1) as usize;
+            for x in 0..dst_w {
+                let sx = ((x as i32 * sw) / dw).clamp(0, src_w as i32 - 1) as usize;
+                let i = sy * src_stride + sx * 4;
+                if i + 4 > src.len() { continue; }
+                let r = src[i + 2];
+                let g = src[i + 1];
+                let b = src[i];
+                let px = dx + x as i32;
+                let py = dy + y as i32;
+                if px < 0 || py < 0 || px >= scr_w || py >= scr_h { continue; }
+                let off = (py as usize * stride + px as usize) * bpp;
+                if off + bpp > w.buf_len { continue; }
+                unsafe {
+                    if bgr {
+                        w.buf.add(off).write_volatile(b);
+                        w.buf.add(off + 1).write_volatile(g);
+                        w.buf.add(off + 2).write_volatile(r);
+                    } else {
+                        w.buf.add(off).write_volatile(r);
+                        w.buf.add(off + 1).write_volatile(g);
+                        w.buf.add(off + 2).write_volatile(b);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Write one pixel directly to the framebuffer, bypassing the text cursor.
 ///
 /// `x` and `y` are pixel coordinates from the top-left corner.  Out-of-bounds

@@ -132,11 +132,14 @@ pub fn alert_footprint(r: Rect) -> Rect {
 
 /// Alert flavors: `Info` has a single OK button; `Confirm` has OK + Cancel.
 /// `Error` (DE epic, Sprint 1) is a single-OK alert for a failed launch.
+/// `NoSurface` (DE epic, Sprint 3) is a single-OK alert for a GUI app that
+/// launched but could not get a kernel window surface.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AlertKind {
     Info,
     Confirm,
     Error,
+    NoSurface,
 }
 
 /// Button indices (also the recorded result: 1 = OK, 2 = Cancel).
@@ -692,6 +695,99 @@ impl Cursor {
     }
 }
 
+// ── DE epic (Sprint 3): GUI window surfaces ───────────────────────────────────
+
+/// Known GUI apps and their native render size.  An icon whose name matches
+/// gets a window surface (`env.win_attach`) at launch; every other task-bound
+/// app stays a Sprint-2 console window.  Sizes match what each app blits:
+/// NES 256×240, DOOM 640×400 (internal 320×200 scaled 2×), GB 160×144.
+const GUI_APPS: &[(&[u8], i32, i32)] = &[
+    (b"nes", 256, 240),
+    (b"doom", 640, 400),
+    (b"gb", 160, 144),
+];
+
+/// The native `(w, h)` of a GUI app by icon name, or `None` for console apps.
+pub fn gui_native_size(name: &[u8]) -> Option<(i32, i32)> {
+    GUI_APPS.iter().find(|(n, _, _)| *n == name).map(|(_, w, h)| (*w, *h))
+}
+
+/// One GUI window's surface state (parallel to [`ConsoleView`]).
+#[derive(Clone, Copy, Debug)]
+pub struct GuiView {
+    /// Kernel surface index, or -1 when there is nothing to composite: never
+    /// attached, or the bound task died and `engine::destroy` detached it.
+    pub surf: i32,
+    /// Native render size — the surface's logical size, set at attach.  Also
+    /// the "this slot is a GUI window" marker ([`GuiView::is_gui`]).
+    pub native_w: i32,
+    pub native_h: i32,
+    /// Last `win_version` value composited; a change means a new app frame.
+    pub last_version: u32,
+    /// Set once the bound task has exited ([`WmState::note_task_gone`]): the
+    /// kernel detached the surface, so the window stops compositing and shows
+    /// the exit banner over the content area instead.
+    pub exited: bool,
+    /// Exit status the kernel recorded for the dead task ([`NO_EXIT_CODE`]
+    /// when it trapped, was killed, or its pool slot was already reused).
+    pub exit_code: i32,
+}
+
+impl GuiView {
+    pub const fn new() -> Self {
+        GuiView {
+            surf: -1,
+            native_w: 0,
+            native_h: 0,
+            last_version: 0,
+            exited: false,
+            exit_code: 0,
+        }
+    }
+    /// True when this slot backs a GUI window — set by [`WmState::mark_gui`]
+    /// at launch, cleared on close *or* task exit.  Stays true after exit (the
+    /// window keeps its GUI chrome and shows the banner), so this is **not** a
+    /// liveness test — use [`GuiView::has_surface`] for that.
+    pub const fn is_gui(&self) -> bool {
+        self.native_w > 0 && self.native_h > 0
+    }
+    /// True when a live kernel surface is attached and can be composited.
+    pub const fn has_surface(&self) -> bool {
+        self.surf >= 0 && !self.exited
+    }
+    pub fn clear(&mut self) {
+        *self = GuiView::new();
+    }
+}
+
+impl Default for GuiView {
+    fn default() -> Self {
+        GuiView::new()
+    }
+}
+
+/// Letterbox a `native_w × native_h` frame into a `content` rect, preserving
+/// aspect ratio and centring; the leftover bars show the window background.
+/// Pure (fixed-point, no float) so the layout is unit-testable.
+pub fn letterbox_rect(content: Rect, native_w: i32, native_h: i32) -> Rect {
+    if native_w <= 0 || native_h <= 0 || content.w <= 0 || content.h <= 0 {
+        return Rect::new(0, 0, 0, 0);
+    }
+    // Fit by width first; if too tall, fit by height instead.  Cross-products
+    // avoid float rounding.
+    let mut dw = content.w as i64;
+    let mut dh = (dw * native_h as i64) / native_w as i64;
+    if dh > content.h as i64 {
+        dh = content.h as i64;
+        dw = (dh * native_w as i64) / native_h as i64;
+    }
+    let dw = (dw.max(1)) as i32;
+    let dh = (dh.max(1)) as i32;
+    let x = content.x + (content.w - dw) / 2;
+    let y = content.y + (content.h - dh) / 2;
+    Rect::new(x, y, dw, dh)
+}
+
 /// A window.  `z` is the stacking order — higher is in front.  The title is a
 /// fixed-size byte array (no allocator); [`Window::title`] slices it.
 #[derive(Clone, Copy, Debug)]
@@ -963,6 +1059,10 @@ pub struct WmState {
     /// windows; reset by [`WmState::add_window`] / [`WmState::close`] so a
     /// reused slot never shows a dead task's output.
     pub console: [ConsoleView; MAX_WINDOWS],
+    /// Per-window-slot GUI surface state (DE epic, Sprint 3).  Only meaningful
+    /// for windows backed by a kernel surface; reset by [`WmState::add_window`]
+    /// / [`WmState::close`].
+    pub gui: [GuiView; MAX_WINDOWS],
     /// Index of the focused window (keyboard routes to its task), or
     /// [`FOCUS_NONE`].  Set by a window press / spawn; cleared by closing the
     /// focused window or pressing the desktop.
@@ -999,6 +1099,7 @@ impl WmState {
             pending_spawn: NO_ICON,
             pending_kill: NO_ICON,
             console: [ConsoleView::new(); MAX_WINDOWS],
+            gui: [GuiView::new(); MAX_WINDOWS],
             focus_idx: FOCUS_NONE,
         }
     }
@@ -1061,6 +1162,8 @@ impl WmState {
                 *slot = Some(win);
                 // DE epic (Sprint 2): a fresh window gets a fresh scrollback.
                 self.console[i] = ConsoleView::new();
+                // DE epic (Sprint 3): and a fresh (non-GUI) surface slot.
+                self.gui[i] = GuiView::new();
                 return Some(i);
             }
         }
@@ -1096,9 +1199,49 @@ impl WmState {
             }
             // DE epic (Sprint 2): free the scrollback and drop focus.
             self.console[idx] = ConsoleView::new();
+            // DE epic (Sprint 3): release the GUI surface slot.  The kernel
+            // surface itself is freed by `engine::destroy` when the bound task
+            // dies (the close records the kill intent above).
+            self.gui[idx] = GuiView::new();
             if self.focus_idx == idx as u32 {
                 self.focus_idx = FOCUS_NONE;
             }
+        }
+    }
+
+    /// DE epic (Sprint 3): mark window slot `idx` as a GUI surface window backed
+    /// by kernel surface `surf` at native size `nw × nh`.  Called by `lib.rs`
+    /// right after `task_spawn` succeeds for a known GUI app; the WM then
+    /// composites `surf` into the window each time its version changes.
+    pub fn mark_gui(&mut self, idx: usize, surf: i32, nw: i32, nh: i32) {
+        if idx < MAX_WINDOWS {
+            self.gui[idx] = GuiView {
+                surf,
+                native_w: nw,
+                native_h: nh,
+                last_version: 0,
+                exited: false,
+                exit_code: 0,
+            };
+        }
+    }
+
+    /// DE epic (Sprint 3): the task bound to GUI window slot `idx` has died.
+    /// `engine::destroy` detached its kernel surface, so there is nothing left
+    /// to composite — stop polling its version and let the renderer show the
+    /// exit banner over the content area.  The window itself stays open (the
+    /// Sprint-2 terminal convention) until the user closes it.
+    pub fn mark_gui_exited(&mut self, idx: usize, code: i32) {
+        if idx >= MAX_WINDOWS {
+            return;
+        }
+        let mut g = self.gui[idx];
+        g.exited = true;
+        g.exit_code = code;
+        g.surf = -1;
+        self.gui[idx] = g;
+        if let Some(win) = self.windows[idx] {
+            self.dirty.add(win.content());
         }
     }
 
@@ -1130,13 +1273,24 @@ impl WmState {
     /// the scrollback (once) and is damaged so the banner renders.  `code` is
     /// the task's exit status from `env.task_exit_code` (or [`NO_EXIT_CODE`]).
     /// Idempotent.
+    ///
+    /// DE epic (Sprint 3): a **GUI** window has no scrollback to append to —
+    /// the kernel detached its surface on the `destroy` funnel, so it switches
+    /// to the exit-banner state instead ([`WmState::mark_gui_exited`]).
     pub fn note_task_gone(&mut self, handle: u32, code: i32) {
         for i in 0..MAX_WINDOWS {
             let win = match self.windows[i] {
                 Some(w) => w,
                 None => continue,
             };
-            if win.task == Some(handle) && !self.console[i].exited {
+            if win.task != Some(handle) {
+                continue;
+            }
+            if self.gui[i].is_gui() {
+                if !self.gui[i].exited {
+                    self.mark_gui_exited(i, code);
+                }
+            } else if !self.console[i].exited {
                 self.console[i].mark_exited(code);
                 self.dirty.add(win.console_text_area());
             }

@@ -1,12 +1,16 @@
 # Epic: DE — Desktop Environment: app icons, windows, input routing, task manager
 
-> **Status (2026-12-10).** **Sprints 0–1 complete** — Sprint 0: kernel plumbing
+> **Status (2026-12-11).** **Sprints 0–3 complete** — Sprint 0: kernel plumbing
 > (task pool 2 → 8, spawn/kill/list + `fs_list` + console capture + input
 > focus/queues, 9 new `env` host fns; two real bugs fixed — JIT mid-task-spawn
 > context restore and a task fiber-stack overflow). Sprint 1: desktop icons +
 > click-to-launch (icon per `.wasm` on disk, monogram tiles, click → real task
-> + bound window, close → kill; `wm de` selftest). Work log:
-> [`de_work.md`](de_work.md). Sprints 2–5 planned, not started.
+> + bound window, close → kill; `wm de` selftest). Sprint 2: console windows
+> (capture ring → terminal render, typed input, exit banners; new
+> `env.task_exit_code`). Sprint 3: GUI windows — kernel surfaces + `fb_blit`
+> redirection + scaled `win_blit` composite (3 new `env` host fns, zero app
+> changes; `nes`/`doom` render inside their windows). Work log:
+> [`de_work.md`](de_work.md). Sprints 4–5 planned, not started.
 > Follow-on to the [`WM_Agile_plan.md`](WM_Agile_plan.md) epic (complete:
 > desktop, windows, menus, alerts, GUI mode) and the
 > [`IPC_Agile_plan.md`](IPC_Agile_plan.md) epic (complete: cross-task RPC).
@@ -56,10 +60,10 @@
 
 | Milestone item | Sprints |
 |---|---|
-| Kernel plumbing: slot pool 2 → 8, spawn/kill/list, `fs_list`, console capture, input queues | 0 |
-| Desktop icons + click-to-launch + app windows (placeholder content) | 1 |
-| Console windows: capture ring → terminal render, typed input works | 2 |
-| GUI windows: `fb_blit` redirection → kernel surfaces → scaled composite | 3 |
+| Kernel plumbing: slot pool 2 → 8, spawn/kill/list, `fs_list`, console capture, input queues | 0 ✅ |
+| Desktop icons + click-to-launch + app windows (placeholder content) | 1 ✅ |
+| Console windows: capture ring → terminal render, typed input works | 2 ✅ |
+| GUI windows: `fb_blit` redirection → kernel surfaces → scaled composite | 3 ✅ |
 | Input routing & focus: keyboard focus, window-local mouse events | 4 |
 | Task manager + E2E suite + docs | 5 |
 
@@ -128,9 +132,10 @@ the WM remains the only `fb_*` writer.
 ## New kernel API
 
 Registry after Sprint 0: 54 + **9** = **63** built-ins, `MAX_HOST_FUNCS`
-raised 64 → 96 (headroom preserved, per the WM-epic precedent).  Sprint 3
-adds 3 more surface fns (`win_attach` / `win_blit` / `win_version`) → 66.
-ABI conventions unchanged: `(ptr, len)` into the *caller's* memory,
+raised 64 → 96 (headroom preserved, per the WM-epic precedent).  Sprint 2
+added `task_exit_code` (→ 64); Sprint 3 adds 3 more surface fns
+(`win_attach` / `win_blit` / `win_version`) → **67** (46 `env` + 14 `net` +
+7 `ipc`).  ABI conventions unchanged: `(ptr, len)` into the *caller's* memory,
 bounds-checked; args/results as i64 on the value stack; negative error codes.
 **Addressing note (deviation):** every Sprint-0 fn is keyed by the **engine
 pool handle** that `task_spawn` returns — not a raw task id — because console
@@ -184,19 +189,24 @@ The WM sets focus to the frontmost app window and to -1 when the desktop or
 a system window (task manager, alerts) has focus — so Escape-menu dialogs and
 the task manager never eat keys meant for an app.
 
-### Window surfaces (Sprint 3)
+### Window surfaces (Sprint 3 — ✅ shipped)
+
+All three are keyed by the **surface index** `win_attach` returns (not a pool
+handle), and by the **pool handle** for the attach itself — the surface pool is
+independent of the task pool, so a surface outlives neither nor both.
 
 | Name | Signature | Behaviour |
 |---|---|---|
-| `"env"` `"win_attach"` | `(param i32 i32 i32) → i32` | `(task_id, w, h)` — allocate a `w×h×4` surface (bump arena; ≤ 320×240, ≤ 4 concurrent) and mark task `task_id` as surface-redirected: its `fb_blit` now copies into the surface instead of the framebuffer. Returns win id ≥ 0, or -1 (bad slot, pool full, size over cap). Detaches automatically on task death. |
-| `"env"` `"win_blit"` | `(param i32 i32 i32 i32 i32 i32) → i32` | `(win, dx, dy, dw, dh)` — nearest-neighbor scale the whole surface into framebuffer rect (dx, dy, dw, dh), clipped, one WRITER lock (the `fb_rect` pattern). Returns 0, -1 invalid win. |
-| `"env"` `"win_version"` | `(param i32) → i32` | Surface update counter — WM repaints a window when it changes (dirty-rect discipline carries over; no polling of pixels). |
+| `"env"` `"win_attach"` | `(param i32 i32 i32) → i32` | `(handle, w, h)` — claim a surface slot (fixed pool of **4 reusable** slots, each **640×400×4**; *not* the planned bump arena at 320×240 — a bump arena cannot reclaim on task death, and DOOM blits 640×400) and mark the task as surface-redirected: its `fb_blit` now copies into the surface instead of the framebuffer. Returns the surface index ≥ 0, or -1 (bad handle, zero/over-max size, pool full). Detaches automatically on task death. Re-attaching a task that already owns a surface resizes it in place. |
+| `"env"` `"win_blit"` | `(param i32 i32 i32 i32 i32) → i32` | `(surf, dx, dy, dw, dh)` — nearest-neighbor scale the whole surface into framebuffer rect (dx, dy, dw, dh), clipped to the screen, one `WRITER` lock. Returns 0, or -1 for an invalid/detached surface. Aspect ratio is the caller's job (the WM passes the letterboxed rect). |
+| `"env"` `"win_version"` | `(param i32) → i32` | Surface update counter — bumped on every redirected blit; the WM repaints a window when it changes (dirty-rect discipline carries over; no polling of pixels). 0 when out of range. |
 
 `fb_blit` redirection happens inside `host_fb_blit`: if the calling slot has
 an attached surface, copy caller-mem → surface at 1:1 (app-native
-resolution, clamped to surface size); otherwise today's global path. The
-final scaling to window size is the WM's single `win_blit` per dirty frame —
-one host call, kernel-side blit, no pixel ever crosses into WM memory.
+resolution, clamped to the attached size *and* the buffer); otherwise today's
+global path. The final scaling to window size is the WM's single `win_blit` per
+dirty frame — one host call, kernel-side blit, no pixel ever crosses into WM
+memory.
 
 ---
 
@@ -362,39 +372,53 @@ buffer — a launcher-convention decision, left for a later sprint.
 frame scaled into the window, `doom` its 320×200 — with zero app changes and
 the golden checksum intact.
 
-**Deliverables:**
-- [ ] Kernel surface pool: bump arena (the `fs::alloc_disk_slot` pattern —
-  no OOM panic), ≤ 4 surfaces × 320×240×4 ≈ 1.2 MiB; `win_attach` /
-  `win_blit` (nearest-neighbor, clipped, one lock) / `win_version`
-- [ ] `host_fb_blit` redirection: attached slot → surface (1:1, clamped);
-  unattached → today's global path (regression-critical: `task-run nes`
-  unchanged)
-- [ ] Auto-detach in `engine::destroy` (surface freed, version bumped so a
-  window showing it repaints once more before the WM closes it)
-- [ ] WM: GUI app windows get a surface view — `win_attach` at launch with
-  the app's native size (WM table: known apps nes/doom/gb-wasm, else
-  default 256×240); per frame, `win_version` check → `win_blit` into the
-  window content rect (scaled to fit, aspect preserved — letterbox with the
-  window's background color); resize re-issues `win_blit` with the new rect
-  (no re-attach — scaling is composite-time)
-- [ ] Zoom/maximize on a GUI window = bigger `win_blit` rect (the NES
-  finally fills the screen)
-- [ ] Frame pacing: `win_blit` cost measured (Sprint 6 precedent:
-  `fb_blit` ≈ 0.95 ms for 256×240 under KVM; scaled 2× should stay ≈ 1–2 ms)
-  — GUI apps yield via their existing `sleep_ms(0)` frame loops; the WM's
-  damage-only redraw must not fight the app's blit cadence (surface version
-  is the only sync — no locks held across tasks)
-- [ ] Unit/integration: surface attach/detach/error matrix (host-side via
-  the runner or QEMU E2E); WM core tests for GUI window layout/letterbox
-- [ ] Selftest/E2E: `nes` in a window — golden frame-12 checksum still
-  asserted *inside the app* (unchanged path), screenshot shows the scaled
-  frame inside System-1 chrome; `doom` renders in its window
+**Deliverables — ✅ COMPLETE (2026-12-11):**
+- [x] Kernel surface pool — *fixed pool of 4 reusable slots, not a bump arena*
+  (a bump arena cannot reclaim, and surfaces must free on task death); sized
+  **640×400×4 ≈ 3.9 MiB BSS**, not the planned 320×240 ≈ 1.2 MiB, because DOOM
+  blits 640×400.  Same no-OOM-panic / `-1`-when-exhausted contract.
+  `win_attach` / `win_blit` (nearest-neighbor, clipped, one `WRITER` lock) /
+  `win_version` — `kernel/src/wasm/surface.rs` (new, pure core + wrappers)
+- [x] `host_fb_blit` redirection: attached slot → surface (1:1, clamped to the
+  attached logical size *and* the buffer); unattached → today's global path
+  (verified: `run nes.wasm` golden frame-12 exact — see the perf table in
+  [`de_work.md`](de_work.md))
+- [x] Auto-detach in `engine::destroy`.  *Deviation:* the plan's "version
+  bumped so a window repaints once more" is not implementable safely (keeping a
+  freed surface readable races with slot reuse), so the WM switches the window
+  to the Sprint-2 **exit-banner** state instead — centred "process exited
+  (code N)", window stays open until closed
+- [x] WM: GUI app windows get a surface view — `win_attach` at launch from the
+  `GUI_APPS` table (nes 256×240, doom 640×400, gb 160×144); `sync_gui_frames`
+  polls `win_version` → damage → `paint_windows` composites `win_blit` into the
+  letterboxed content rect (`letterbox_rect`, fixed-point, aspect preserved).
+  *Deviation:* **no 256×240 default** for an unlisted app — it gets no surface
+  and would blit over the WM's desktop; left open for Sprint 5
+- [x] Zoom/maximize = bigger `win_blit` rect (falls out for free: `content()`
+  derives from `w`/`h` and the composite is recomputed on every repaint)
+- [x] Frame pacing — *measured, and the question moved*: the app's blit is no
+  longer the bottleneck once windowed (**19 µs/frame** attached vs
+  **908–933 µs** fullscreen, KVM), so the unmeasured cost is the WM's
+  `win_blit` composite.  Numbers in [`de_work.md`](de_work.md); the composite
+  measurement is deferred to Sprint 5
+- [x] Unit/integration: 14 host tests (`wasm-test/tests/surface.rs` — pool
+  attach/detach/exhaustion/re-attach, `write_frame` clamping) + 7 new WM core
+  tests (`letterbox_rect` incl. a contain-invariant property sweep,
+  `gui_native_size`, `GuiView` liveness, GUI exit banner) + `surface_probe.wat`
+  live QEMU probe (`SURFACE_PROBE PASS`, fails=0)
+- [x] Selftest/E2E: `nes` in a window — golden frame-12 checksum exact **in
+  both** the attached and unattached paths; screenshots show the scaled frame
+  inside System-1 chrome; `doom` renders in its window.  *Not added:* a GUI
+  scenario in `wm selftest`/`de_selftest` (the rendered banner is verified by
+  screenshot only) and a `qemu_test_de` (Sprint 5)
 
-**Success:** `nes` icon click → window with the NES frame scaled inside,
-draggable/resizable (frame rescales live), close kills the task; NES golden
-checksum + full regression suite green (redirection is inert for
-unattached tasks); `doom` windowed; surface pool exhaustion (-1) shows an
-alert; screenshots document windowed NES at 1× and 2× scale.
+**Success — ✅ met (two items deferred):** `nes` icon click → window with the
+NES frame scaled inside, close kills the task; NES golden checksum + full
+regression suite green (163 host + `qemu.rs` 10/10); `doom` windowed; surface
+pool exhaustion (-1) shows an alert (new `AlertKind::NoSurface` — *wired and
+unit-tested for geometry, but not reachable live: only 3 GUI apps exist on disk
+and the pool is 4*).  Screenshots document windowed NES and DOOM; the 1×/2×
+scale pair and live resize rescaling were not separately captured.
 
 ---
 
@@ -503,11 +527,12 @@ coordinates.
 | `MAX_INSTANCES` 2 → 8: static memory (2 MiB fiber stacks), JIT ctx ×8, IPC arrays, BSS growth vs the kernel memory map | **Resolved (Sprint 0)** | Pool raised to 8; BSS ~319 MiB fits `-m 1G`. The audit paid off: it found the 256 KiB fiber-stack overflow (zeroed `HOST_COUNT` via the stack-clash probe) → stacks now 2 MiB. See [`de_work.md`](de_work.md) Bug 2/3. |
 | Scheduler fairness at 8 tasks (50 ms watchdog, round-robin) | Held | All demo apps yield via `sleep_ms(0)` frame loops; shell stays a peer. Measure round cost in Sprint 5; a task that never yields is already watchdog-suspended (existing behavior). |
 | `fb_blit` redirection breaks the NES golden path | **Designed around** | Redirection is per-slot and inert without `win_attach`; `task-run nes` takes the exact current path. Regression sweep + in-app checksum are the guard. |
-| Surface memory (4 × 320×240×4 ≈ 1.2 MiB) | Held | Bump arena, `alloc_*-style` no-panic (the `fs` precedent); pool-full is an explicit `-1` → alert. doom is 320×200; anything bigger is a documented cap. |
+| Surface memory (4 × 320×240×4 ≈ 1.2 MiB) | **Resolved (Sprint 3), budget raised** | Shipped as a fixed pool of 4 reusable **640×400×4** slots ≈ **3.9 MiB BSS** — the planned 320×240 cap would reject DOOM's 640×400 blit, and a bump arena cannot reclaim on task death. Still no-panic: pool-full is an explicit `-1` → `AlertKind::NoSurface`. ~2.7 MiB over the planned budget; BSS fits `-m 1G`. |
 | Keyboard contention: shell vs focused app vs Ctrl+C | **Designed around (Sprint 0 rule)** | Priority: Ctrl+C (kernel kill) → focus queue → shell. Focus defaults to none, so out-of-the-box behavior is exactly today's. Focus auto-clears on task death. Documented so nobody "fixes" it by stealing keys globally. |
+| An unlisted GUI app stomps the WM's framebuffer | **Open (found in Sprint 3)** | The plan's "else default 256×240" was not shipped: `gui_native_size` returns `None` for anything outside `GUI_APPS`, so such a task gets no surface and its `fb_blit` writes the *global* framebuffer straight over the desktop (GUI mode mutes VGA *text*, not `fb_blit`). Latent — nes/doom/gb are the only framebuffer apps on disk. Fix is either a default size or a kernel-side "GUI mode ⇒ reject unattached `fb_blit`" guard. **Sprint 5.** |
 | Mouse double-delivery (shell `mouse` injection vs WM-routed events) | Held | Injection feeds the *driver* (one cursor); the WM translates and pushes window-local events. Two layers, one source — no app ever sees raw packets. |
 | Blocking keyboard input for tasks (`read_line` in a task) | Out of scope | Poll convention (`input_next`) covers demo apps; per-task blocking input needs the fiber-switch machinery re-applied to keyboard waits — a documented future sprint, not this epic. |
-| Registry pressure | Held | 54 → 63 in Sprint 0 (9 new), → 66 after Sprint 3's 3 surface fns; cap 64 → 96. |
+| Registry pressure | Held | 54 → 63 in Sprint 0 (9 new), → 64 with Sprint 2's `task_exit_code`, → **67** after Sprint 3's 3 surface fns (46 `env` + 14 `net` + 7 `ipc`); cap 64 → 96. |
 | TCG vs KVM timing confusion | Held (known) | All perf numbers from the MCP QEMU (KVM), accelerator named explicitly (WM/NES-epic lesson). |
 | IPC mailbox is one-request-per-callee; task manager polling could collide with app RPCs | Held | `task_list` is a read-only snapshot host fn, not IPC — no mailbox interaction. `ipc dump` still works over 8 slots (Sprint 0 check). |
 | App-name collisions / duplicate `.wasm` on disk | Held | FAT root is flat and `pack-fs.sh` packs basenames — duplicates already collapse at pack time. WM dedupes by name defensively. |
