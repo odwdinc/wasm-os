@@ -9,6 +9,7 @@ pub mod history;
 pub mod info;
 pub mod ipc;
 pub mod ls;
+pub mod mem;
 pub mod mkdir;
 pub mod mouse;
 pub mod ps;

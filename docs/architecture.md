@@ -215,6 +215,7 @@ loses focus on the same `destroy` funnel that clears the kernel's router.
 | `tasks` | `tasks.rs` | List all tasks with state |
 | `mouse [dx dy btn]` | `mouse.rs` | Cursor state; `<dx> <dy> <btn>` injects a PS/2-style packet |
 | `ipc [dump]` | `ipc.rs` | Per-slot IPC mailbox + blocked-record table (`ipc dump`) |
+| `mem` | `mem.rs` | Heap and JIT-buffer usage against their ceilings, plus the live task count (DE epic, Sprint 5) |
 
 ### Filesystem (`fs/`)
 
@@ -330,12 +331,71 @@ marked task a private pixel buffer and the WM composites it.
   its exit-banner state rather than compositing a freed surface.
 - **Perf (KVM).**  The redirected blit is a memcpy into BSS and is ~48×
   *cheaper* than `blit_rgb32`'s per-pixel `write_volatile`: 19 µs vs ~910 µs
-  per 256×240 frame.  The WM's `win_blit` composite is now the cost to measure.
-- **Open:** an app outside the WM's `GUI_APPS` table gets no surface, and GUI
-  mode mutes VGA *text* but not `fb_blit` — so it would paint over the desktop.
-  See `AGENTS.md` DE-epic notes (Sprint 3).
+  per 256×240 frame.  The composite itself is content-independent —
+  `blit_scaled_nearest` runs at ~21–22 ns per destination pixel (1370 µs for
+  256×240, 5200 µs for 512×480, 11830 µs for 768×720), so a 640×400 DOOM
+  window costs ~5.5 ms of the 16 ms budget.
+- **An unlisted app is rejected, not silently destructive (Sprint 5).**  An
+  app outside the WM's `GUI_APPS` table gets no surface, and GUI mode mutes
+  VGA *text* but not `fb_blit` — so it would paint over the desktop.  `host_fb_blit`
+  now checks `gui_owned_by_another(slot)` and, when another task holds GUI
+  mode, rejects the blit instead: one serial line naming the slot
+  (`[vga] fb_blit from task N rejected: GUI mode is owned by another task`),
+  then nothing more (a one-shot `STOMP_NOTED`, so a 60 fps app cannot spam).
+  `GUI_APPS` is still the manual table — adding a framebuffer app is still a
+  WM edit, it just fails legibly now.
 
 Epic plan: [DE_Agile_plan.md](DE_Agile_plan.md) · work log: [de_work.md](de_work.md).
+
+### Task lifecycle from wasm (DE epic)
+
+A task is not just something the shell starts.  From Sprint 0 on, a running
+task can spawn, inspect, kill and watch its siblings through nine `env` host
+fns, all keyed by the **engine pool handle** that `task_spawn` returns — the
+same currency the IPC mailboxes use, chosen so rings and queues outlive the
+task that owned them (an exit banner is drained *after* death).
+
+```
+  task (pool slot N)                    kernel                              WM (slot M, GUI owner)
+    │ env.task_self() ────────────────► own handle                          │
+    │ env.task_spawn(name,…) ─────────► find <name>.wasm on FAT,            │
+    │                                  load + JIT + fiber on TASK_STACKS[k] │
+    │                                  ◄─ pool handle ≥ 0 (or -1…-10)       │
+    │ env.task_list(buf, cap) ────────► read-only snapshot of live slots    │
+    │                                  ◄─ (handle, name[32], state,         │
+    │                                       uptime_ms, flags) × cap         │
+    │ env.console_read(h,…) ──────────► drain slot h's 4 KiB ring           │
+    │ env.task_exit_code(h) ──────────► EXIT_CODES[h] (survives death)      │
+    │ env.task_kill(h) ───────────────► engine::destroy(h) — the same funnel│
+    │                                  as shell `task-kill` / Ctrl+C:       │
+    │                                  GUI auto-release, IPC waiter cancel, │
+    │                                  surface detach, JIT cleanup          │
+    │                                                                       │
+    │                          task_list snapshot ───────────────────────► │
+    │                          (rows, exit banners, task manager, focus)    │
+```
+
+- **One snapshot, many consumers.**  The WM calls `task_list` once per frame
+  and feeds the same array to the exit scan, the window-binding column and the
+  task manager, so they cannot disagree.  `task_list` is read-only and takes no
+  mailbox, so it never contends with IPC.
+- **Dead is dead.**  `task_list` reports live slots only; a killed task simply
+  stops appearing.  Everything that must outlive it — the console ring, the
+  input queue, the exit code, the surface detach — is keyed by handle in a
+  per-slot static and cleared only on *slot reuse* by `spawn`.
+- **The manager is a system window.**  It has `task: None`, so the Sprint-4
+  focus rule (`input_target()`) routes `-1` while it is frontmost: its keys
+  never leak to an app and its close box kills nothing.  Exited rows are
+  WM-derived (a window whose bound task died), not kernel-reported.
+- **Perf (KVM).**  A full 8-task `task_list` poll block costs ~30 µs and a
+  full 8-task yield round ~26 µs — negligible against the 16 ms frame budget.
+- **Two monotonic resources, one readout.**  The global allocator is a bump
+  heap with a no-op `dealloc` (20 MiB) and the JIT code buffer (8 MiB) is never
+  rewound, so both only ever grow; the `mem` shell command prints either one
+  against its ceiling.  `compile_jit`'s 512 KiB scratch buffer used to be a
+  heap `Vec` per module compile and walked the heap forward on every spawn —
+  it is now a BSS array (`JIT_SCRATCH`), which is what makes a spawn-heavy
+  session survivable.  See `de_work.md`.
 
 ### IPC (`wasm/ipc.rs`)
 

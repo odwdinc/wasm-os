@@ -40,6 +40,7 @@ extern "C" {
     fn print_int(x: i32);
     // DE epic (Sprint 1): disk enumeration + task lifecycle from a task.
     fn fs_list(dst: i32, cap: i32) -> i32;
+    fn task_self() -> i32;
     fn task_spawn(name_ptr: i32, name_len: i32, args_ptr: i32, argc: i32, flags: i32) -> i32;
     fn task_kill(handle: i32) -> i32;
     // DE epic (Sprint 2): console windows + keyboard focus routing.
@@ -195,15 +196,32 @@ fn draw_bitmap(x: i32, y: i32, bitmap: &[u8], scale: i32, color: u32) {
     }
 }
 
-/// Menu-bar strip: dark background + placeholder items (apple glyph, File,
-/// Edit).  Non-functional until Sprint 4.
+/// Menu-bar strip: dark background + the items of [`wm_core::BAR_ITEMS`].
+/// Labels are drawn from the same table the hit rects come from, so what is
+/// drawn and what [`WmState::bar_hit`] reports cannot drift (Sprint 5 added the
+/// View item this way — the old hand-placed `fb_text` calls were exactly the
+/// kind of duplicate that rots).
 fn draw_menubar(w: i32) {
     unsafe { fb_rect(0, 0, w, MENUBAR_H, MENUBAR_BG as i32) };
     let ty = (MENUBAR_H - 8 * MENU_SCALE) / 2; // center 16 px text in the 24 px bar
-    draw_bitmap(8, ty, &APPLE_GLYPH, MENU_SCALE, MENUBAR_FG);
-    unsafe {
-        fb_text(32, ty, b"File".as_ptr() as i32, 4, MENUBAR_FG as i32, MENUBAR_BG as i32, MENU_SCALE);
-        fb_text(112, ty, b"Edit".as_ptr() as i32, 4, MENUBAR_FG as i32, MENUBAR_BG as i32, MENU_SCALE);
+    for item in wm_core::BAR_ITEMS.iter() {
+        if item.glyph {
+            // The apple bitmap is inset 8 px inside its (wider) hit rect.
+            draw_bitmap(item.x + 8, ty, &APPLE_GLYPH, MENU_SCALE, MENUBAR_FG);
+        } else {
+            let label = item.label;
+            unsafe {
+                fb_text(
+                    item.x,
+                    ty,
+                    label.as_ptr() as i32,
+                    label.len() as i32,
+                    MENUBAR_FG as i32,
+                    MENUBAR_BG as i32,
+                    MENU_SCALE,
+                );
+            }
+        }
     }
 }
 
@@ -378,6 +396,13 @@ fn alert_lines(kind: wm_core::AlertKind) -> (&'static [&'static [u8]], usize) {
             3,
         ),
         wm_core::AlertKind::Confirm => (&[b"Test Alert" as &[u8]], 1),
+        // DE epic (Sprint 5): the task manager's Kill confirmation.  The row it
+        // would kill is the highlighted one, so the panel need not name it — a
+        // dynamic message would need a buffer [`wm_core::Alert`] does not own.
+        wm_core::AlertKind::ConfirmKill => (
+            &[b"Kill selected task?" as &[u8], b"OK to terminate" as &[u8]],
+            2,
+        ),
         // DE epic (Sprint 1): a failed launch (pool full, bad spawn, …).
         wm_core::AlertKind::Error => (
             &[b"Could not launch" as &[u8], b"app (pool full?)" as &[u8]],
@@ -436,8 +461,15 @@ fn paint_windows(s: &WmState) {
                 } else {
                     None
                 };
+                // DE epic (Sprint 5): a system window renders the task list
+                // instead of a console or a surface.
+                let tm = if win.kind == wm_core::WindowKind::System {
+                    Some(&s.tasks)
+                } else {
+                    None
+                };
                 let focused = s.focus_idx == i as u32;
-                draw::draw_window(&win, con, gui, focused);
+                draw::draw_window(&win, con, gui, tm, focused);
                 // DE epic (Sprint 3): composite the app's surface into the
                 // aspect-correct sub-rect (letterboxed).  The window layer is
                 // repainted wholesale on damage, so re-compositing here keeps the
@@ -502,6 +534,11 @@ fn discover_icons(s: &mut WmState) {
         }
         s.add_icon(base);
     }
+    // DE epic (Sprint 5): the task manager's own icon, after the apps.  It is
+    // WM-owned — clicking it opens the manager instead of spawning anything,
+    // and `add_system_icon` refuses if a `taskmgr.wasm` on disk already owns
+    // the name, so a real app is never shadowed.
+    s.add_system_icon(wm_core::TM_ICON_NAME);
 }
 
 // ── DE epic (Sprint 2): console drain, exit scan, focus routing ────────────────
@@ -538,11 +575,13 @@ fn drain_consoles(s: &mut WmState) {
     }
 }
 
-/// Scan `task_list` (48-byte records: handle u32, name[32], state, uptime,
-/// flags) for bound handles that dropped out — dead tasks leave the list —
-/// and stamp their exit banner.  Runs *after* [`drain_consoles`], so the last
-/// ring bytes land before the banner.
-fn scan_exits(s: &mut WmState) {
+/// One `env.task_list` snapshot per frame, doing both jobs that need it (DE
+/// epic, Sprint 5): stamping exit banners for bound handles that dropped out —
+/// dead tasks leave the list — and feeding the task manager's rows.  Records
+/// are 48 bytes: `handle` u32, `name[32]` NUL-padded, `state` u32, `uptime_ms`
+/// u32, `flags` u32.  Runs *after* [`drain_consoles`], so the last ring bytes
+/// land before the banner.
+fn scan_tasks(s: &mut WmState) {
     const REC: usize = 48;
     const MAX: usize = MAX_WINDOWS + 2;
     let mut buf = [0u8; MAX * REC];
@@ -551,20 +590,28 @@ fn scan_exits(s: &mut WmState) {
         return;
     }
     let n = (n as usize).min(MAX);
+
+    // Decode every record once — the exit scan and the manager share the
+    // snapshot, so the frame costs one host call either way.
+    let mut live = [wm_core::TaskRow::empty(); MAX];
+    let mut live_n = 0usize;
+    for j in 0..n {
+        let rec = &buf[j * REC..(j + 1) * REC];
+        let handle = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]);
+        let name = &rec[4..36];
+        let name_len = name.iter().position(|&b| b == 0).unwrap_or(32);
+        let state = u32::from_le_bytes([rec[36], rec[37], rec[38], rec[39]]) as u8;
+        let uptime = u32::from_le_bytes([rec[40], rec[41], rec[42], rec[43]]);
+        live[live_n] = wm_core::TaskRow::new(handle, &name[..name_len], state, uptime);
+        live_n += 1;
+    }
+
     for i in 0..MAX_WINDOWS {
         let handle = match s.windows[i].and_then(|w| w.task) {
             Some(h) => h,
             None => continue,
         };
-        let mut alive = false;
-        for j in 0..n {
-            let rec = &buf[j * REC..(j + 1) * REC];
-            let h = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]);
-            if h == handle {
-                alive = true;
-                break;
-            }
-        }
+        let alive = live[..live_n].iter().any(|r| r.handle == handle);
         if !alive {
             // The exit code survives task death (the kernel clears it only when
             // `spawn` reuses the slot), so it is still readable here — and a
@@ -573,6 +620,10 @@ fn scan_exits(s: &mut WmState) {
             s.note_task_gone(handle, code);
         }
     }
+
+    // The manager throttles itself and damages only the rows that changed;
+    // `uptime_ms` is its clock (the kernel's PIT ticks are 1 ms).
+    s.sync_tasks(&live[..live_n], unsafe { uptime_ms() } as u32);
 }
 
 /// Mirror the focused window's task onto the kernel's keyboard router: keys go
@@ -1094,6 +1145,126 @@ fn de_selftest(w: i32, h: i32) {
     check(s.input_target().is_none(), b"task death drops focus");
     s.close(fidx);
 
+    // ── DE epic (Sprint 5): task manager ─────────────────────────────────────
+    // A *system* window: WM-owned, no task behind it, so it never becomes the
+    // kernel router's target and its close box kills nothing.
+    // (The block above closed its app window without taking the kill intent it
+    // recorded; drain it so the assertion below is about the close box alone.)
+    s.take_kill();
+    let tmi = s.open_task_manager().unwrap();
+    let tmw = s.windows[tmi].unwrap();
+    check(tmi == 0, b"tm takes the first free slot");
+    check(tmw.kind == wm_core::WindowKind::System, b"tm is a system window");
+    check(tmw.task.is_none(), b"tm has no task behind it");
+    check(tmw.title() == b"Task Manager", b"tm title");
+    check(s.focus_idx == tmi as u32, b"tm opens focused");
+    // Focused, but not an input target: the shell keeps the keys and no mouse
+    // event is delivered anywhere.
+    check(s.input_target().is_none(), b"tm leaves keys to the shell");
+    check(s.app_mouse(true, BTN_LEFT, 0).is_none(), b"tm gets no mouse events");
+    // Its close box closes the window and kills nothing.
+    let tcb = tmw.close_box();
+    s.press(tcb.x + 2, tcb.y + 2);
+    check(s.pending_kill == NO_ICON, b"tm close kills nothing");
+    check(s.window_count() == 0, b"tm closed");
+    check(s.task_manager_slot().is_none(), b"tm slot freed");
+    // Reopen for the rest of the block, and park the cursor clear of it.
+    let tmi = s.open_task_manager().unwrap();
+    let tmc = s.tm_content().unwrap();
+    s.cursor.x = 2;
+    s.cursor.y = 2;
+
+    // Rows: a WM-launched task (bound to a window) and a shell-launched one.
+    s.complete_spawn(1, 4); // fib → window slot 1, fake handle 4
+    let trows = [
+        wm_core::TaskRow::new(4, b"fib", wm_core::TS_RUNNING, 1500),
+        wm_core::TaskRow::new(2, b"hello", wm_core::TS_SLEEPING, 250),
+    ];
+    s.dirty.clear();
+    s.sync_tasks(&trows, 0);
+    check(s.tasks.n_rows == 2, b"tm lists both tasks");
+    check(s.tasks.rows[0].win == 1, b"bound task names its window");
+    check(s.tasks.rows[1].win == FOCUS_NONE, b"unbound task has no window");
+    check(s.tasks.rows[0].state_name() == b"run", b"state label");
+    check(s.tasks.rows[1].state_name() == b"sleep", b"sleep state label");
+
+    // Selecting a row arms Kill; golden pixels for the list + buttons.
+    let tr0 = wm_core::tm_row_rect(tmc, 0).unwrap();
+    s.press(tr0.x + 4, tr0.y + 4);
+    check(s.tasks.selected == 0, b"row selected");
+    check(s.tm_kill_target() == Some(4), b"kill targets the selected task");
+    paint_all(&mut s);
+    let tkb = wm_core::tm_kill_btn(tmc);
+    let trb = wm_core::tm_refresh_btn(tmc);
+    unsafe {
+        // The rule under the header row.
+        check(
+            fb_pixel(tmc.x + 10, tmc.y + wm_core::TM_HDR_H - 1) == draw::WIN_LINE as i32,
+            b"header rule",
+        );
+        // Selected row inverted; its neighbour stays white.  Both samples sit in
+        // the blank gap right of a 3-char name, so no glyph is in the way.
+        let sx = tmc.x + wm_core::TM_COL_NAME + 60;
+        check(fb_pixel(sx, tr0.y + 6) == HI_BG as i32, b"selected row inverted");
+        let tr1 = wm_core::tm_row_rect(tmc, 1).unwrap();
+        check(fb_pixel(sx, tr1.y + 6) == draw::WIN_BG as i32, b"other row plain");
+        // Armed Kill inverts (the alert's default-button look); Refresh stays plain.
+        check(fb_pixel(tkb.x + 2, tkb.y + 2) == HI_BG as i32, b"kill armed inverted");
+        check(fb_pixel(trb.x + 2, trb.y + 2) == draw::WIN_BG as i32, b"refresh plain");
+        // The System-1 black ring around the window.
+        check(fb_pixel(tmw.x, tmw.y) == draw::WIN_LINE as i32, b"tm border");
+    }
+
+    // Kill asks first — the task is still alive, and the intent is only
+    // remembered (lib.rs is the half that calls `task_kill`).
+    s.press(tkb.x + 4, tkb.y + 4);
+    check(
+        s.alert.map(|a| a.kind) == Some(wm_core::AlertKind::ConfirmKill),
+        b"kill asks first",
+    );
+    check(s.kill_confirm == 4, b"kill remembers the handle");
+    check(s.pending_kill == NO_ICON, b"kill is an intent, not an action");
+    let ta = s.alert.unwrap();
+    paint_all(&mut s);
+    unsafe {
+        // Modal panel over the manager, inverted OK, plain Cancel.
+        check(fb_pixel(ta.rect.x + 4, ta.rect.y + 4) == draw::WIN_BG as i32, b"alert panel");
+        check(
+            fb_pixel(ta.buttons[0].x + 2, ta.buttons[0].y + 2) == HI_BG as i32,
+            b"alert OK inverted",
+        );
+        check(
+            fb_pixel(ta.buttons[1].x + 2, ta.buttons[1].y + 2) == draw::WIN_BG as i32,
+            b"alert cancel plain",
+        );
+    }
+    s.press(ta.buttons[0].x + 2, ta.buttons[0].y + 2); // OK
+    check(s.pending_kill == 4, b"OK records the kill intent");
+    check(s.take_kill() == Some(4), b"kill intent taken");
+    check(s.kill_confirm == wm_core::NO_HANDLE, b"confirmation consumed");
+
+    // Refresh: mid-interval the list is frozen, and the button forces a re-poll.
+    s.sync_tasks(&trows, 100);
+    check(s.tasks.rows[0].uptime == 1500, b"poll throttled mid-interval");
+    s.dirty.clear();
+    s.press(trb.x + 4, trb.y + 4);
+    check(!s.dirty.is_empty(), b"refresh repaints the list");
+    let trows2 = [
+        wm_core::TaskRow::new(4, b"fib", wm_core::TS_RUNNING, 9999),
+        wm_core::TaskRow::new(2, b"hello", wm_core::TS_SLEEPING, 250),
+    ];
+    s.sync_tasks(&trows2, 100);
+    check(s.tasks.rows[0].uptime == 9999, b"refresh repolls now");
+
+    // The WM-launched window is still bound; closing it drops the binding (and,
+    // on the Sprint-1 path, records the kill of its task).
+    s.close(1);
+    check(s.pending_kill == 4, b"closing an app window kills its task");
+    s.take_kill();
+    s.sync_tasks(&[wm_core::TaskRow::new(4, b"fib", wm_core::TS_RUNNING, 1)], 600);
+    check(s.tasks.rows[0].win == FOCUS_NONE, b"closed window unbinds");
+    s.close(tmi);
+
     // Failure path: a negative spawn result opens the single-button Error alert.
     s.complete_spawn(1, -2);
     check(
@@ -1114,19 +1285,50 @@ fn de_selftest(w: i32, h: i32) {
     }
 }
 
-// ── Performance audit (Sprint 6) ──────────────────────────────────────────────
+// ── Performance audit (WM Sprint 6, extended DE Sprint 5) ──────────────────────
 
-/// `wm perf` — time full repaints and damage-only frames at the real screen
-/// size, print µs/op to serial.  A *full repaint* is [`paint_all`] (desktop +
-/// menu bar + every window + menu + alert + cursor); a *damage frame* is one
-/// dirty rect drained exactly like the main loop (restore underneath →
-/// window layer → menu → alert → cursor).  Timings are loop averages off
-/// `env.uptime_ms` (ms resolution), so per-op precision is ~µs.  Run under
-/// the MCP QEMU (KVM) for meaningful numbers — sandbox-launched QEMU is TCG.
+/// Icon names for the perf audit's synthetic desktop — 18 is a realistic FAT
+/// root.  The names only pick a tile colour and a monogram, not a cost, so any
+/// 18 will do; they are real app names so a screenshot looks like a desktop.
+const PERF_ICON_NAMES: [&[u8]; 18] = [
+    b"hello", b"fib", b"primes", b"collatz", b"counter", b"arith", b"greet",
+    b"kbdtest", b"nes", b"doom", b"gb", b"ipc_srv", b"ipc_cli", b"de_probe",
+    b"trap", b"test", b"httpd", b"save",
+];
+
+/// `wm perf` — time the WM's frame-budget legs at the real screen size and print
+/// µs/op to serial, one line per leg.  A *full repaint* is [`paint_all`]
+/// (desktop + menu bar + every window + menu + alert + cursor); a *damage frame*
+/// is one dirty rect drained exactly like the main loop (restore underneath →
+/// window layer → menu → alert → cursor).  The DE-epic legs added in Sprint 5
+/// measure the icon grid, a full-scrollback console window, the `win_blit`
+/// composite at 1×/2×/3×, and the yield round-trip + poll block with the task
+/// pool full (8 tasks).  Timings are loop averages off `env.uptime_ms` (ms
+/// resolution), so per-op precision is ~µs.  Run under the MCP QEMU (KVM) for
+/// meaningful numbers — sandbox-launched QEMU is TCG.
 fn perf(w: i32, h: i32) {
+    // One line per leg: `<label> <us> us/op over <n>`.  Timings are loop
+    // averages off `env.uptime_ms` (ms resolution), so per-op precision is ~µs.
+    fn leg(label: &[u8], us: i32, n: i32) {
+        unsafe {
+            print(label.as_ptr() as i32, label.len() as i32);
+            print(b" ".as_ptr() as i32, 1);
+            print_int(us);
+            print(b" us/op over ".as_ptr() as i32, b" us/op over ".len() as i32);
+            print_int(n);
+            print(b"\n".as_ptr() as i32, 1);
+        }
+    }
     let mut s = WmState::new(w, h);
     s.layout(Layout::Perf);
     paint_all(&mut s); // warm the frame
+    unsafe {
+        print(b"perf: ".as_ptr() as i32, 6);
+        print_int(w);
+        print(b"x".as_ptr() as i32, 1);
+        print_int(h);
+        print(b"\n".as_ptr() as i32, 1);
+    }
 
     const FULL_N: i32 = 100;
     const DMG_N: i32 = 1000;
@@ -1141,6 +1343,7 @@ fn perf(w: i32, h: i32) {
         unsafe { sleep_ms(0) };
     }
     let t1 = unsafe { uptime_ms() };
+    leg(b"full repaint 2win", (t1 - t0) as i32 * 1000 / FULL_N, FULL_N);
 
     let t2 = unsafe { uptime_ms() };
     for _ in 0..DMG_N {
@@ -1159,24 +1362,181 @@ fn perf(w: i32, h: i32) {
         unsafe { sleep_ms(0) };
     }
     let t3 = unsafe { uptime_ms() };
+    leg(b"damage frame 1win", (t3 - t2) as i32 * 1000 / DMG_N, DMG_N);
 
-    let full_us = (t1 - t0) as i32 * 1000 / FULL_N;
-    let dmg_us = (t3 - t2) as i32 * 1000 / DMG_N;
-    unsafe {
-        let m = b"perf: full repaint ";
-        print(m.as_ptr() as i32, m.len() as i32);
-        print_int(full_us);
-        let m = b" us/op over ";
-        print(m.as_ptr() as i32, m.len() as i32);
-        print_int(FULL_N);
-        let m = b" full repaints; damage frame ";
-        print(m.as_ptr() as i32, m.len() as i32);
-        print_int(dmg_us);
-        let m = b" us/op over ";
-        print(m.as_ptr() as i32, m.len() as i32);
-        print_int(DMG_N);
-        let m = b" damage frames\n";
-        print(m.as_ptr() as i32, m.len() as i32);
+    // ── Leg 3: the desktop icon grid ─────────────────────────────────────────
+    // A realistic FAT root (18 apps) and one damage frame over the whole grid,
+    // drained exactly like the main loop — what a launch or a focus change
+    // repaints.  The two demo windows are closed first so the leg measures the
+    // desktop alone.
+    const ICON_N: i32 = 200;
+    for name in PERF_ICON_NAMES.iter() {
+        s.add_icon(name);
+    }
+    s.close(0);
+    s.close(1);
+    let grid = wm_core::icon_area(PERF_ICON_NAMES.len());
+    let t4 = unsafe { uptime_ms() };
+    for _ in 0..ICON_N {
+        s.dirty.add(grid);
+        let n = s.dirty.len();
+        for i in 0..n {
+            if let Some(r) = s.dirty.get(i) {
+                restore_rect(r, w, h, &s);
+            }
+        }
+        s.dirty.clear();
+        paint_windows(&s);
+        draw_menu(&s);
+        draw_alert(&s);
+        draw_cursor(&s.cursor);
+        unsafe { sleep_ms(0) };
+    }
+    let t5 = unsafe { uptime_ms() };
+    leg(
+        b"icon grid 18icons",
+        (t5 - t4) as i32 * 1000 / ICON_N,
+        ICON_N,
+    );
+
+    // ── Leg 4: a console window at full scrollback ───────────────────────────
+    // The per-frame cost of a busy terminal: push a line (the scrollback is a
+    // ring, so this shifts every line) + repaint the text area.  Icon 0's window
+    // is bound to a fake handle — the console view is pure state, and the host
+    // drain is measured in leg 6.
+    const CON_N: i32 = 200;
+    s.complete_spawn(0, 77);
+    let ci = s.windows.iter().position(|win| win.is_some()).unwrap();
+    let ta = s.windows[ci].unwrap().console_text_area();
+    for _ in 0..CON_N {
+        s.console[ci].push_bytes(b"0123456789 abcdefghijklmnopqrstuvwxyz\n");
+    }
+    let t6 = unsafe { uptime_ms() };
+    for _ in 0..CON_N {
+        s.console[ci].push_bytes(b"0123456789 abcdefghijklmnopqrstuvwxyz\n");
+        s.dirty.add(ta);
+        let n = s.dirty.len();
+        for i in 0..n {
+            if let Some(r) = s.dirty.get(i) {
+                restore_rect(r, w, h, &s);
+            }
+        }
+        s.dirty.clear();
+        paint_windows(&s);
+        draw_cursor(&s.cursor);
+        unsafe { sleep_ms(0) };
+    }
+    let t7 = unsafe { uptime_ms() };
+    leg(
+        b"console drain+render",
+        (t7 - t6) as i32 * 1000 / CON_N,
+        CON_N,
+    );
+
+    // ── Leg 5: the WM's scaled composite (`env.win_blit`) ────────────────────
+    // For a GUI window this is the WM's only per-frame *graphics* cost, and the
+    // one number the frame budget needs.  Measured against a surface attached to
+    // the WM's own task slot: the WM never calls `fb_blit` (it draws with
+    // `fb_rect`/`fb_text`), so the attach is inert for its own output and the
+    // source stays zero-filled — `blit_scaled_nearest` does not branch on pixel
+    // content, so the timings are representative of the destination pixel count,
+    // which is all the budget cares about.  256×240 is the NES surface.
+    // Scales are the whole surface at 1×/2×/3× (3× is 768×720 — it fits exactly).
+    const BLIT_N: i32 = 100;
+    let me = unsafe { task_self() };
+    let surf = if me >= 0 {
+        unsafe { win_attach(me, 256, 240) }
+    } else {
+        -1
+    };
+    if surf < 0 {
+        unsafe {
+            print(b"win_blit: skipped (no task slot - run via task-run)\n".as_ptr() as i32, 50);
+        }
+    } else {
+        for &(scale, dw, dh) in &[(1i32, 256i32, 240i32), (2, 512, 480), (3, 768, 720)] {
+            let t = unsafe { uptime_ms() };
+            for _ in 0..BLIT_N {
+                unsafe { win_blit(surf, 0, 0, dw, dh) };
+                unsafe { sleep_ms(0) };
+            }
+            let e = unsafe { uptime_ms() };
+            unsafe {
+                print(b"win_blit ".as_ptr() as i32, 9);
+                print_int(scale);
+                print(b"x ".as_ptr() as i32, 2);
+                print_int((e - t) as i32 * 1000 / BLIT_N);
+                print(b" us/op over ".as_ptr() as i32, b" us/op over ".len() as i32);
+                print_int(BLIT_N);
+                print(b"  256x240 -> ".as_ptr() as i32, 14);
+                print_int(dw);
+                print(b"x".as_ptr() as i32, 1);
+                print_int(dh);
+                print(b"\n".as_ptr() as i32, 1);
+            }
+        }
+    }
+
+    // ── Leg 6: the 8-task round ───────────────────────────────────────────────
+    // (a) The yield round-trip a cooperative task sees with N runnable peers —
+    // the scheduler's round cost, which bounds the WM's frame rate.  Baseline is
+    // one task (the WM itself); then `MAX_WINDOWS - 1` idle tasks are spawned
+    // (`kbdtest` loops on `input_next` + `yield`, so it is always runnable).
+    // (b) The WM's own per-frame poll block at that load: console drain (8 bound
+    // windows) + the `task_list` scan + focus sync + surface poll.
+    const YIELD_N: i32 = 300;
+    const POLL_N: i32 = 200;
+    let t8 = unsafe { uptime_ms() };
+    for _ in 0..YIELD_N {
+        unsafe { sleep_ms(0) };
+    }
+    let t9 = unsafe { uptime_ms() };
+    leg(b"yield round 1task", (t9 - t8) as i32 * 1000 / YIELD_N, YIELD_N);
+
+    let mut spawned = [0i32; MAX_WINDOWS];
+    let mut n_sp = 0usize;
+    for _ in 0..(MAX_WINDOWS as i32 - 1) {
+        let h = unsafe { task_spawn(b"kbdtest".as_ptr() as i32, 7, 0, 0, 1) };
+        if h < 0 {
+            break;
+        }
+        spawned[n_sp] = h;
+        n_sp += 1;
+    }
+    // Bind a console window to each, so the drain leg has real work.
+    for k in 0..n_sp {
+        s.add_icon(b"kbdtest");
+        s.complete_spawn(PERF_ICON_NAMES.len() + k, spawned[k]);
+    }
+    let t10 = unsafe { uptime_ms() };
+    for _ in 0..YIELD_N {
+        unsafe { sleep_ms(0) };
+    }
+    let t11 = unsafe { uptime_ms() };
+    leg(
+        b"yield round 8tasks",
+        (t11 - t10) as i32 * 1000 / YIELD_N,
+        YIELD_N,
+    );
+
+    let t12 = unsafe { uptime_ms() };
+    for _ in 0..POLL_N {
+        drain_consoles(&mut s);
+        scan_tasks(&mut s);
+        sync_focus(&s);
+        sync_gui_frames(&mut s);
+        unsafe { sleep_ms(0) };
+    }
+    let t13 = unsafe { uptime_ms() };
+    leg(
+        b"poll block 8tasks",
+        (t13 - t12) as i32 * 1000 / POLL_N,
+        POLL_N,
+    );
+
+    // Clean up: leave the shell a machine with nothing spinning.
+    for k in 0..n_sp {
+        unsafe { task_kill(spawned[k]) };
     }
 }
 
@@ -1191,8 +1551,13 @@ pub extern "C" fn main() {
         return; // no framebuffer — nothing to draw
     }
     // Exclusive screen ownership (GUI mode).  If another task already holds
-    // the screen, we can't draw, so exit cleanly.
+    // the screen, we can't draw, so exit cleanly — but say so first.  GUI mode
+    // mutes the kernel's *VGA text*, not the serial console, so this line is
+    // visible exactly when it matters: a stranded `GUI_TASK_SLOT` (the
+    // Sprint-4 anomaly, where every later `wm …` died here in silence).
     if unsafe { gui_acquire() } != 0 {
+        let msg = b"wm: gui_acquire failed - screen already owned\n";
+        unsafe { print(msg.as_ptr() as i32, msg.len() as i32) };
         return;
     }
 
@@ -1301,9 +1666,10 @@ pub extern "C" fn main() {
 
         // DE epic (Sprint 2): drain console rings into scrollbacks, stamp exit
         // banners for tasks that dropped out of `task_list`, and mirror focus
-        // onto the kernel's keyboard router.
+        // onto the kernel's keyboard router.  DE epic (Sprint 5): that same
+        // `task_list` snapshot also feeds the task manager's rows.
         drain_consoles(&mut state);
-        scan_exits(&mut state);
+        scan_tasks(&mut state);
         sync_focus(&state);
         // DE epic (Sprint 3): poll GUI surface versions — a new app frame lives
         // in the surface, not the framebuffer, so damage the window to force a

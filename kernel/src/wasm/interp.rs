@@ -667,11 +667,22 @@ impl<'a> Interpreter<'a> {
                 };
             }
 
-            // Compile into a heap-allocated scratch buffer so we can handle
-            // large functions (e.g. CPUMemory dispatch) that exceed a safe
-            // stack allocation.  Only the used bytes are copied into the JIT pool.
+            // Compile into a fixed scratch buffer so we can handle large
+            // functions (e.g. CPUMemory dispatch) that exceed a safe stack
+            // allocation.  Only the used bytes are copied into the JIT pool.
+            //
+            // BSS, not the heap: the global allocator is a bump heap whose
+            // `dealloc` is a no-op, so a per-compile `Vec` here walks it forward
+            // 512 KiB at a time and never gives it back — a dozen spawns in one
+            // QEMU session is enough to OOM the guest (`mem` shell command shows
+            // it).  One static buffer is enough because `compile_jit` runs to
+            // completion atomically: it makes no host calls, never yields, and
+            // already publishes the whole-module `JIT_FN_TABLE` / `JIT_CTRL`
+            // globals, so two concurrent compiles could not coexist anyway.
             const MAX_FN_BYTES: usize = 512 * 1024;
-            let mut tmp_vec = vec![0u8; MAX_FN_BYTES];
+            static mut JIT_SCRATCH: [u8; MAX_FN_BYTES] = [0u8; MAX_FN_BYTES];
+            let mut tmp_vec: &mut [u8] =
+                unsafe { &mut *core::ptr::addr_of_mut!(JIT_SCRATCH) };
 
             let mem_len = self.current_pages as usize * 65536;
 

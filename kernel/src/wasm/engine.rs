@@ -23,7 +23,7 @@
 //! from the same point on the next call to [`resume_task`].
 
 use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use super::loader::{load, find_export, read_memory_min_pages, for_each_func_import,
                     LoadError, read_u32_leb128};
 use super::interp::{Interpreter, InterpError, HostFn, MAX_FUNCS, MAX_TYPES, MAX_TABLE,
@@ -1147,6 +1147,29 @@ fn host_fb_blit_calls(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> R
     Ok(())
 }
 
+/// DE epic (Sprint 5): GUI mode is held by a task other than `slot` — i.e. the
+/// WM owns the screen — so an unattached `fb_blit` from `slot` would paint over
+/// the desktop.  False when no task holds GUI mode (`task-run nes.wasm` with no
+/// WM running keeps today's global path) or when `slot` holds it itself.
+fn gui_owned_by_another(slot: usize) -> bool {
+    unsafe { GUI_TASK_SLOT != usize::MAX && GUI_TASK_SLOT != slot }
+}
+
+/// One serial line per boot for a rejected unattached blit — a 60 fps app would
+/// otherwise flood the console — then silence.  Serial is never muted, so the
+/// rejection is visible even while the WM owns the screen.
+static STOMP_NOTED: AtomicBool = AtomicBool::new(false);
+
+fn note_unattached_blit(slot: usize) {
+    if STOMP_NOTED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    crate::println!(
+        "[vga] fb_blit from task {} rejected: GUI mode is owned by another task (no window surface)",
+        slot
+    );
+}
+
 /// `fb_blit(ptr: i32, width: i32, height: i32)` — blit a packed 0x00RRGGBB
 /// pixel buffer from WASM linear memory to the framebuffer in one lock cycle.
 /// Pixels are stored as little-endian u32 values in WASM memory.
@@ -1173,6 +1196,14 @@ fn host_fb_blit(vstack: &mut [i64], vsp: &mut usize, mem: &mut [u8]) -> Result<(
     let slot = unsafe { CURRENT_TASK_SLOT };
     if let Some(idx) = crate::wasm::surface::surface_of_task(slot) {
         crate::wasm::surface::blit_frame(idx, &mem[ptr..end], width, height);
+    } else if gui_owned_by_another(slot) {
+        // DE epic (Sprint 5): GUI mode is held by another task (the WM) and this
+        // one has no window surface, so blitting would paint straight over the
+        // desktop — GUI mode mutes VGA *text*, not `fb_blit`.  Drop the blit and
+        // log once instead of silently stomping (the app outside `GUI_APPS` in
+        // the WM's table is the only way to get here; with the WM not running,
+        // `gui_owned_by_another` is false and the global path is untouched).
+        note_unattached_blit(slot);
     } else {
         crate::vga::blit_rgb32(&mem[ptr..end], width, height);
     }
@@ -2579,6 +2610,13 @@ pub fn for_each_instance<F: FnMut(usize, &str, usize)>(mut f: F) {
             }
         }
     }
+}
+
+/// Number of live pool slots (read by the `mem` shell command).
+pub fn instance_count() -> usize {
+    let mut n = 0;
+    for_each_instance(|_, _, _| n += 1);
+    n
 }
 
 // ── Task execution helpers ────────────────────────────────────────────────────

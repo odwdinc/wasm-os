@@ -465,8 +465,9 @@ fn menu_bar_hit_rects() {
     assert_eq!(s.bar_hit(10, 12), Some(BAR_APPLE));
     assert_eq!(s.bar_hit(60, 12), Some(BAR_FILE));
     assert_eq!(s.bar_hit(150, 12), Some(BAR_EDIT));
+    assert_eq!(s.bar_hit(200, 12), Some(BAR_VIEW)); // DE epic, Sprint 5
     assert_eq!(s.bar_hit(60, MENUBAR_H), None); // below the bar
-    assert_eq!(s.bar_hit(200, 12), None); // past Edit
+    assert_eq!(s.bar_hit(300, 12), None); // past View
 }
 
 #[test]
@@ -1365,6 +1366,7 @@ fn app_mouse_is_suppressed_off_content_and_when_captured() {
         zoomed: false,
         saved: Rect::new(0, 0, 0, 0),
         task: None,
+        kind: WindowKind::User,
     });
     s2.focus_window(0);
     assert_eq!(s2.input_target(), Some(0));
@@ -1406,4 +1408,420 @@ fn mouse_event_abi_matches_the_kernel() {
     assert_eq!(ev.pack(), (2i64 << 32) | (12i64 << 16) | 34i64);
     let btn = kernel_input::Event { kind: EV_MOUSE_BUTTON, a: BTN_LEFT as u16, b: 1 };
     assert_eq!(btn.pack() >> 32, 3i64); // kind is the high word
+}
+
+// ── DE epic (Sprint 5): task manager ───────────────────────────────────────────
+
+/// A live row as `env.task_list` reports it (handle, name, state, uptime ms).
+fn task_row(handle: u32, name: &[u8], state: u8, uptime: u32) -> TaskRow {
+    TaskRow::new(handle, name, state, uptime)
+}
+
+#[test]
+fn task_manager_geometry_fits_the_screen_and_the_columns() {
+    let mut s = WmState::new(1280, 720);
+    // One row per kernel task slot — the list can never claim a task the engine
+    // cannot hold.
+    assert_eq!(TM_MAX_ROWS, MAX_WINDOWS);
+    let i = s.open_task_manager().unwrap();
+    let win = s.windows[i].unwrap();
+    assert_eq!(win.kind, WindowKind::System);
+    assert_eq!((win.w, win.h), (TM_W, TM_H));
+    // Centred on the screen, clear of the menu bar.
+    assert!(win.y >= MENUBAR_H);
+    assert!(win.right() <= 1280 && win.bottom() <= 720);
+
+    let c = win.content();
+    // Header + every row slot fit inside the content area, above the buttons.
+    let list = tm_list_rect(c);
+    assert_eq!(list.y, c.y + TM_HDR_H);
+    assert_eq!(list.h, TM_MAX_ROWS as i32 * TM_ROW_H);
+    assert!(list.bottom() < c.bottom());
+    for r in 0..TM_MAX_ROWS as u32 {
+        let row = tm_row_rect(c, r).unwrap();
+        assert_eq!(row.y, list.y + r as i32 * TM_ROW_H);
+        assert_eq!(row.h, TM_ROW_H);
+        assert!(row.bottom() <= list.bottom());
+    }
+    assert!(tm_row_rect(c, TM_MAX_ROWS as u32).is_none());
+    // The button strip sits between the list and the content's bottom edge.
+    let kill = tm_kill_btn(c);
+    let refresh = tm_refresh_btn(c);
+    assert_eq!(kill.bottom() + TM_PAD, c.bottom());
+    assert_eq!(refresh.bottom(), kill.bottom());
+    assert_eq!(refresh.x, kill.right() + TM_BTN_GAP);
+    assert!(kill.x > c.x && refresh.right() < c.right());
+    // Columns are ordered and the last one's 4 glyphs fit the window.
+    assert!(TM_COL_ID < TM_COL_NAME && TM_COL_NAME < TM_COL_STATE);
+    assert!(TM_COL_STATE < TM_COL_UP && TM_COL_UP < TM_COL_WIN);
+    assert!(TM_COL_WIN + 4 * 8 <= c.w);
+    // The uptime strip spans the column across exactly `n_rows` rows.
+    let up = tm_uptime_rect(c, 3);
+    assert_eq!(up.x, c.x + TM_COL_UP);
+    assert_eq!(up.h, 3 * TM_ROW_H);
+    assert_eq!(tm_uptime_rect(c, 0), Rect::new(c.x + TM_COL_UP, list.y, TM_COL_WIN - TM_COL_UP, 0));
+}
+
+#[test]
+fn task_manager_row_index_maps_y_to_rows() {
+    let c = Rect::new(0, 0, 200, 140);
+    assert_eq!(tm_row_index(c, 10, 0), None); // the header row is not a row
+    assert_eq!(tm_row_index(c, 10, TM_HDR_H), Some(0));
+    assert_eq!(tm_row_index(c, 10, TM_HDR_H + TM_ROW_H - 1), Some(0));
+    assert_eq!(tm_row_index(c, 10, TM_HDR_H + TM_ROW_H), Some(1));
+    assert_eq!(tm_row_index(c, 10, TM_HDR_H + 7 * TM_ROW_H), Some(7));
+    assert_eq!(tm_row_index(c, 10, TM_HDR_H + 8 * TM_ROW_H), None); // past the list
+    assert_eq!(tm_row_index(c, 250, TM_HDR_H), None); // outside the window
+}
+
+#[test]
+fn task_manager_opens_once_and_is_a_system_window() {
+    let mut s = WmState::new(1280, 720);
+    let i = s.open_task_manager().unwrap();
+    assert_eq!(s.task_manager_slot(), Some(i));
+    // Idempotent: a second open (menu *and* icon) raises the same window.
+    s.open_task_manager();
+    assert_eq!(s.window_count(), 1);
+    assert_eq!(s.task_manager_slot(), Some(i));
+    let win = s.windows[i].unwrap();
+    assert_eq!(win.kind, WindowKind::System);
+    assert_eq!(win.task, None); // nothing behind it to kill
+    assert_eq!(win.title(), b"Task Manager");
+    assert_eq!(s.focus_idx, i as u32); // focused → shaded title bar
+    // Focused is not "input target": the WM owns it, so the shell keeps keys
+    // and no mouse event is delivered anywhere.
+    assert_eq!(s.input_target(), None);
+    assert!(s.app_mouse(true, BTN_LEFT, 0).is_none());
+    // Closing it kills nothing.
+    s.close(i);
+    assert_eq!(s.pending_kill, NO_ICON);
+    assert_eq!(s.window_count(), 0);
+    assert_eq!(s.task_manager_slot(), None);
+    assert_eq!(s.tm_content(), None);
+    // And a closed manager ignores selection / kill requests.
+    s.tm_select(0);
+    assert_eq!(s.tasks.selected, TM_NO_ROW);
+    assert_eq!(s.tm_kill_target(), None);
+    s.tm_refresh(); // no content → no damage, no panic
+}
+
+#[test]
+fn view_menu_opens_the_task_manager() {
+    let mut s = WmState::new(1280, 720);
+    s.press(200, 12); // the View bar item
+    assert_eq!(s.open_menu, BAR_VIEW);
+    assert_eq!(menu_items(BAR_VIEW).len(), 1);
+    assert_eq!(menu_items(BAR_VIEW)[0].action, MenuAction::TaskManager);
+    let row = drop_row_rect(BAR_VIEW, 0).unwrap();
+    s.press(row.x + 4, row.y + 4);
+    assert_eq!(s.open_menu, MENU_NONE); // the click fired and closed the menu
+    assert_eq!(s.window_count(), 1);
+    assert!(s.task_manager_slot().is_some());
+}
+
+#[test]
+fn task_manager_sync_reports_rows_and_bindings() {
+    let mut s = WmState::new(1280, 720);
+    // A task the WM launched (bound window) and one the shell launched (no window).
+    s.add_icon(b"kbdtest");
+    s.complete_spawn(0, 2);
+    s.open_task_manager().unwrap();
+    let c = s.tm_content().unwrap();
+    let live = [
+        task_row(1, b"hello", TS_RUNNING, 1234),
+        task_row(2, b"kbdtest", TS_SUSPENDED, 99),
+    ];
+    s.dirty.clear();
+    s.sync_tasks(&live, 0);
+    assert_eq!(s.tasks.n_rows, 2);
+    assert_eq!(s.tasks.rows[0].win, FOCUS_NONE); // hello has no window
+    assert_eq!(s.tasks.rows[1].win, 0); // bound to window slot 0
+    assert_eq!(s.tasks.rows[1].name(), b"kbdtest");
+    assert_eq!(s.tasks.rows[0].state_name(), b"run");
+    assert_eq!(s.tasks.rows[1].state_name(), b"wait");
+    // Rows appeared from nothing → one whole-list damage, nothing else.
+    assert_eq!(s.dirty.len(), 1);
+    assert_eq!(s.dirty.get(0), Some(tm_list_rect(c)));
+    // The Kill button has no target until a row is selected.
+    assert_eq!(s.tm_kill_target(), None);
+    s.tm_select(1);
+    assert_eq!(s.tm_kill_target(), Some(2));
+}
+
+#[test]
+fn task_manager_sync_damages_only_what_changed() {
+    let mut s = WmState::new(1280, 720);
+    s.add_icon(b"app");
+    s.complete_spawn(0, 4);
+    s.open_task_manager().unwrap();
+    let c = s.tm_content().unwrap();
+    // A row appearing from nothing → the whole list, once.
+    s.dirty.clear(); // drop the setup damage (icon cell, window focus)
+    s.sync_tasks(&[task_row(4, b"app", TS_RUNNING, 100)], 0);
+    assert_eq!(s.dirty.len(), 1);
+    assert_eq!(s.dirty.get(0), Some(tm_list_rect(c)));
+    s.dirty.clear();
+
+    // Only the clock moved → one strip rect, not a per-row rect.
+    s.sync_tasks(&[task_row(4, b"app", TS_RUNNING, 600)], TM_POLL_MS);
+    assert_eq!(s.dirty.len(), 1);
+    assert_eq!(s.dirty.get(0), Some(tm_uptime_rect(c, 1)));
+    s.dirty.clear();
+
+    // A state change → that one row's rect.
+    s.sync_tasks(&[task_row(4, b"app", TS_SLEEPING, 600)], 2 * TM_POLL_MS);
+    assert_eq!(s.dirty.len(), 1);
+    assert_eq!(s.dirty.get(0), Some(tm_row_rect(c, 0).unwrap()));
+    s.dirty.clear();
+
+    // Nothing changed → nothing damaged (an idle list costs no repaint).
+    s.sync_tasks(&[task_row(4, b"app", TS_SLEEPING, 600)], 3 * TM_POLL_MS);
+    assert!(s.dirty.is_empty());
+
+    // A second task appears → rows shifted, so the whole list repaints once
+    // (per-row damage is skipped when the count changes: it cannot overflow the
+    // 8-deep dirty set).
+    let two = [
+        task_row(4, b"app", TS_SLEEPING, 600),
+        task_row(5, b"nes", TS_READY, 1),
+    ];
+    s.sync_tasks(&two, 4 * TM_POLL_MS);
+    assert_eq!(s.dirty.len(), 1);
+    assert_eq!(s.dirty.get(0), Some(tm_list_rect(c)));
+    assert_eq!(s.tasks.n_rows, 2);
+}
+
+#[test]
+fn task_manager_poll_is_throttled_and_event_forced() {
+    let mut s = WmState::new(1280, 720);
+    s.open_task_manager().unwrap(); // the open forced the first poll
+    s.sync_tasks(&[task_row(1, b"hello", TS_RUNNING, 10)], 0);
+    assert_eq!(s.tasks.n_rows, 1);
+    s.dirty.clear();
+    // Mid-interval the list is frozen, however fresh the snapshot is.
+    s.sync_tasks(&[task_row(1, b"hello", TS_RUNNING, 9999)], 100);
+    assert_eq!(s.tasks.rows[0].uptime, 10);
+    assert!(s.dirty.is_empty());
+    // ...until the interval elapses.
+    s.sync_tasks(&[task_row(1, b"hello", TS_RUNNING, 9999)], TM_POLL_MS);
+    assert_eq!(s.tasks.rows[0].uptime, 9999);
+    // A window event forces an immediate re-poll, mid-interval: spawning the
+    // app adds a window, which changes the binding column.
+    s.add_icon(b"app");
+    s.complete_spawn(0, 7);
+    s.sync_tasks(&[task_row(7, b"app", TS_READY, 1)], TM_POLL_MS + 10);
+    assert_eq!(s.tasks.n_rows, 1);
+    assert_eq!(s.tasks.rows[0].handle, 7);
+    assert_eq!(s.tasks.rows[0].win, 1); // the app's window is slot 1
+}
+
+#[test]
+fn task_manager_lists_exited_tasks_as_rows() {
+    let mut s = WmState::new(1280, 720);
+    s.add_icon(b"collatz");
+    s.complete_spawn(0, 6);
+    s.open_task_manager().unwrap();
+    // Alive: listed straight from the snapshot.
+    s.sync_tasks(&[task_row(6, b"collatz", TS_RUNNING, 50)], 0);
+    assert_eq!(s.tasks.n_rows, 1);
+    assert!(s.tasks.rows[0].is_live());
+    s.tm_select(0); // Kill targets the *selected* row
+    assert_eq!(s.tm_kill_target(), Some(6));
+    // The task exits on its own: it leaves `task_list` entirely, but its window
+    // stays open showing the banner, so the manager derives an exited row.
+    s.note_task_gone(6, 0);
+    s.sync_tasks(&[], TM_POLL_MS);
+    assert_eq!(s.tasks.n_rows, 1);
+    let row = s.tasks.rows[0];
+    assert_eq!(row.handle, 6);
+    assert_eq!(row.state, TS_EXITED);
+    assert_eq!(row.state_name(), b"exit");
+    assert_eq!(row.name(), b"collatz"); // the window title is the app name
+    assert_eq!(row.win, 0);
+    assert!(!row.is_live()); // so Kill ignores it
+    assert_eq!(s.tm_kill_target(), None);
+    assert!(!s.tm_kill_enabled());
+}
+
+#[test]
+fn task_manager_row_click_selects_and_focuses() {
+    let mut s = WmState::new(1280, 720);
+    s.add_icon(b"app");
+    s.complete_spawn(0, 3); // window 0 → task 3
+    let tm = s.open_task_manager().unwrap(); // window 1
+    s.sync_tasks(&[task_row(3, b"app", TS_RUNNING, 1)], 0);
+    let c = s.tm_content().unwrap();
+    let row = tm_row_rect(c, 0).unwrap();
+    // The manager is focused, so it has no input target; clicking its row hands
+    // the keys to the app it names.
+    assert_eq!(s.input_target(), None);
+    s.press(row.x + 4, row.y + 4);
+    assert_eq!(s.tasks.selected, 0);
+    assert_eq!(s.focus_idx, 0);
+    assert_eq!(s.input_target(), Some(0));
+    assert_eq!(s.task_manager_slot(), Some(tm)); // still open, just behind
+    // An empty slot below the last row selects nothing.
+    let empty = Rect::new(c.x, c.y + TM_HDR_H + TM_ROW_H, c.w, TM_ROW_H);
+    s.press(empty.x + 4, empty.y + 4);
+    assert_eq!(s.tasks.selected, 0);
+}
+
+#[test]
+fn task_manager_kill_goes_through_the_confirm_alert() {
+    let mut s = WmState::new(1280, 720);
+    s.add_icon(b"app");
+    s.complete_spawn(0, 3);
+    s.open_task_manager().unwrap();
+    s.sync_tasks(&[task_row(3, b"app", TS_RUNNING, 1)], 0);
+    let c = s.tm_content().unwrap();
+    let row = tm_row_rect(c, 0).unwrap();
+    let kill = tm_kill_btn(c);
+
+    // No selection → no target, and the button does nothing.
+    assert_eq!(s.tm_kill_target(), None);
+    assert!(!s.tm_kill_enabled());
+    s.press(kill.x + 4, kill.y + 4);
+    assert!(s.alert.is_none());
+    assert_eq!(s.kill_confirm, NO_HANDLE);
+
+    // Selecting a live row enables it.
+    s.press(row.x + 4, row.y + 4);
+    assert_eq!(s.tm_kill_target(), Some(3));
+    assert!(s.tm_kill_enabled());
+
+    // Kill asks first: the task is still alive and the intent is only
+    // *remembered* — `lib.rs` is the half that calls `task_kill`.
+    s.press(kill.x + 4, kill.y + 4);
+    assert_eq!(s.alert.map(|a| a.kind), Some(AlertKind::ConfirmKill));
+    assert_eq!(s.kill_confirm, 3);
+    assert_eq!(s.pending_kill, NO_ICON);
+    assert_eq!(s.take_kill(), None);
+    // The alert is modal: the row underneath cannot be clicked through it.
+    let before = s.tasks.selected;
+    s.press(row.x + 4, row.y + 4);
+    assert_eq!(s.tasks.selected, before);
+
+    // OK → the intent is recorded and the alert closes.
+    let a = s.alert.unwrap();
+    s.press(a.buttons[0].x + 2, a.buttons[0].y + 2);
+    assert_eq!(s.alert_result, ALERT_OK);
+    assert!(s.alert.is_none());
+    assert_eq!(s.kill_confirm, NO_HANDLE);
+    assert_eq!(s.pending_kill, 3);
+    assert_eq!(s.take_kill(), Some(3));
+}
+
+#[test]
+fn task_manager_kill_cancel_drops_the_intent() {
+    let mut s = WmState::new(1280, 720);
+    s.ask_kill(9);
+    assert_eq!(s.kill_confirm, 9);
+    let a = s.alert.unwrap();
+    assert_eq!(a.kind, AlertKind::ConfirmKill);
+    assert_eq!(a.n_buttons, 2); // OK + Cancel, like Confirm
+    s.press(a.buttons[1].x + 2, a.buttons[1].y + 2);
+    assert_eq!(s.alert_result, ALERT_CANCEL);
+    assert!(s.alert.is_none());
+    assert_eq!(s.kill_confirm, NO_HANDLE);
+    assert_eq!(s.pending_kill, NO_ICON); // Cancel kills nothing
+}
+
+#[test]
+fn a_replaced_alert_cannot_kill() {
+    let mut s = WmState::new(1280, 720);
+    s.ask_kill(5);
+    assert_eq!(s.kill_confirm, 5);
+    // Only one alert exists at a time; a replacement must not leave a stale
+    // handle that the *next* OK would kill.
+    s.open_alert(AlertKind::Info);
+    assert_eq!(s.kill_confirm, NO_HANDLE);
+    let a = s.alert.unwrap();
+    s.press(a.buttons[0].x + 2, a.buttons[0].y + 2); // OK
+    assert_eq!(s.alert_result, ALERT_OK);
+    assert_eq!(s.pending_kill, NO_ICON);
+}
+
+#[test]
+fn task_manager_refresh_forces_an_immediate_repoll() {
+    let mut s = WmState::new(1280, 720);
+    s.open_task_manager().unwrap();
+    let c = s.tm_content().unwrap();
+    s.sync_tasks(&[task_row(1, b"hello", TS_RUNNING, 10)], 0);
+    // Mid-interval a plain sync is frozen...
+    s.sync_tasks(&[task_row(1, b"hello", TS_RUNNING, 20)], 100);
+    assert_eq!(s.tasks.rows[0].uptime, 10);
+    // ...but Refresh repaints the list now and polls on the next frame.
+    let rb = tm_refresh_btn(c);
+    s.dirty.clear();
+    s.press(rb.x + 2, rb.y + 2);
+    assert_eq!(s.dirty.get(0), Some(tm_list_rect(c)));
+    s.sync_tasks(&[task_row(1, b"hello", TS_RUNNING, 20)], 100);
+    assert_eq!(s.tasks.rows[0].uptime, 20);
+}
+
+#[test]
+fn system_icon_opens_the_manager_instead_of_spawning() {
+    let mut s = WmState::new(1280, 720);
+    assert!(s.add_system_icon(TM_ICON_NAME));
+    assert_eq!(s.icon_count, 1);
+    assert!(s.icons[0].unwrap().system);
+    // A duplicate is refused...
+    assert!(!s.add_system_icon(TM_ICON_NAME));
+    // ...and an app that owns the name wins (no shadowing a real task).
+    let mut s2 = WmState::new(1280, 720);
+    s2.add_icon(b"taskmgr");
+    assert!(!s2.add_system_icon(TM_ICON_NAME));
+    assert!(!s2.icons[0].unwrap().system);
+
+    // Clicking it opens the window and records no spawn intent.
+    let cell = icon_cell(0);
+    s.press(cell.x + 5, cell.y + 5);
+    assert_eq!(s.pressed_icon, 0);
+    s.cursor.x = cell.x + 5;
+    s.cursor.y = cell.y + 5;
+    s.release();
+    assert_eq!(s.pending_spawn, NO_ICON);
+    assert_eq!(s.window_count(), 1);
+    assert!(s.task_manager_slot().is_some());
+}
+
+#[test]
+fn task_state_codes_match_the_kernel() {
+    // `env.task_list` record field 3 maps `task::TaskState` onto these codes
+    // (`host_task_list` in kernel/src/wasm/engine.rs); the WM mirrors them
+    // because it cannot depend on the kernel.  `task.rs` owns the scheduler's
+    // task table so it is not `#[path]`-includable like `input.rs` is — this
+    // pins the literals the kernel writes instead.
+    assert_eq!(
+        (TS_READY, TS_RUNNING, TS_SUSPENDED, TS_SLEEPING),
+        (0u8, 1u8, 2u8, 3u8)
+    );
+    assert_eq!(TS_EXITED, 4); // WM-invented: the kernel has no dead-task state
+    assert_eq!(task_row(1, b"x", TS_SUSPENDED, 5).state_name(), b"wait");
+    assert_eq!(task_row(1, b"x", TS_RUNNING, 0).state_name(), b"run");
+    assert_eq!(task_row(1, b"x", TS_READY, 0).state_name(), b"ready");
+    assert_eq!(task_row(1, b"x", TS_SLEEPING, 0).state_name(), b"sleep");
+    assert_eq!(task_row(1, b"x", TS_EXITED, 0).state_name(), b"exit");
+    // Names are truncated to the column and never overflow it.
+    let long = task_row(1, b"a-very-long-task-name", TS_READY, 0);
+    assert_eq!(long.name().len(), TM_NAME_MAX);
+    assert_eq!(long.name_len, TM_NAME_MAX as u8);
+}
+
+#[test]
+fn focused_window_of_a_dead_task_is_not_an_input_target() {
+    let mut s = WmState::new(1280, 720);
+    s.add_icon(b"app");
+    s.complete_spawn(0, 3);
+    assert_eq!(s.input_target(), Some(0));
+    // The task exits: `note_task_gone` drops focus, but the task manager's row
+    // click re-focuses the banner window — which must not become a target (the
+    // kernel has no queue for a dead slot).
+    s.note_task_gone(3, 0);
+    s.focus_window(0);
+    assert_eq!(s.input_target(), None);
+    assert!(s.app_mouse(true, BTN_LEFT, 0).is_none());
+    // Closing the banner window leaves nothing focused.
+    s.close(0);
+    assert_eq!(s.input_target(), None);
 }

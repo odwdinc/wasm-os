@@ -520,4 +520,239 @@ item.
   mouse-move flood could therefore starve keys in an app that never polls; not
   exercised by any app on disk.
 
-### Next — Sprint 5: task manager, E2E suite, perf audit, docs
+---
+
+## 2026-12-11 — Sprint 5: task manager, E2E suite, perf audit, docs
+
+**Delivered:** a task manager — a *system* window listing every live task
+(`env.task_list`), selectable by row, killable behind the existing modal
+confirm alert — plus the epic's proof: a headless `qemu_test_de`, a KVM perf
+audit of every WM hot path, and the GUI-stomp guard that closes the one
+Sprint-3 open item.  The task manager needed **no kernel change**: it is built
+entirely from host fns that already existed (`task_list`, `task_kill`,
+`task_self`), and its model lives in the pure core, so all 16 new behaviours
+are host-tested without a framebuffer.
+
+| Piece | Where |
+|---|---|
+| `View ▸ Task Manager` menu item + `MenuAction::TaskManager` | `userland/wm/src/core.rs` |
+| `WindowKind::{User, System}` — a system window is never a console or GUI window, and `input_target()` returns `None` for it | `userland/wm/src/core.rs` |
+| `TaskRow` / `TaskManagerView` — rows from `task_list`, window binding, selection, poll throttle | `userland/wm/src/core.rs` |
+| `open_task_manager` (idempotent), `sync_tasks` (dirty-rows-only), `tm_select`, `ask_kill`, `tm_refresh` | `userland/wm/src/core.rs` |
+| `AlertKind::ConfirmKill` — two-button "Kill selected task?" confirm | `userland/wm/src/core.rs` |
+| `AppIcon::system_icon` + `add_system_icon` — the `taskmgr` desktop icon | `userland/wm/src/core.rs` |
+| `draw_task_manager` / `draw_tm_button` — header rule, columns, inverted selection, armed/grey Kill | `userland/wm/src/draw.rs` |
+| `scan_tasks` — one `task_list` snapshot per frame feeds the rows *and* the exit scan | `userland/wm/src/lib.rs` |
+| `perf` legs: icon grid, console drain+render, `win_blit` 1×/2×/3×, 1- and 8-task yield rounds, poll block | `userland/wm/src/lib.rs` |
+| `de_selftest` task-manager block (golden pixels: system window, rows, selection, buttons, kill confirm, refresh, unbind on close) | `userland/wm/src/lib.rs` |
+| `wm: gui_acquire failed` — the silent-exit diagnostic (Sprint-4 open item) | `userland/wm/src/lib.rs` |
+| **GUI-stomp guard** — an unattached task's `fb_blit` is rejected (once) while another task owns GUI mode | `kernel/src/wasm/engine.rs` |
+| 16 new core tests (76 → **92**) | `wasm-test/tests/wm_core.rs` |
+| `qemu_test_de` — headless DE E2E (both selftests, `de_probe`, kill→relaunch, stomp guard) | `wasm-test/tests/qemu.rs` |
+| `JIT_SCRATCH` — `compile_jit`'s 512 KiB scratch buffer moved off the never-freeing heap into BSS | `kernel/src/wasm/interp.rs` |
+| `mem` shell command — heap / JIT / task-count readout for the two monotonic guest resources | `kernel/src/shell/commands/mem.rs` (+ `allocator::heap_used`, `engine::instance_count`) |
+
+### How the task manager works
+
+**One snapshot per frame, two consumers.**  `scan_tasks` in `lib.rs` calls
+`env.task_list` once, decodes the 48-byte records into a `[TaskRow; MAX]`, runs
+the existing exit scan over them, and hands the same array to
+`WmState::sync_tasks`.  The manager and the "process exited" banners therefore
+always agree — there is no second source of truth.
+
+**Rows are derived, windows are joined.**  `task_list` reports *live* tasks
+only; a dead one leaves the list entirely.  So `sync_tasks` appends synthetic
+`TS_EXITED` rows for any window whose bound task has died (`console[i].exited
+|| gui[i].exited`) and whose handle is absent from the live set.  That is why a
+killed task stays visible in the manager as `exit 0 2` instead of vanishing —
+the same "rings survive task death" property the console capture uses.
+
+**System window, not an app window.**  `open_task_manager` sets
+`WindowKind::System` and leaves `task: None`.  Both of those fall out of the
+Sprint-4 design rather than needing new rules: `sync_focus` routes `-1` when
+the focused window has no task, and `app_mouse` has nothing to deliver to — so
+the manager's keys never leak to an app and its mouse events go nowhere.  The
+close box kills nothing because there is no handle to kill.
+
+**Damage stays proportional.**  `sync_tasks` diffs the new rows against the
+previous ones: a row whose *identity* changed (handle/name/state) damages just
+that row's rect; a poll where only the uptime clock moved damages the single
+uptime strip; a change in row *count* damages the whole list rect once (which
+also keeps the change inside the 8-deep damage set).  An idle manager repaints
+nothing.
+
+### Deviations from the plan
+
+1. **Poll is throttled to 500 ms + event-driven, not "every frame".**  The plan
+   said "poll `task_list` each frame".  At ~60 fps that is 60 `task_list` host
+   calls per second to copy a table that changes when a task is spawned, killed,
+   or blocks — and it would have made the **Refresh** button meaningless.  So
+   `TaskManagerView::poll_due` throttles to `TM_POLL_MS = 500`, and
+   `request_poll()` forces an immediate re-read on every event that *can* change
+   the list (`add_window`, `close`, `note_task_gone`, opening the manager,
+   pressing Refresh).  Live-updating is preserved; the button has a job.
+
+2. **Exited rows are WM-derived, not kernel-reported.**  The kernel's
+   `task_list` has no notion of a dead task (it is gone from the pool the moment
+   `destroy` runs).  Adding an "exited" state would mean a kernel ABI change for
+   something the WM can already infer from the console-capture ring and
+   `task_exit_code`.  Kept WM-side; the cost is that an exited row disappears
+   when its *window* is closed, not when the task died.
+
+3. **The kill-confirm text is static.**  The plan implied the alert would name
+   the task.  `AlertKind::ConfirmKill` renders "Kill selected task? / OK to
+   terminate" — no name, no handle.  The alert body is a fixed string table
+   (`alert_lines`), and threading a dynamic name through it would mean a
+   variable-length alert for one caller.  The selected row is inverted while the
+   alert is up, so the target is never ambiguous on screen.
+
+4. **`win_blit` is measured against a zero-filled surface.**  The perf leg
+   attaches a 256×240 surface to the WM's *own* slot and blits it 1×/2×/3×; the
+   surface is never written by an app, so the numbers measure
+   `vga::blit_scaled_nearest`'s copy loop, not a real app frame.  That is
+   deliberate — the loop is content-independent (nearest-neighbour sampling has
+   no early-out), so the µs/px figure transfers — but it is not a substitute
+   for measuring a live NES or DOOM composite.
+
+5. **The GUI-stomp guard rejects instead of defaulting.**  Sprint 3's open item
+   offered two fixes: give unlisted GUI apps a default 256×240 surface, or
+   reject an unattached `fb_blit` while GUI mode is held.  This ships the
+   **guard** — `host_fb_blit` now checks `gui_owned_by_another(slot)` and, when
+   true, notes the offending slot once instead of painting over the desktop.
+   The default-surface option would have silently *succeeded* for `nes`/`doom`
+   and hidden the fact that they are not in `GUI_APPS`; the guard makes the gap
+   visible on serial.  `GUI_APPS` in the WM is still the only thing that
+   attaches a surface, so adding a framebuffer app still requires a WM edit —
+   but now the failure mode is a log line, not a corrupted desktop.
+
+### Notes (not deviations)
+
+- **The kernel diff is one `else if`.**  The stomp guard is four lines in
+  `host_fb_blit` plus `gui_owned_by_another()` and a one-shot
+  `note_unattached_blit()` (`STOMP_NOTED: AtomicBool`, so a 60 fps app produces
+  exactly one line, not 60).  No host-fn signature changed; the registry is
+  still **67 / 96**.
+- **`wm: gui_acquire failed`** closes the Sprint-4 open item's *opacity*, not
+  its cause.  GUI mode mutes the kernel's VGA text but not the serial console,
+  so the line is visible exactly when it matters: a stranded `GUI_TASK_SLOT`
+  now announces itself instead of returning silently.  The anomaly itself was
+  re-verified **non-reproducible** across three clean boots
+  (`wm selftest` → `task-run wm.wasm` → `task-kill` → `wm selftest` → PASS, and
+  → `wm de` → PASS), and `qemu_test_de` now replays kill → relaunch on every
+  run.
+- **Idle cost is zero.**  GUI mode already protects the framebuffer from the
+  kernel's text path, and `sync_tasks` damages nothing when the table is
+  unchanged, so an open-but-idle task manager costs one `task_list` host call
+  per 500 ms and no `fb_*` traffic.
+- The task manager is `TM_MAX_ROWS = MAX_WINDOWS` deep, so it can never list a
+  task whose window it cannot bind, and the row geometry helpers
+  (`tm_row_rect`, `tm_kill_btn`, …) are the single source for both
+  `Window::hit` and `draw_task_manager` — what is drawn and what is clickable
+  cannot disagree.
+
+### Bug found & fixed — the guest OOM-ed part-way through the suite
+
+`qemu_test_de` passed on its own and hung inside a full `qemu.rs` run, and an
+earlier ordering ended in `KERNEL PANIC: memory allocation of 524288 bytes
+failed` during `qemu_test_ipc`.  Neither the DE test nor the IPC test was
+wrong — the *guest* ran out of memory, and nothing in the kernel could say how
+close it was.
+
+**Measurement first.**  Added a `mem` shell command
+(`kernel/src/shell/commands/mem.rs`, + `allocator::heap_used/heap_size` and
+`engine::instance_count`) printing heap used/total, JIT used/total and the live
+task count.  Both resources are monotonic — the bump heap's `dealloc` is a
+no-op and `JIT_FILL` is never rewound — and neither had a readout.
+
+```
+boot                          heap  6984 / 20480 KiB (34%)   jit     0 / 8192 KiB
+after the whole DE sequence   heap 13453 / 20480 KiB (65%)   jit  5960 / 8192 KiB
+```
+
+**Cause.**  `Interpreter::compile_jit` took its 512 KiB emitted-code scratch
+buffer as `vec![0u8; MAX_FN_BYTES]` — **once per module compile** — on a heap
+that never gives anything back.  `wm.wasm` compiles 84 functions and is launched
+six times by the DE test, so the test alone walked the heap forward ~3.9 MiB of
+pure scratch, on top of the ~7 MiB already spent at boot.  Ten smaller tests
+before it added their own 512 KiB per compile, and `qemu_test_ipc`'s eight
+spawn/kill cycles finished the job.
+
+**Fix.**  The scratch is now a BSS array (`JIT_SCRATCH`, +512 KiB BSS) instead
+of a heap `Vec`.  That is safe because `compile_jit` runs to completion
+atomically: it makes no host calls, never yields, and already publishes the
+whole-module `JIT_FN_TABLE` / `JIT_CTRL` globals — two concurrent compiles could
+not coexist anyway.  It is the same reasoning that moved `JIT_CTRL` to BSS when
+the control-frame limit went to 512.
+
+```
+after the whole DE sequence   heap  8204 / 20480 KiB (40%)   jit  5084 / 8192 KiB
+```
+
+**+6.3 MiB → +1.2 MiB** for the identical sequence, and the full suite
+(11 tests, one shared guest) now runs green end to end.  Two things worth
+keeping: the **JIT buffer is the tighter of the two** for spawn-heavy sessions
+(8 MiB, and `wm.wasm` emits ~875 KiB per compile — the session above reached
+84%), and `mem` is now the first thing to run when a long session degrades.
+
+### Verification (all green)
+
+| Check | Result |
+|---|---|
+| `cargo test` (wasm-test): wm_core **92** (16 new) · ipc 24 · surface 14 · input 12 · userland 10 · i32_ops 9 · console 8 · keyboard 7 · keyboard_routing 6 · mouse 6 | **188 host passed** |
+| `qemu.rs` E2E — hello·arith·collatz·counter·fib×2·primes·httpd·ipc·mouse_inject + **`qemu_test_de`** | **11/11 passed** (24.6 s, one shared guest) |
+| `run wm.wasm selftest` / `run wm.wasm de` (live QEMU, KVM) | **SELFTEST PASS** / **DE_SELFTEST PASS** |
+| `task-run de_probe.wasm` — every DE host fn from a spawned task | **DE_PROBE PASS** |
+| Live: `View ▸ Task Manager` opens the manager; rows `0 wm.wasm run 41 -` and `1 kbdtest.wasm wait 0 2` | screenshots `sprint5-view-menu`, `sprint5-tm-two-rows` |
+| Live: row click selects (inverted) and arms **Kill**; clicking the bound window's row refocuses it | `sprint5-tm-selected` |
+| Live: **Kill** → "Kill selected task? / OK to terminate"; OK → exit banner, row flips to `1 kbdtest exit 0 2`, Kill greys out | `sprint5-tm-kill-confirm`, `sprint5-tm-after-kill` |
+| Live: manager opened with an empty pool | `sprint5-taskmanager-empty` (`no tasks`) |
+| Live: **GUI-stomp guard** — `task-run wm.wasm` then `task-run nes.wasm` | exactly one `[vga] fb_blit from task 1 rejected: GUI mode is owned by another task (no window surface)`, desktop intact, `blit=0us/f` thereafter — `sprint5-gui-stomp-guard` |
+| Live: `wm: gui_acquire failed - screen already owned` | observed firing when a second WM was launched while the first held GUI (the Sprint-4 silent-exit path, now legible) |
+| Live: kill → relaunch of a running WM (the Sprint-4 strand anomaly) | **non-reproducible** across three clean boots; `qemu_test_de` now replays it every run |
+| NES frame-12 golden, re-verified on this kernel | `nz=32272 cks=17e70da5` — unchanged |
+| `mem` after the whole DE sequence | heap 8204/20480 KiB (40%), jit 5084/8192 KiB (62%) |
+
+### Perf (MCP QEMU, `accel=kvm`, 1280×720)
+
+`run wm.wasm perf` (as a *task* — the `win_blit` and yield legs need a task
+slot).  µs per op; the timer is `env.uptime_ms`, so resolution is ±1 ms per leg.
+
+| Leg | µs/op | over | Read |
+|---|---:|---:|---|
+| full desktop repaint (icons + 2 windows) | 16210 | 100 | **does not fit** the 16 ms budget — this is why the WM redraws damage only |
+| one damaged window + menu/alert/cursor | 4529 | 1000 | the real idle-path cost |
+| 18-icon grid | 1985 | 200 | ~110 µs per icon (tile + monogram + label) |
+| console drain + render | 4615 | 200 | a full terminal repaint, not a diff |
+| `win_blit` 256×240 → 256×240 | 1370 | 100 | 22.3 ns/px |
+| `win_blit` 256×240 → 512×480 | 5200 | 100 | 21.2 ns/px |
+| `win_blit` 256×240 → 768×720 | 11830 | 100 | 21.4 ns/px |
+| yield round, 1 task | 3 | 300 | — |
+| yield round, 8 tasks | 26 | 300 | scheduler fairness is not the constraint |
+| `task_list` poll block, 8 tasks | 30 | 200 | the manager's whole per-poll cost |
+
+`blit_scaled_nearest` is **content-independent** at ~21–22 ns per destination
+pixel across all three scales, so a 640×400 DOOM window costs ~5.5 ms of the
+16 ms budget in the composite alone — and the surface it copies out of is a
+memcpy the app paid for already (Sprint 3's 19 µs vs ~910 µs).  The two legs
+that *do* matter for pacing — the 8-task yield round (26 µs) and the manager's
+poll block (30 µs) — are three orders of magnitude under budget.
+
+### Known open items (non-blocking)
+
+- **The bump heap still never frees.**  Sprint 5 removed the biggest per-spawn
+  term (the 512 KiB JIT scratch), but `kernel/src/memory/allocator.rs` is still
+  a bump allocator with a no-op `dealloc`: module bytes, wasm linear memory and
+  every `Vec` a task allocates are reclaimed only when the guest reboots.  A
+  session that spawns enough *large* modules will still walk into the ceiling —
+  `mem` is how you see it coming.  Real fixes, in order of cost: a per-slot
+  free list, or raising `HEAP_SIZE` (BSS is ~320 MiB against a 1 GiB `-m`).
+- **`GUI_APPS` is still a manual table.**  The guard makes an unlisted
+  framebuffer app fail loudly, but it does not make it work; adding one is
+  still a WM edit (and a surface-pool budget question at 4 × 640×400×4).
+- **The task manager does not sort or filter.**  Rows are in pool-handle
+  order; with ≤ 8 tasks that is fine, and the plan did not ask for more.
+- **No per-app frame-rate readout.**  `win_version` is the WM's only sync with
+  an app's blit cadence; a "fps" column would need the manager to sample it per
+  row per poll.
+
+### Next — epic complete

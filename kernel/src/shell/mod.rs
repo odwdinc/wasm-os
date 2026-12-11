@@ -181,6 +181,7 @@ define_commands! {
     "tasks"     => commands::tasks::list(),
     "ipc"       => commands::ipc::run(&argv[1..argc]),
     "mouse"     => commands::mouse::run(&argv[1..argc]),
+    "mem"       => commands::mem::run(),
 }
 
 // ─── Tokenizer ────────────────────────────────────────────────────────────────

@@ -8,7 +8,15 @@
 //! a block cursor, an inverted "process exited" banner, and ▲/▼ scroll
 //! buttons.  Immediate mode via `fb_rect`/`fb_text` only.
 //! (The optional 2 px drop shadow is a stretch item — skipped.)
-use crate::wm_core::{format_exit_banner, ConsoleView, GuiView, Window, LINE_MAX, TITLEBAR_H};
+use crate::wm_core::{
+    format_exit_banner, fmt_u32, ConsoleView, GuiView, Rect, TaskManagerView, Window, FOCUS_NONE,
+    LINE_MAX, TITLEBAR_H, TM_COL_ID, TM_COL_NAME, TM_COL_STATE, TM_COL_UP, TM_COL_WIN, TM_HDR_H,
+    TM_HEADERS, TM_ROW_H, tm_kill_btn, tm_refresh_btn, tm_row_rect,
+};
+// Inverted-video highlight + disabled grey: the same pair the menu hover, the
+// alert's default button and the dropdown's disabled items use (crate-root
+// constants, so every highlight in the WM looks identical).
+use crate::{DISABLED_FG, HI_BG, HI_FG};
 
 extern "C" {
     fn fb_rect(x: i32, y: i32, w: i32, h: i32, rgb: i32);
@@ -35,8 +43,16 @@ pub const CON_PAD: i32 = 4;
 /// `con` is the window's console scrollback (task-bound windows only);
 /// `gui` is the window's GUI surface state (DE epic, Sprint 3) — `Some` wins
 /// over `con`, since a GUI window renders neither scrollback nor its name;
+/// `tm` is the task-list model of a **system** window (DE epic, Sprint 5) and
+/// wins over both — a system window is never a console or GUI window;
 /// `focused` shades the title bar (DE epic, Sprint 2).
-pub fn draw_window(win: &Window, con: Option<&ConsoleView>, gui: Option<&GuiView>, focused: bool) {
+pub fn draw_window(
+    win: &Window,
+    con: Option<&ConsoleView>,
+    gui: Option<&GuiView>,
+    tm: Option<&TaskManagerView>,
+    focused: bool,
+) {
     let (x, y, w, h) = (win.x, win.y, win.w, win.h);
     unsafe {
         // Border: black frame, white interior.
@@ -60,21 +76,26 @@ pub fn draw_window(win: &Window, con: Option<&ConsoleView>, gui: Option<&GuiView
             let tx = x + (w - t.len() as i32 * 8) / 2;
             fb_text(tx, y + 8, t.as_ptr() as i32, t.len() as i32, WIN_FG as i32, bar as i32, 1);
         }
-        match (gui, con) {
-            // GUI surface window (DE epic, Sprint 3): the content area is the
-            // letterbox surround while the app runs, and the exit banner once
-            // its task has died.
-            (Some(g), _) => draw_gui(win, g),
-            // Unbound (demo/cascade) window: the name, centred — the WM-epic
-            // behaviour.  Task-bound windows get the console view below.
-            (None, None) => {
-                let cy = y + TITLEBAR_H + (h - TITLEBAR_H) / 2;
-                if !t.is_empty() {
-                    let tx = x + (w - t.len() as i32 * 8) / 2;
-                    fb_text(tx, cy - 4, t.as_ptr() as i32, t.len() as i32, WIN_FG as i32, WIN_BG as i32, 1);
+        if let Some(tm) = tm {
+            // System window (DE epic, Sprint 5): the task list.
+            draw_task_manager(win, tm);
+        } else {
+            match (gui, con) {
+                // GUI surface window (DE epic, Sprint 3): the content area is the
+                // letterbox surround while the app runs, and the exit banner once
+                // its task has died.
+                (Some(g), _) => draw_gui(win, g),
+                // Unbound (demo/cascade) window: the name, centred — the WM-epic
+                // behaviour.  Task-bound windows get the console view below.
+                (None, None) => {
+                    let cy = y + TITLEBAR_H + (h - TITLEBAR_H) / 2;
+                    if !t.is_empty() {
+                        let tx = x + (w - t.len() as i32 * 8) / 2;
+                        fb_text(tx, cy - 4, t.as_ptr() as i32, t.len() as i32, WIN_FG as i32, WIN_BG as i32, 1);
+                    }
                 }
+                (None, Some(con)) => draw_console(win, con),
             }
-            (None, Some(con)) => draw_console(win, con),
         }
     }
 }
@@ -197,5 +218,106 @@ fn draw_console(win: &Window, con: &ConsoleView) {
         let dn = b"v";
         fb_text(ub.x + 2, ub.y + 2, up.as_ptr() as i32, 1, WIN_BG as i32, BTN_BG as i32, 1);
         fb_text(db.x + 2, db.y + 2, dn.as_ptr() as i32, 1, WIN_BG as i32, BTN_BG as i32, 1);
+    }
+}
+/// Task-manager window content (DE epic, Sprint 5): a column header over a
+/// rule, one row per task (id · name · state · uptime · bound window), the
+/// selected row inverted, and the Kill / Refresh button strip.  Immediate mode
+/// via `fb_rect`/`fb_text` only, like every other view here.
+///
+/// Every rect comes from the `tm_*` geometry helpers, so what is drawn and what
+/// [`Window::hit`] reports cannot disagree.
+fn draw_task_manager(win: &Window, tm: &TaskManagerView) {
+    unsafe {
+        let c = win.content();
+        // Header labels, then the rule under them.
+        for &(label, col) in TM_HEADERS.iter() {
+            fb_text(
+                c.x + col,
+                c.y + (TM_HDR_H - 8) / 2,
+                label.as_ptr() as i32,
+                label.len() as i32,
+                WIN_FG as i32,
+                WIN_BG as i32,
+                1,
+            );
+        }
+        fb_rect(c.x + 1, c.y + TM_HDR_H - 1, c.w - 2, 1, WIN_LINE as i32);
+
+        let mut num = [0u8; 12];
+        for i in 0..tm.n_rows {
+            let row = match tm_row_rect(c, i) {
+                Some(r) => r,
+                None => break,
+            };
+            let t = &tm.rows[i as usize];
+            // Selected row: inverted video (the System-1 highlight), inset by the
+            // window's 1 px border exactly like the menu's hovered row.
+            let (bg, fg) = if tm.selected == i {
+                fb_rect(row.x + 1, row.y, row.w - 2, row.h, HI_BG as i32);
+                (HI_BG as i32, HI_FG as i32)
+            } else {
+                (WIN_BG as i32, WIN_FG as i32)
+            };
+            let ty = row.y + (TM_ROW_H - 8) / 2;
+            // ID — the engine pool handle (the currency task_kill uses).
+            let n = fmt_u32(&mut num, t.handle);
+            fb_text(row.x + TM_COL_ID, ty, num.as_ptr() as i32, n as i32, fg, bg, 1);
+            // NAME — truncated to the column, never painted past it.
+            let name = t.name();
+            let nl = name.len().min(((TM_COL_STATE - TM_COL_NAME) / 8) as usize);
+            fb_text(row.x + TM_COL_NAME, ty, name.as_ptr() as i32, nl as i32, fg, bg, 1);
+            // STATE — ready / run / wait / sleep / exit.
+            let st = t.state_name();
+            fb_text(row.x + TM_COL_STATE, ty, st.as_ptr() as i32, st.len() as i32, fg, bg, 1);
+            // UP s — the kernel reports milliseconds; the column shows seconds.
+            let n = fmt_u32(&mut num, t.uptime / 1000);
+            fb_text(row.x + TM_COL_UP, ty, num.as_ptr() as i32, n as i32, fg, bg, 1);
+            // WIN — the bound window slot, or "-" for a task with no window.
+            if t.win == FOCUS_NONE {
+                fb_text(row.x + TM_COL_WIN, ty, b"-".as_ptr() as i32, 1, fg, bg, 1);
+            } else {
+                let n = fmt_u32(&mut num, t.win);
+                fb_text(row.x + TM_COL_WIN, ty, num.as_ptr() as i32, n as i32, fg, bg, 1);
+            }
+        }
+
+        // An empty list says so, rather than showing a blank panel.
+        if tm.n_rows == 0 {
+            let msg = b"no tasks";
+            let tx = c.x + (c.w - msg.len() as i32 * 8) / 2;
+            fb_text(
+                tx,
+                c.y + TM_HDR_H + TM_ROW_H,
+                msg.as_ptr() as i32,
+                msg.len() as i32,
+                DISABLED_FG as i32,
+                WIN_BG as i32,
+                1,
+            );
+        }
+
+        // Buttons: Kill is inverted while it has a target (the armed / default
+        // look, as in an alert) and grey when it does not; Refresh is always a
+        // plain button.
+        let armed = tm.kill_target().is_some();
+        draw_tm_button(
+            tm_kill_btn(c),
+            b"Kill",
+            if armed { HI_BG } else { WIN_BG },
+            if armed { HI_FG } else { DISABLED_FG },
+        );
+        draw_tm_button(tm_refresh_btn(c), b"Refresh", WIN_BG, WIN_FG);
+    }
+}
+
+/// One task-manager button: 1 px black ring, filled interior, centred label.
+fn draw_tm_button(r: Rect, label: &[u8], fill: u32, fg: u32) {
+    unsafe {
+        fb_rect(r.x, r.y, r.w, r.h, WIN_LINE as i32);
+        fb_rect(r.x + 1, r.y + 1, r.w - 2, r.h - 2, fill as i32);
+        let tx = r.x + (r.w - label.len() as i32 * 8) / 2;
+        let ty = r.y + (r.h - 8) / 2;
+        fb_text(tx, ty, label.as_ptr() as i32, label.len() as i32, fg as i32, fill as i32, 1);
     }
 }

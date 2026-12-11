@@ -1,6 +1,6 @@
 # Epic: DE — Desktop Environment: app icons, windows, input routing, task manager
 
-> **Status (2026-12-11).** **Sprints 0–4 complete** — Sprint 0: kernel plumbing
+> **Status (2026-12-11).** **Epic complete — Sprints 0–5 done.** Sprint 0: kernel plumbing
 > (task pool 2 → 8, spawn/kill/list + `fs_list` + console capture + input
 > focus/queues, 9 new `env` host fns; two real bugs fixed — JIT mid-task-spawn
 > context restore and a task fiber-stack overflow). Sprint 1: desktop icons +
@@ -12,8 +12,12 @@
 > changes; `nes`/`doom` render inside their windows). Sprint 4: input routing &
 > focus — the focused window receives real keyboard **and** mouse input
 > (`input_target` capture rules, content-local mouse events via `input_push`,
-> focus dropped when the focused task dies); `kbdtest` echoes both kinds. Work
-> log: [`de_work.md`](de_work.md). Sprint 5 planned, not started.
+> focus dropped when the focused task dies); `kbdtest` echoes both kinds.
+> Sprint 5: task manager — a *system* window fed by `env.task_list`, row-select
+> + modal kill confirm + Refresh, `View ▸ Task Manager` and a desktop icon; no
+> kernel ABI change.  Plus the epic's proof: `qemu_test_de`, a KVM perf audit
+> of every WM hot path, and the GUI-stomp guard (closes the Sprint-3 open
+> item).  Work log: [`de_work.md`](de_work.md).
 > Follow-on to the [`WM_Agile_plan.md`](WM_Agile_plan.md) epic (complete:
 > desktop, windows, menus, alerts, GUI mode) and the
 > [`IPC_Agile_plan.md`](IPC_Agile_plan.md) epic (complete: cross-task RPC).
@@ -54,12 +58,12 @@
 
 ## Milestone 1 (the ask)
 
-- [ ] Desktop icons for every `.wasm` app on disk
-- [ ] Click icon → new task + new window
-- [ ] GUI apps render scaled inside their window
-- [ ] Console apps render in a terminal window
-- [ ] Keyboard + mouse route to the focused window
-- [ ] Task manager window
+- [x] Desktop icons for every `.wasm` app on disk
+- [x] Click icon → new task + new window
+- [x] GUI apps render scaled inside their window
+- [x] Console apps render in a terminal window
+- [x] Keyboard + mouse route to the focused window
+- [x] Task manager window
 
 | Milestone item | Sprints |
 |---|---|
@@ -67,8 +71,8 @@
 | Desktop icons + click-to-launch + app windows (placeholder content) | 1 ✅ |
 | Console windows: capture ring → terminal render, typed input works | 2 ✅ |
 | GUI windows: `fb_blit` redirection → kernel surfaces → scaled composite | 3 ✅ |
-| Input routing & focus: keyboard focus, window-local mouse events | 4 |
-| Task manager + E2E suite + docs | 5 |
+| Input routing & focus: keyboard focus, window-local mouse events | 4 ✅ |
+| Task manager + E2E suite + docs | 5 ✅ |
 
 ---
 
@@ -303,7 +307,7 @@ injected-mouse click on `hello` spawned a real task (`Hello from WASM!`,
 `[task 1] done`) and opened a bound window ("running / task 1"); its close box
 closes it; `wm de` selftest PASS; regressions green (139 host tests +
 `qemu.rs` 10/10).  Pool-full alert is covered by the core/de-selftest failure
-path (a live 7-launch fill is left to Sprint 5's E2E).  See
+path (a live 7-launch fill was never added — `qemu_test_de` covers spawn/kill/list instead).  See
 [`de_work.md`](de_work.md) Sprint 1.
 
 ---
@@ -397,14 +401,14 @@ the golden checksum intact.
   polls `win_version` → damage → `paint_windows` composites `win_blit` into the
   letterboxed content rect (`letterbox_rect`, fixed-point, aspect preserved).
   *Deviation:* **no 256×240 default** for an unlisted app — it gets no surface
-  and would blit over the WM's desktop; left open for Sprint 5
+  and would blit over the WM's desktop — **closed by Sprint 5's guard** (an unattached `fb_blit` is now rejected while GUI mode is held)
 - [x] Zoom/maximize = bigger `win_blit` rect (falls out for free: `content()`
   derives from `w`/`h` and the composite is recomputed on every repaint)
 - [x] Frame pacing — *measured, and the question moved*: the app's blit is no
   longer the bottleneck once windowed (**19 µs/frame** attached vs
-  **908–933 µs** fullscreen, KVM), so the unmeasured cost is the WM's
-  `win_blit` composite.  Numbers in [`de_work.md`](de_work.md); the composite
-  measurement is deferred to Sprint 5
+  **908–933 µs** fullscreen, KVM).  The composite was measured in Sprint 5:
+  **~21–22 ns per destination pixel**, content-independent — numbers in
+  [`de_work.md`](de_work.md)
 - [x] Unit/integration: 14 host tests (`wasm-test/tests/surface.rs` — pool
   attach/detach/exhaustion/re-attach, `write_frame` clamping) + 7 new WM core
   tests (`letterbox_rect` incl. a contain-invariant property sweep,
@@ -414,7 +418,7 @@ the golden checksum intact.
   both** the attached and unattached paths; screenshots show the scaled frame
   inside System-1 chrome; `doom` renders in its window.  *Not added:* a GUI
   scenario in `wm selftest`/`de_selftest` (the rendered banner is verified by
-  screenshot only) and a `qemu_test_de` (Sprint 5)
+  screenshot only) and a `qemu_test_de` — **both added in Sprint 5**
 
 **Success — ✅ met (two items deferred):** `nes` icon click → window with the
 NES frame scaled inside, close kills the task; NES golden checksum + full
@@ -436,9 +440,9 @@ everything else keeps working (shell, Ctrl+C, WM menus).
   click/raise; -1 when focus is on the desktop, a menu, an alert, or the
   task manager; auto-clear on task death (Sprint 0 registry) — verified the
   full matrix live (kill/death of the focused task → focus clears → shell
-  regains keys).  *The task-manager leg is Sprint 5's (the manager window does
-  not exist yet); everything else is `WmState::input_target` — a derived rule,
-  so closing a menu or ending a drag restores the same focus.*
+  regains keys).  *The task-manager leg landed in Sprint 5; everything else here is
+  `WmState::input_target` — a derived rule, so closing a menu or ending a drag
+  restores the same focus.*
 - [x] Keyboard path E2E: `kbdtest` receives keys via the routed queue and
   echoes them in its window (live: `aaa`).  *The NES-keyboard stretch is
   **not** done — deferred; the golden-checksum default path is untouched.*
@@ -473,7 +477,7 @@ clicks/moves inside a window arrive window-local and off-content moves are
 suppressed; Ctrl+C still kills the foreground task from anywhere (never routed);
 shell on serial still fully operable; regressions green (172 host + `qemu.rs`
 10/10 + `SELFTEST PASS` + `DE_SELFTEST PASS`).  *Not met:* the NES-keyboard
-stretch (deferred), and the task-manager focus leg (Sprint 5).*
+stretch (deferred).  The task-manager focus leg landed in Sprint 5.*
 
 ---
 
@@ -483,28 +487,30 @@ stretch (deferred), and the task-manager focus leg (Sprint 5).*
 docs that keep AGENTS.md honest.
 
 **Deliverables:**
-- [ ] Task manager window (menu: `View ▸ Task Manager`, plus an icon on the
+- [x] Task manager window (menu: `View ▸ Task Manager`, plus an icon on the
   desktop): list from `task_list` — id, name, state (running/sleeping/
   blocked/exited), uptime, window binding; row click = focus that window;
   **Kill** button → existing modal confirm alert → `task_kill`; Refresh
   button; live-updating (poll `task_list` each frame, dirty rows only)
-- [ ] Task manager is a *system* window: focus -1 while it's frontmost
+  — *deviation: the poll is throttled to 500 ms + event-forced, not every
+  frame, so Refresh has a job; see the work log*
+- [x] Task manager is a *system* window: focus -1 while it's frontmost
   (its keys don't leak to apps), close box kills nothing
-- [ ] Full MCP-driven E2E (`qemu_start`, KVM — quote the accelerator, the
+- [x] Full MCP-driven E2E (`qemu_start`, KVM — quote the accelerator, the
   TCG lesson): boot → desktop icons → launch console app → type → launch
   nes → scaled frame → resize → focus/task manager → kill via manager →
   Ctrl+C escape; screenshots at each stage (the `wm-screenshots/`
   convention → `de-screenshots/`)
-- [ ] `wasm-test/tests/qemu.rs`: a `qemu_test_de` covering the headless
+- [x] `wasm-test/tests/qemu.rs`: a `qemu_test_de` covering the headless
   parts (spawn via shell-driven WM selftest mode, task_list/ps assertions,
   console capture of a known app's output) — the `qemu_test_ipc` pattern
-- [ ] Perf audit under KVM: icon grid repaint, console window drain+
+- [x] Perf audit under KVM: icon grid repaint, console window drain+
   render, `win_blit` scaled 1×/2×/3×, 8-task scheduler round cost —
   numbers recorded in the work log (frame-budget table like WM Sprint 6)
-- [ ] Regression sweep: NES frame-12 golden, fib/primes/collatz/counter,
+- [x] Regression sweep: NES frame-12 golden, fib/primes/collatz/counter,
   `httpd` TCP, `qemu_test_ipc` error matrix, wm_core/userland/mouse/
   keyboard/i32_ops suites — all green
-- [ ] Docs: `AGENTS.md` (host-fn table +13, registry 67/96, epic status,
+- [x] Docs: `AGENTS.md` (host-fn table +13, registry 67/96, epic status,
   DE note), `docs/architecture.md` (input routing diagram, surface
   composition, task lifecycle from wasm), this plan's status header, and a
   `docs/de_work.md` work log (the epic's running log, per convention)
@@ -540,11 +546,11 @@ coordinates.
 | Risk | Status | Notes |
 |---|---|---|
 | `MAX_INSTANCES` 2 → 8: static memory (2 MiB fiber stacks), JIT ctx ×8, IPC arrays, BSS growth vs the kernel memory map | **Resolved (Sprint 0)** | Pool raised to 8; BSS ~319 MiB fits `-m 1G`. The audit paid off: it found the 256 KiB fiber-stack overflow (zeroed `HOST_COUNT` via the stack-clash probe) → stacks now 2 MiB. See [`de_work.md`](de_work.md) Bug 2/3. |
-| Scheduler fairness at 8 tasks (50 ms watchdog, round-robin) | Held | All demo apps yield via `sleep_ms(0)` frame loops; shell stays a peer. Measure round cost in Sprint 5; a task that never yields is already watchdog-suspended (existing behavior). |
+| Scheduler fairness at 8 tasks (50 ms watchdog, round-robin) | **Measured (Sprint 5)** | All demo apps yield via `sleep_ms(0)` frame loops; shell stays a peer. A full 8-task yield round costs **26 µs** and an 8-task `task_list` poll block **30 µs** (KVM) — two orders of magnitude under the 16 ms frame budget, so fairness is not the constraint. A task that never yields is already watchdog-suspended (existing behavior). |
 | `fb_blit` redirection breaks the NES golden path | **Designed around** | Redirection is per-slot and inert without `win_attach`; `task-run nes` takes the exact current path. Regression sweep + in-app checksum are the guard. |
 | Surface memory (4 × 320×240×4 ≈ 1.2 MiB) | **Resolved (Sprint 3), budget raised** | Shipped as a fixed pool of 4 reusable **640×400×4** slots ≈ **3.9 MiB BSS** — the planned 320×240 cap would reject DOOM's 640×400 blit, and a bump arena cannot reclaim on task death. Still no-panic: pool-full is an explicit `-1` → `AlertKind::NoSurface`. ~2.7 MiB over the planned budget; BSS fits `-m 1G`. |
 | Keyboard contention: shell vs focused app vs Ctrl+C | **Designed around (Sprint 0 rule)** | Priority: Ctrl+C (kernel kill) → focus queue → shell. Focus defaults to none, so out-of-the-box behavior is exactly today's. Focus auto-clears on task death. Documented so nobody "fixes" it by stealing keys globally. |
-| An unlisted GUI app stomps the WM's framebuffer | **Open (found in Sprint 3)** | The plan's "else default 256×240" was not shipped: `gui_native_size` returns `None` for anything outside `GUI_APPS`, so such a task gets no surface and its `fb_blit` writes the *global* framebuffer straight over the desktop (GUI mode mutes VGA *text*, not `fb_blit`). Latent — nes/doom/gb are the only framebuffer apps on disk. Fix is either a default size or a kernel-side "GUI mode ⇒ reject unattached `fb_blit`" guard. **Sprint 5.** |
+| An unlisted GUI app stomps the WM's framebuffer | **Resolved (Sprint 5)** | The plan's "else default 256×240" was not shipped: `gui_native_size` returns `None` for anything outside `GUI_APPS`, so such a task got no surface and its `fb_blit` wrote the *global* framebuffer straight over the desktop (GUI mode mutes VGA *text*, not `fb_blit`).  Sprint 5 ships the **guard**, not the default size: `host_fb_blit` rejects an unattached blit while another task owns GUI mode and notes the slot once (`[vga] fb_blit from task N rejected: …`), so the gap is loud instead of destructive.  `GUI_APPS` is still the manual table — adding a framebuffer app is still a WM edit, it just fails legibly now. |
 | Mouse double-delivery (shell `mouse` injection vs WM-routed events) | Held | Injection feeds the *driver* (one cursor); the WM translates and pushes window-local events. Two layers, one source — no app ever sees raw packets. |
 | Blocking keyboard input for tasks (`read_line` in a task) | Out of scope | Poll convention (`input_next`) covers demo apps; per-task blocking input needs the fiber-switch machinery re-applied to keyboard waits — a documented future sprint, not this epic. |
 | Registry pressure | Held | 54 → 63 in Sprint 0 (9 new), → 64 with Sprint 2's `task_exit_code`, → **67** after Sprint 3's 3 surface fns (46 `env` + 14 `net` + 7 `ipc`); cap 64 → 96. |

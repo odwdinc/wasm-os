@@ -93,6 +93,8 @@ pub const MENU_NONE: u32 = u32::MAX;
 pub const BAR_APPLE: u32 = 0;
 pub const BAR_FILE: u32 = 1;
 pub const BAR_EDIT: u32 = 2;
+/// DE epic (Sprint 5): `View ▸ Task Manager`.
+pub const BAR_VIEW: u32 = 3;
 
 /// One menu-bar item: its hit rect, label (empty for the glyph item), and
 /// whether it draws the apple bitmap instead of text.
@@ -108,12 +110,13 @@ pub struct BarItem {
 }
 
 /// The menu bar, left to right.  Hit rects match the draw positions in
-/// `lib.rs` (apple bitmap at 8, File text at 32, Edit at 112; 16 px glyphs
-/// at `MENU_SCALE = 2`).
-pub const BAR_ITEMS: [BarItem; 3] = [
+/// `lib.rs` (apple bitmap at 8, File text at 32, Edit at 112, View at 192;
+/// 16 px glyphs at `MENU_SCALE = 2`).
+pub const BAR_ITEMS: [BarItem; 4] = [
     BarItem { id: BAR_APPLE, x: 0, w: 32, label: b"", glyph: true },
     BarItem { id: BAR_FILE, x: 32, w: 80, label: b"File", glyph: false },
     BarItem { id: BAR_EDIT, x: 112, w: 80, label: b"Edit", glyph: false },
+    BarItem { id: BAR_VIEW, x: 192, w: 80, label: b"View", glyph: false },
 ];
 
 /// What a dropdown item does when clicked.
@@ -127,6 +130,9 @@ pub enum MenuAction {
     About,
     /// File ▸ Test Alert — opens the OK/Cancel confirm alert (Sprint 5).
     AlertTest,
+    /// View ▸ Task Manager — opens (or raises) the WM's task-manager window
+    /// (DE epic, Sprint 5).
+    TaskManager,
 }
 
 /// One dropdown entry.
@@ -165,12 +171,16 @@ pub fn alert_footprint(r: Rect) -> Rect {
 /// `Error` (DE epic, Sprint 1) is a single-OK alert for a failed launch.
 /// `NoSurface` (DE epic, Sprint 3) is a single-OK alert for a GUI app that
 /// launched but could not get a kernel window surface.
+/// `ConfirmKill` (DE epic, Sprint 5) is `Confirm`'s two-button shape with the
+/// task manager's wording — its OK turns the remembered handle into a kill
+/// intent ([`WmState::ask_kill`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AlertKind {
     Info,
     Confirm,
     Error,
     NoSurface,
+    ConfirmKill,
 }
 
 /// Button indices (also the recorded result: 1 = OK, 2 = Cancel).
@@ -202,7 +212,11 @@ pub fn alert_rect(screen_w: i32, screen_h: i32) -> Rect {
 /// the panel's bottom edge.  Returns the rects (unused slots empty) and the
 /// button count.
 pub fn alert_button_rects(kind: AlertKind, r: Rect) -> ([Rect; 2], u32) {
-    let n = if kind == AlertKind::Confirm { 2 } else { 1 };
+    let n = if kind == AlertKind::Confirm || kind == AlertKind::ConfirmKill {
+        2
+    } else {
+        1
+    };
     let total = n as i32 * ALERT_BTN_W + (n as i32 - 1) * ALERT_BTN_GAP;
     let start = r.x + (r.w - total) / 2;
     let y = r.y + r.h - ALERT_BTN_BOTTOM - ALERT_BTN_H;
@@ -231,6 +245,11 @@ pub fn menu_items(menu: u32) -> &'static [MenuItem] {
             MenuItem { action: MenuAction::CloseWindow, label: b"Cut", enabled: false },
             MenuItem { action: MenuAction::CloseWindow, label: b"Copy", enabled: false },
             MenuItem { action: MenuAction::CloseWindow, label: b"Paste", enabled: false },
+        ],
+        // DE epic (Sprint 5): the task manager is a WM-owned *system* window,
+        // not an app — opening it never spawns a task.
+        BAR_VIEW => &[
+            MenuItem { action: MenuAction::TaskManager, label: b"Task Manager", enabled: true },
         ],
         _ => &[],
     }
@@ -314,6 +333,11 @@ pub struct AppIcon {
     /// Uppercase monogram (first alphanumeric of the name, else `b'?'`).
     pub letter: u8,
     pub color: u32,
+    /// DE epic (Sprint 5): a **WM-owned utility** icon (the task manager)
+    /// rather than an app discovered on disk.  Clicking it opens the WM's own
+    /// system window instead of recording a spawn intent, so the name is never
+    /// passed to `task_spawn`.
+    pub system: bool,
 }
 
 impl AppIcon {
@@ -332,7 +356,15 @@ impl AppIcon {
             name_len: n as u8,
             letter: monogram_letter(name),
             color: tile_color(name),
+            system: false,
         }
+    }
+
+    /// A WM-owned utility icon (DE epic, Sprint 5) — see [`AppIcon::system`].
+    pub fn system_icon(name: &[u8]) -> AppIcon {
+        let mut ic = AppIcon::from_name(name);
+        ic.system = true;
+        ic
     }
 }
 
@@ -655,6 +687,18 @@ pub enum HitRegion {
     ScrollUp,
     /// Console-window scroll button — press scrolls one line toward the newest.
     ScrollDown,
+    /// Task-manager window (DE epic, Sprint 5): a row of the task list — press
+    /// selects the row and focuses the window bound to that task, if any.  The
+    /// row index is recovered from `y` by [`WmState::tm_row_at`]; a press below
+    /// the last row (the list rect covers all [`TM_MAX_ROWS`] rows) selects
+    /// nothing.
+    TmRow,
+    /// Task-manager window: the **Kill** button — press asks to terminate the
+    /// selected task (a confirm alert, then [`WmState::take_kill`]).
+    TmKill,
+    /// Task-manager window: the **Refresh** button — press forces an immediate
+    /// re-poll of `task_list` and repaints the list.
+    TmRefresh,
     /// Everything else — press raises only.
     Content,
 }
@@ -819,6 +863,21 @@ pub fn letterbox_rect(content: Rect, native_w: i32, native_h: i32) -> Rect {
     Rect::new(x, y, dw, dh)
 }
 
+/// What a window *is* (DE epic, Sprint 5).
+///
+/// A [`WindowKind::System`] window is WM-owned — the task manager.  It has no
+/// bound task, so the kernel's keyboard router never targets it and no mouse
+/// events are delivered to it ([`WmState::input_target`] returns `None` for it);
+/// its keys stay with the shell.  Its close box closes the window and kills
+/// nothing, because there is no task behind it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WindowKind {
+    /// A normal window: an unbound demo/cascade window, or one bound to a task.
+    User,
+    /// A WM-owned system window (the task manager).
+    System,
+}
+
 /// A window.  `z` is the stacking order — higher is in front.  The title is a
 /// fixed-size byte array (no allocator); [`Window::title`] slices it.
 #[derive(Clone, Copy, Debug)]
@@ -840,6 +899,8 @@ pub struct Window {
     /// launches and is bound to, or `None` for an unbound demo/cascade window.
     /// Closing a bound window records a pending kill for that handle.
     pub task: Option<u32>,
+    /// DE epic (Sprint 5): what kind of window this is (see [`WindowKind`]).
+    pub kind: WindowKind,
 }
 
 impl Window {
@@ -956,6 +1017,20 @@ impl Window {
             && self.scroll_down_btn().contains(x, y)
         {
             Some(HitRegion::ScrollDown)
+        } else if self.kind == WindowKind::System {
+            // Task manager (DE epic, Sprint 5): its Kill / Refresh buttons sit
+            // in the bottom resize corner, so — like a console window's scroll
+            // buttons — they win over the resize zone; then the list rows.
+            let c = self.content();
+            if tm_kill_btn(c).contains(x, y) {
+                Some(HitRegion::TmKill)
+            } else if tm_refresh_btn(c).contains(x, y) {
+                Some(HitRegion::TmRefresh)
+            } else if tm_list_rect(c).contains(x, y) {
+                Some(HitRegion::TmRow)
+            } else {
+                Some(HitRegion::Content)
+            }
         } else if self.resize_mask(x, y) != 0 {
             Some(HitRegion::Resize)
         } else if self.title_bar().contains(x, y) {
@@ -963,6 +1038,300 @@ impl Window {
         } else {
             Some(HitRegion::Content)
         }
+    }
+}
+
+// ── DE epic (Sprint 5): task manager ───────────────────────────────────────────
+
+/// The task manager's desktop-icon name.  WM-owned: clicking the icon opens
+/// the WM's own system window, and the name is never passed to `task_spawn`.
+pub const TM_ICON_NAME: &[u8] = b"taskmgr";
+
+/// Rows the list can show — one per kernel task slot ([`MAX_WINDOWS`] == the
+/// engine's `MAX_INSTANCES`); exited-but-windowed tasks share the same cap.
+pub const TM_MAX_ROWS: usize = MAX_WINDOWS;
+/// Name-field capacity in bytes (13 × 8 px glyphs fill the 104 px column).
+pub const TM_NAME_MAX: usize = 13;
+/// Sentinel row index: no row selected.
+pub const TM_NO_ROW: u32 = u32::MAX;
+/// Sentinel handle: no task awaiting a kill confirmation.
+pub const NO_HANDLE: u32 = u32::MAX;
+/// Idle re-poll interval (ms).  Window events (spawn / close / focus / select /
+/// Refresh) force an immediate re-poll, so this only bounds the idle case.
+pub const TM_POLL_MS: u32 = 500;
+
+/// Kernel task-state codes as reported by `env.task_list` (record field 3) —
+/// mirrored from `kernel/src/wasm/engine.rs` `host_task_list`, which maps
+/// `task::TaskState::{Ready, Running, Suspended, Sleeping}` onto 0..=3.  A host
+/// test pins the mapping so the WM cannot drift from the kernel silently.
+pub const TS_READY: u8 = 0;
+pub const TS_RUNNING: u8 = 1;
+pub const TS_SUSPENDED: u8 = 2;
+pub const TS_SLEEPING: u8 = 3;
+/// WM-invented state: the task is **gone** — it has left `task_list` — but its
+/// window is still open showing the exit banner.  The kernel has no such state
+/// (a dead task is removed from the queue), so the WM derives the row from the
+/// window it still has.
+pub const TS_EXITED: u8 = 4;
+
+/// One task-list row: everything the manager shows about a task.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TaskRow {
+    /// Engine pool handle (the same currency `task_kill` / `input_focus` use).
+    pub handle: u32,
+    pub name: [u8; TM_NAME_MAX],
+    pub name_len: u8,
+    /// A [`TS_*`] code.
+    pub state: u8,
+    /// Uptime in **milliseconds** — the kernel's PIT ticks are 1 ms
+    /// (`PIT_DIVISOR = 1193` ≈ 1 kHz) and `task_list` reports `ticks - spawned`.
+    /// Rendered as seconds (the column is 5 glyphs wide).
+    pub uptime: u32,
+    /// The window slot bound to this task, or [`FOCUS_NONE`] when it has no
+    /// window (spawned from the shell, or before its window opened).
+    pub win: u32,
+}
+
+/// The all-zero row the list is built from (and the filler past [`TaskManagerView::n_rows`]).
+const EMPTY_ROW: TaskRow = TaskRow {
+    handle: 0,
+    name: [0u8; TM_NAME_MAX],
+    name_len: 0,
+    state: TS_READY,
+    uptime: 0,
+    win: FOCUS_NONE,
+};
+
+impl TaskRow {
+    /// The zero row — filler past [`TaskManagerView::n_rows`], and the value an
+    /// unparsed record decodes to.
+    pub const fn empty() -> TaskRow {
+        EMPTY_ROW
+    }
+
+    /// The name bytes (never NUL-terminated; length is [`TaskRow::name_len`]).
+    pub fn name(&self) -> &[u8] {
+        &self.name[..self.name_len as usize]
+    }
+
+    /// Build a row from raw fields (name truncated to [`TM_NAME_MAX`]).
+    pub fn new(handle: u32, name: &[u8], state: u8, uptime: u32) -> TaskRow {
+        let n = name.len().min(TM_NAME_MAX);
+        let mut buf = [0u8; TM_NAME_MAX];
+        buf[..n].copy_from_slice(&name[..n]);
+        TaskRow {
+            handle,
+            name: buf,
+            name_len: n as u8,
+            state,
+            uptime,
+            win: FOCUS_NONE,
+        }
+    }
+
+    /// The STATE-column label for this row's state code.
+    pub fn state_name(&self) -> &'static [u8] {
+        match self.state {
+            TS_READY => b"ready",
+            TS_RUNNING => b"run",
+            TS_SUSPENDED => b"wait",
+            TS_SLEEPING => b"sleep",
+            _ => b"exit",
+        }
+    }
+
+    /// True when the kernel still has this task — i.e. when **Kill** applies.
+    /// An exited row's window already shows its banner, and killing a dead pool
+    /// slot is a no-op in the kernel, so the button ignores it.
+    pub fn is_live(&self) -> bool {
+        self.state != TS_EXITED
+    }
+}
+
+/// Task-manager metrics: header row, list rows, the gap above the buttons, and
+/// the button strip.  All geometry derives from these, so hit-testing and
+/// drawing cannot disagree.
+pub const TM_HDR_H: i32 = 12;
+pub const TM_ROW_H: i32 = 12;
+pub const TM_GAP_H: i32 = 6;
+pub const TM_BTN_H: i32 = 18;
+pub const TM_PAD: i32 = 8;
+pub const TM_KILL_W: i32 = 56;
+pub const TM_REFRESH_W: i32 = 72;
+pub const TM_BTN_GAP: i32 = 8;
+/// Column x offsets inside the content rect (8 px glyphs at scale 1):
+/// ID (3 chars) · NAME (13) · STATE (6) · UP s (5) · WIN (4).
+pub const TM_COL_ID: i32 = 6;
+pub const TM_COL_NAME: i32 = 34;
+pub const TM_COL_STATE: i32 = 138;
+pub const TM_COL_UP: i32 = 190;
+pub const TM_COL_WIN: i32 = 244;
+
+/// The column headers, paired with their x offsets — the renderer draws these
+/// once above the rows so the columns are self-describing, and the offsets are
+/// the same constants the row geometry uses, so labels and cells cannot drift.
+pub const TM_HEADERS: [(&[u8], i32); 5] = [
+    (b"ID", TM_COL_ID),
+    (b"NAME", TM_COL_NAME),
+    (b"STATE", TM_COL_STATE),
+    (b"UP s", TM_COL_UP),
+    (b"WIN", TM_COL_WIN),
+];
+/// Default task-manager window size — wide enough for every column plus the
+/// button strip, tall enough for [`TM_MAX_ROWS`] rows.
+pub const TM_W: i32 = 288;
+pub const TM_H: i32 = TITLEBAR_H + TM_HDR_H + TM_MAX_ROWS as i32 * TM_ROW_H
+    + TM_GAP_H + TM_BTN_H + TM_PAD;
+
+/// The list area inside a content rect: the header row plus [`TM_MAX_ROWS`] row
+/// slots (slots past the last task render empty).
+pub fn tm_list_rect(content: Rect) -> Rect {
+    Rect::new(
+        content.x,
+        content.y + TM_HDR_H,
+        content.w,
+        TM_MAX_ROWS as i32 * TM_ROW_H,
+    )
+}
+
+/// Row `i`'s rect, or `None` when the index is out of range.
+pub fn tm_row_rect(content: Rect, i: u32) -> Option<Rect> {
+    if i >= TM_MAX_ROWS as u32 {
+        return None;
+    }
+    let l = tm_list_rect(content);
+    Some(Rect::new(l.x, l.y + i as i32 * TM_ROW_H, l.w, TM_ROW_H))
+}
+
+/// The uptime column's strip inside the list area — one rect covering every
+/// row's uptime cells, so a poll that only advanced the clock damages once
+/// instead of once per row (the dirty set is [`MAX_DIRTY`] deep).
+pub fn tm_uptime_rect(content: Rect, n_rows: u32) -> Rect {
+    let l = tm_list_rect(content);
+    Rect::new(
+        content.x + TM_COL_UP,
+        l.y,
+        TM_COL_WIN - TM_COL_UP,
+        n_rows.min(TM_MAX_ROWS as u32) as i32 * TM_ROW_H,
+    )
+}
+
+/// Button index → rect: 0 = **Kill**, 1 = **Refresh**.  `None` out of range.
+pub fn tm_btn_rect(content: Rect, i: u32) -> Option<Rect> {
+    let y = content.bottom() - TM_PAD - TM_BTN_H;
+    match i {
+        0 => Some(Rect::new(content.x + TM_PAD, y, TM_KILL_W, TM_BTN_H)),
+        1 => Some(Rect::new(
+            content.x + TM_PAD + TM_KILL_W + TM_BTN_GAP,
+            y,
+            TM_REFRESH_W,
+            TM_BTN_H,
+        )),
+        _ => None,
+    }
+}
+
+/// The **Kill** button's rect.
+pub fn tm_kill_btn(content: Rect) -> Rect {
+    tm_btn_rect(content, 0).unwrap_or_else(|| Rect::new(0, 0, 0, 0))
+}
+
+/// The **Refresh** button's rect.
+pub fn tm_refresh_btn(content: Rect) -> Rect {
+    tm_btn_rect(content, 1).unwrap_or_else(|| Rect::new(0, 0, 0, 0))
+}
+
+/// Row index under `(x, y)` inside the list area, or `None`.  The header row is
+/// not a row; neither is the gap above the buttons.
+pub fn tm_row_index(content: Rect, x: i32, y: i32) -> Option<u32> {
+    let l = tm_list_rect(content);
+    if !l.contains(x, y) {
+        return None;
+    }
+    let off = y - l.y;
+    if off < 0 {
+        return None;
+    }
+    let i = off / TM_ROW_H;
+    if i >= TM_MAX_ROWS as i32 {
+        return None;
+    }
+    Some(i as u32)
+}
+
+/// The task manager's row table and selection.  Fed by
+/// [`WmState::sync_tasks`] from an `env.task_list` snapshot; the renderer reads
+/// it, [`WmState::tm_kill_target`] turns the selection into a handle.
+#[derive(Clone, Copy, Debug)]
+pub struct TaskManagerView {
+    pub rows: [TaskRow; TM_MAX_ROWS],
+    /// Live row count (`rows[n_rows..]` is [`EMPTY_ROW`] filler).
+    pub n_rows: u32,
+    /// Selected row index (the Kill button's target), or [`TM_NO_ROW`].
+    pub selected: u32,
+    /// `uptime_ms` of the last re-poll — the throttle's clock.
+    last_poll: u32,
+    /// Set by a window event or Refresh: re-poll next frame regardless of the
+    /// throttle, so the list is never a frame stale after something changed.
+    poll_now: bool,
+}
+
+impl TaskManagerView {
+    /// An empty, closed-manager view (polls on the first frame it is shown).
+    pub const fn new() -> Self {
+        TaskManagerView {
+            rows: [EMPTY_ROW; TM_MAX_ROWS],
+            n_rows: 0,
+            selected: TM_NO_ROW,
+            last_poll: 0,
+            poll_now: true,
+        }
+    }
+
+    /// Row `i`, or `None` past the live count.
+    pub fn row(&self, i: u32) -> Option<&TaskRow> {
+        if i < self.n_rows {
+            Some(&self.rows[i as usize])
+        } else {
+            None
+        }
+    }
+
+    /// True when the list should be re-read this frame: an event asked for it,
+    /// or [`TM_POLL_MS`] have elapsed since the last poll.
+    pub fn poll_due(&self, now_ms: u32) -> bool {
+        self.poll_now || now_ms.wrapping_sub(self.last_poll) >= TM_POLL_MS
+    }
+
+    /// Record a poll at `now_ms` (clears the event request).
+    pub fn mark_poll(&mut self, now_ms: u32) {
+        self.last_poll = now_ms;
+        self.poll_now = false;
+    }
+
+    /// Ask for an immediate re-poll (window events, Refresh).
+    pub fn request_poll(&mut self) {
+        self.poll_now = true;
+    }
+
+    /// The handle the **Kill** button would terminate: the selected row's task,
+    /// when the kernel still has it.  `None` when nothing is selected, the list
+    /// is empty, or the selection is an exited task — the renderer greys the
+    /// button out on `None`, and [`WmState::press`] ignores the click.
+    pub fn kill_target(&self) -> Option<u32> {
+        self.row(self.selected).and_then(|r| {
+            if r.is_live() {
+                Some(r.handle)
+            } else {
+                None
+            }
+        })
+    }
+}
+
+impl Default for TaskManagerView {
+    fn default() -> Self {
+        TaskManagerView::new()
     }
 }
 
@@ -1098,6 +1467,15 @@ pub struct WmState {
     /// [`FOCUS_NONE`].  Set by a window press / spawn; cleared by closing the
     /// focused window or pressing the desktop.
     pub focus_idx: u32,
+    // ── DE epic (Sprint 5): task manager ──────────────────────────────────────
+    /// The task-list rows, selection and poll bookkeeping (fed by
+    /// [`WmState::sync_tasks`]); only meaningful while a [`WindowKind::System`]
+    /// window is open.
+    pub tasks: TaskManagerView,
+    /// Pool handle awaiting a `ConfirmKill` alert's OK, or [`NO_HANDLE`].  The
+    /// alert's OK turns it into [`WmState::pending_kill`] for `lib.rs` to
+    /// execute; Cancel (or any other alert) drops it.
+    pub kill_confirm: u32,
 }
 
 impl WmState {
@@ -1132,6 +1510,8 @@ impl WmState {
             console: [ConsoleView::new(); MAX_WINDOWS],
             gui: [GuiView::new(); MAX_WINDOWS],
             focus_idx: FOCUS_NONE,
+            tasks: TaskManagerView::new(),
+            kill_confirm: NO_HANDLE,
         }
     }
 
@@ -1197,6 +1577,8 @@ impl WmState {
                 self.console[i] = ConsoleView::new();
                 // DE epic (Sprint 3): and a fresh (non-GUI) surface slot.
                 self.gui[i] = GuiView::new();
+                // DE epic (Sprint 5): the window-binding column just changed.
+                self.tasks.request_poll();
                 return Some(i);
             }
         }
@@ -1239,6 +1621,9 @@ impl WmState {
             if self.focus_idx == idx as u32 {
                 self.focus_idx = FOCUS_NONE;
             }
+            // DE epic (Sprint 5): a closed window may have been the binding for
+            // a listed task, so the manager re-reads the list next frame.
+            self.tasks.request_poll();
         }
     }
 
@@ -1312,6 +1697,12 @@ impl WmState {
     /// * an open **dropdown** captures input for the menu system;
     /// * a **drag or resize** in progress means the press landed on window
     ///   chrome, so the app under the cursor is not the input target;
+    /// * a **system window** ([`WindowKind::System`] — the task manager, DE
+    ///   epic Sprint 5) is WM-owned and has no task, so its keys stay with the
+    ///   shell even while it is frontmost and focused;
+    /// * a window whose **bound task has exited** is a banner, not a target —
+    ///   the kernel has no queue for a dead slot, and the task manager makes it
+    ///   easy to land on one by clicking an exited row;
     /// * otherwise the **focused** window, provided it still exists.
     ///
     /// `None` makes `lib.rs` call `input_focus(-1)`: the shell keeps the keys
@@ -1326,11 +1717,29 @@ impl WmState {
             return None;
         }
         let idx = self.focus_idx as usize;
-        if idx < MAX_WINDOWS && self.windows[idx].is_some() {
-            Some(idx)
-        } else {
-            None
+        if idx < MAX_WINDOWS {
+            if let Some(win) = self.windows[idx] {
+                // DE epic (Sprint 5): a system window (the task manager) is
+                // WM-owned — it has no task, so its keys stay with the shell
+                // rather than being routed to a handle that does not exist.
+                if win.kind == WindowKind::System {
+                    return None;
+                }
+                // DE epic (Sprint 5): a window whose bound task has exited is
+                // a banner, not an input target — the kernel has no queue for a
+                // dead slot (`input_focus` would reject it), and the task
+                // manager makes it easy to land on one by clicking an exited
+                // row.  An *unbound* window (taskless demo/cascade) is still a
+                // target: it simply has nothing to deliver to.
+                let dead = win.task.is_some()
+                    && (self.console[idx].exited || self.gui[idx].exited);
+                if dead {
+                    return None;
+                }
+                return Some(idx);
+            }
         }
+        None
     }
 
     /// The focused app's input this frame (DE epic, Sprint 4): its pool handle
@@ -1431,7 +1840,229 @@ impl WmState {
             if self.focus_idx == i as u32 {
                 self.focus_window(FOCUS_NONE);
             }
+            // DE epic (Sprint 5): the task just became an exited row.
+            self.tasks.request_poll();
         }
+    }
+
+    // ── DE epic (Sprint 5): task manager ──────────────────────────────────────
+
+    /// The slot of the open task-manager window, if any.  There is at most one
+    /// ([`WmState::open_task_manager`] is idempotent), so the first hit wins.
+    pub fn task_manager_slot(&self) -> Option<usize> {
+        self.windows
+            .iter()
+            .position(|w| w.map_or(false, |w| w.kind == WindowKind::System))
+    }
+
+    /// The content rect of the open task-manager window — the input to every
+    /// [`tm_*`] geometry helper — or `None` while it is closed.
+    pub fn tm_content(&self) -> Option<Rect> {
+        self.task_manager_slot()
+            .map(|i| self.windows[i].unwrap().content())
+    }
+
+    /// Open the task manager: raise + focus the open window, else create one
+    /// centred on the screen.  Idempotent — `View ▸ Task Manager` and its
+    /// desktop icon both land here, and neither ever spawns a task.  Returns
+    /// `None` only when the window list is full.
+    pub fn open_task_manager(&mut self) -> Option<usize> {
+        if let Some(i) = self.task_manager_slot() {
+            self.raise(i);
+            self.focus_window(i as u32);
+            return Some(i);
+        }
+        let mut win = win_at(
+            self.blank_window(self.z_top as u32 + 1),
+            (self.screen_w - TM_W) / 2,
+            (self.screen_h - TM_H) / 2,
+            b"Task Manager",
+        );
+        win.w = TM_W;
+        win.h = TM_H;
+        win.kind = WindowKind::System;
+        let i = self.add_window(win)?;
+        self.focus_window(i as u32);
+        self.tasks.request_poll();
+        Some(i)
+    }
+
+    /// Feed a fresh `env.task_list` snapshot (live tasks, kernel order) into the
+    /// rows and damage what changed.
+    ///
+    /// Re-polls only when due — [`TaskManagerView::poll_due`]: an event asked
+    /// for it, or [`TM_POLL_MS`] elapsed.  `now_ms` is `env.uptime_ms`, passed
+    /// in so the throttle is deterministic under test.
+    ///
+    /// Damage is **per row**, except where a rect would be cheaper: a row whose
+    /// identity changed (handle / name / state / window binding) damages its own
+    /// row rect; a poll that only advanced the clock damages the uptime column
+    /// strip once for every row; a change in the row *count* damages the whole
+    /// list.  That keeps the common single-task change to one small rect while
+    /// never exceeding [`MAX_DIRTY`] (drops past capacity would leave a stale
+    /// row on screen).
+    ///
+    /// Exited tasks are appended as [`TS_EXITED`] rows: the kernel drops a dead
+    /// task from `task_list` entirely, but its window stays open showing the
+    /// banner, so the manager derives the row from the window it still has.
+    pub fn sync_tasks(&mut self, live: &[TaskRow], now_ms: u32) {
+        if !self.tasks.poll_due(now_ms) {
+            return;
+        }
+        let content = match self.tm_content() {
+            Some(c) => c,
+            None => return, // closed: nothing to show, and no reason to consume the poll
+        };
+        self.tasks.mark_poll(now_ms);
+
+        // ── Build the new table ───────────────────────────────────────────────
+        let mut rows = [EMPTY_ROW; TM_MAX_ROWS];
+        let mut n = 0usize;
+        for r in live.iter() {
+            if n >= TM_MAX_ROWS {
+                break;
+            }
+            let mut row = *r;
+            // Window binding: the slot whose window is bound to this handle.
+            row.win = self
+                .windows
+                .iter()
+                .position(|w| w.map_or(false, |w| w.task == Some(row.handle)))
+                .map_or(FOCUS_NONE, |i| i as u32);
+            rows[n] = row;
+            n += 1;
+        }
+        // Exited-but-windowed tasks (see the doc comment).
+        for i in 0..MAX_WINDOWS {
+            if n >= TM_MAX_ROWS {
+                break;
+            }
+            let handle = match self.windows[i].and_then(|w| w.task) {
+                Some(h) => h,
+                None => continue,
+            };
+            if live.iter().any(|r| r.handle == handle) {
+                continue; // still listed — not exited
+            }
+            if !(self.console[i].exited || self.gui[i].exited) {
+                continue; // the WM has not noticed it is gone yet
+            }
+            let win = self.windows[i].unwrap();
+            let mut row = TaskRow::new(handle, win.title(), TS_EXITED, 0);
+            row.win = i as u32;
+            rows[n] = row;
+            n += 1;
+        }
+
+        // ── Diff against the previous table, damage what changed ──────────────
+        let prev = self.tasks;
+        let count_changed = n != prev.n_rows as usize;
+        let mut rows_changed = 0usize;
+        let mut uptime_changed = false;
+        for i in 0..n {
+            if i < prev.n_rows as usize && prev.rows[i] == rows[i] {
+                continue; // identical — no damage
+            }
+            // A row is "the same shape" when only its clock moved; anything else
+            // (new handle, name, state or window binding) repaints the whole row.
+            let same_shape = i < prev.n_rows as usize
+                && prev.rows[i].handle == rows[i].handle
+                && prev.rows[i].name_len == rows[i].name_len
+                && prev.rows[i].state == rows[i].state
+                && prev.rows[i].win == rows[i].win;
+            if same_shape {
+                uptime_changed = true;
+            } else {
+                rows_changed += 1;
+                // Skipped when the count changed: the whole-list rect below
+                // covers every row, and per-row adds could overflow the set.
+                if !count_changed {
+                    if let Some(r) = tm_row_rect(content, i as u32) {
+                        self.dirty.add(r);
+                    }
+                }
+            }
+        }
+        if count_changed {
+            // Rows appeared, disappeared or shifted: one rect for the whole list
+            // (cheaper than per-row damage, and it cannot overflow the set).
+            self.dirty.add(tm_list_rect(content));
+        } else if rows_changed == 0 && uptime_changed {
+            // Only the clock moved: one strip rect covers every row's uptime.
+            self.dirty.add(tm_uptime_rect(content, n as u32));
+        }
+
+        self.tasks.rows = rows;
+        self.tasks.n_rows = n as u32;
+        // A vanished selection (killed task, reused slot) deselects; the count
+        // change above already damaged the list it lived in.
+        if self.tasks.selected >= n as u32 {
+            self.tasks.selected = TM_NO_ROW;
+        }
+    }
+
+    /// Row index under `(x, y)` inside the open manager's list area, or `None`
+    /// (also `None` for an empty slot below the last row, and while closed).
+    pub fn tm_row_at(&self, x: i32, y: i32) -> Option<u32> {
+        let content = self.tm_content()?;
+        let i = tm_row_index(content, x, y)?;
+        if i < self.tasks.n_rows {
+            Some(i)
+        } else {
+            None
+        }
+    }
+
+    /// Select a row (the Kill button's target), damaging the old and new row so
+    /// the highlight moves cleanly.  No-op when already selected or closed.
+    pub fn tm_select(&mut self, row: u32) {
+        if row >= TM_MAX_ROWS as u32 || row == self.tasks.selected {
+            return;
+        }
+        let content = match self.tm_content() {
+            Some(c) => c,
+            None => return,
+        };
+        if let Some(r) = tm_row_rect(content, self.tasks.selected) {
+            self.dirty.add(r);
+        }
+        self.tasks.selected = row;
+        if let Some(r) = tm_row_rect(content, row) {
+            self.dirty.add(r);
+        }
+        // The selection decides whether Kill applies, so re-read the list.
+        self.tasks.request_poll();
+    }
+
+    /// The handle the **Kill** button would terminate: the selected row's task,
+    /// when the kernel still has it.  `None` when nothing is selected, the list
+    /// is empty, or the selection is an exited task.
+    pub fn tm_kill_target(&self) -> Option<u32> {
+        self.tasks.kill_target()
+    }
+
+    /// True when the **Kill** button has a target (drawn inverted vs grey).
+    pub fn tm_kill_enabled(&self) -> bool {
+        self.tm_kill_target().is_some()
+    }
+
+    /// **Refresh**: ask for an immediate re-poll of `task_list` and repaint the
+    /// whole list now, so a click always has a visible effect even when the
+    /// previous poll was moments ago.
+    pub fn tm_refresh(&mut self) {
+        self.tasks.request_poll();
+        if let Some(content) = self.tm_content() {
+            self.dirty.add(tm_list_rect(content));
+        }
+    }
+
+    /// Ask to terminate the task at `handle`: open the confirm alert and
+    /// remember the handle.  The alert's OK button turns it into
+    /// [`WmState::pending_kill`] (executed by `lib.rs` via `task_kill`);
+    /// Cancel drops it.  Opening any other alert drops it too.
+    pub fn ask_kill(&mut self, handle: u32) {
+        self.open_alert(AlertKind::ConfirmKill);
+        self.kill_confirm = handle;
     }
 
     /// Scroll a console window's scrollback one line (toward the oldest for
@@ -1491,6 +2122,26 @@ impl WmState {
             return false;
         }
         self.icons[i] = Some(AppIcon::from_name(name));
+        self.icon_count += 1;
+        self.dirty.add(icon_area(self.icon_count as usize));
+        true
+    }
+
+    /// Append a **WM-owned utility** icon (DE epic, Sprint 5) — the task
+    /// manager's.  Same grid-slot rules as [`WmState::add_icon`]; clicking it
+    /// opens the WM's own system window instead of recording a spawn intent, so
+    /// its name is never passed to `task_spawn`.  Returns false (and adds
+    /// nothing) when an app already owns the name, so a `taskmgr.wasm` on disk
+    /// can never be shadowed by the WM's own icon.
+    pub fn add_system_icon(&mut self, name: &[u8]) -> bool {
+        if self.icons.iter().flatten().any(|ic| ic.name() == name) {
+            return false;
+        }
+        let i = self.icon_count as usize;
+        if i >= MAX_ICONS {
+            return false;
+        }
+        self.icons[i] = Some(AppIcon::system_icon(name));
         self.icon_count += 1;
         self.dirty.add(icon_area(self.icon_count as usize));
         true
@@ -1710,6 +2361,11 @@ impl WmState {
             }
             MenuAction::About => self.open_alert(AlertKind::Info),
             MenuAction::AlertTest => self.open_alert(AlertKind::Confirm),
+            // DE epic (Sprint 5): the task manager is a system window, not an
+            // app — opening it never spawns a task.
+            MenuAction::TaskManager => {
+                self.open_task_manager();
+            }
         }
     }
 
@@ -1717,8 +2373,13 @@ impl WmState {
     /// 5).  Only one alert exists at a time — opening a second replaces the
     /// first.  Closes any open menu: a dropdown under an alert must not
     /// survive the modal.
+    ///
+    /// DE epic (Sprint 5): also drops any pending kill confirmation — a replaced
+    /// alert must not leave a stale handle that the *next* OK would kill.
+    /// ([`WmState::ask_kill`] sets it *after* this, so its own alert survives.)
     pub fn open_alert(&mut self, kind: AlertKind) {
         self.close_menu();
+        self.kill_confirm = NO_HANDLE;
         let r = alert_rect(self.screen_w, self.screen_h);
         let (buttons, n_buttons) = alert_button_rects(kind, r);
         self.alert = Some(Alert {
@@ -1754,6 +2415,17 @@ impl WmState {
         if self.alert.is_some() {
             if let Some(i) = self.alert_button_at(x, y) {
                 self.alert_result = i + 1; // 0-based button → 1=OK, 2=Cancel
+                // DE epic (Sprint 5): a ConfirmKill alert's OK turns the
+                // remembered handle into a kill intent for `lib.rs` to execute
+                // via `task_kill`.  Cancel (or any other alert) drops it.
+                let kind = self.alert.map(|a| a.kind);
+                if kind == Some(AlertKind::ConfirmKill)
+                    && self.alert_result == ALERT_OK
+                    && self.kill_confirm != NO_HANDLE
+                {
+                    self.pending_kill = self.kill_confirm;
+                }
+                self.kill_confirm = NO_HANDLE;
                 if let Some(a) = self.alert {
                     self.dirty.add(alert_footprint(a.rect));
                     self.alert = None;
@@ -1812,6 +2484,28 @@ impl WmState {
             }
             HitRegion::ScrollUp => self.scroll_console(idx, true),
             HitRegion::ScrollDown => self.scroll_console(idx, false),
+            // DE epic (Sprint 5): the task manager's own controls.  A row click
+            // selects the row *and* focuses the window bound to that task (so
+            // the keys follow the selection); Kill asks before terminating;
+            // Refresh re-reads the list now.
+            HitRegion::TmRow => {
+                if let Some(i) = self.tm_row_at(x, y) {
+                    self.tm_select(i);
+                    let handle = self.tasks.rows[i as usize].handle;
+                    if let Some(w) = self.windows.iter().position(|w| {
+                        w.map_or(false, |w| w.task == Some(handle) && w.kind == WindowKind::User)
+                    }) {
+                        self.raise(w);
+                        self.focus_window(w as u32);
+                    }
+                }
+            }
+            HitRegion::TmKill => {
+                if let Some(h) = self.tm_kill_target() {
+                    self.ask_kill(h);
+                }
+            }
+            HitRegion::TmRefresh => self.tm_refresh(),
             HitRegion::Content => self.raise(idx),
         }
     }
@@ -1971,12 +2665,27 @@ impl WmState {
         // records the spawn intent; releasing off the icon cancels it.  Either
         // way the highlight clears.  (pressed_icon is only ever set by an icon
         // press, which a menu/alert can't have, so this can't collide above.)
+        // DE epic (Sprint 5): a WM-owned utility icon opens the WM's own window
+        // instead of recording an intent — there is no task to spawn.
         if self.pressed_icon != NO_ICON {
             let on_icon = self
                 .icon_rect(self.pressed_icon as usize)
                 .map_or(false, |r| r.contains(self.cursor.x, self.cursor.y));
             if on_icon {
-                self.pending_spawn = self.pressed_icon;
+                // DE epic (Sprint 5): a WM-owned utility icon (the task manager)
+                // opens the WM's own system window.  There is no task behind it,
+                // so no spawn intent is recorded and `lib.rs` never sees it —
+                // the decision stays in the core, where it is testable.
+                let system = self
+                    .icons
+                    .get(self.pressed_icon as usize)
+                    .and_then(|o| o.as_ref())
+                    .map_or(false, |ic| ic.system);
+                if system {
+                    self.open_task_manager();
+                } else {
+                    self.pending_spawn = self.pressed_icon;
+                }
             }
             self.set_pressed_icon(NO_ICON);
         }
@@ -2028,6 +2737,7 @@ impl WmState {
             zoomed: false,
             saved: Rect::new(0, 0, 0, 0),
             task: None,
+            kind: WindowKind::User,
         }
     }
 }

@@ -44,3 +44,16 @@ unsafe impl GlobalAlloc for BumpAllocator {
 
 #[global_allocator]
 pub static ALLOCATOR: BumpAllocator = BumpAllocator;
+
+/// Bytes handed out so far.  Because `dealloc` is a no-op this only ever
+/// grows — it is the "how close to OOM are we" number the `mem` shell command
+/// prints.  A long session that spawns and kills many modules walks it
+/// forward monotonically (each `compile_jit` alone takes 512 KiB of scratch).
+pub fn heap_used() -> usize {
+    unsafe { HEAP_NEXT }
+}
+
+/// Total heap size in bytes.
+pub const fn heap_size() -> usize {
+    HEAP_SIZE
+}

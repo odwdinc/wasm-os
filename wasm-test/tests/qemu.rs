@@ -477,3 +477,94 @@ fn qemu_test_ipc() -> Result<(), Error> {
     harness.expect_literal("> ")?;
     Ok(())
 }
+
+// ── DE epic Sprint 5: desktop-environment E2E ────────────────────────────────
+//
+// The DE plumbing end-to-end through a live shell session:
+//   1. both WM golden-pixel selftests — `wm selftest` (WM epic) and `wm de`
+//      (DE epic: icons, console windows, task lifecycle)
+//   2. `de_probe` — every DE host fn exercised from inside a spawned task,
+//      self-checking to `DE_PROBE PASS` on serial
+//   3. WM-as-a-task kill → relaunch.  This is the Sprint-4 "GUI stranded"
+//      anomaly's regression check: a killed WM must auto-release `GUI_TASK_SLOT`
+//      in `engine::destroy`, or the next WM dies at `gui_acquire` and prints
+//      `wm: gui_acquire failed` instead of `SELFTEST PASS`.
+//   4. the GUI-stomp guard — `nes.wasm` is not in the WM's `GUI_APPS` table, so
+//      it attaches no surface and its `env.fb_blit` takes the global path.  With
+//      the WM owning GUI mode the kernel must reject that blit (one line naming
+//      the offending slot) rather than paint over the desktop.
+
+#[test]
+#[serial]
+fn qemu_test_de() -> Result<(), Error> {
+    let mut guard = get_harness()?;
+    let harness = guard.as_mut().unwrap();
+
+    let spawned = r"task (\d+) spawned: (\w+)\.wasm";
+    let killed  = r"task (\d+) killed";
+    let list_row = r"\[(\d+)\] (\w+)\.wasm";
+    // The guard is one-shot (`STOMP_NOTED`), so exactly one line ever prints.
+    let stomp_re = r"\[vga\] fb_blit from task (\d+) rejected";
+
+    let num = |s: &str| -> usize { s.parse().unwrap() };
+
+    // ── 1. Golden-pixel selftests (synchronous `run` context) ────────────────
+    harness.send_line("run wm.wasm selftest")?;
+    harness.expect_literal("SELFTEST PASS")?;
+    harness.send_line("run wm.wasm de")?;
+    harness.expect_literal("DE_SELFTEST PASS")?;
+
+    // ── 2. de_probe: the DE host-fn matrix from a spawned task ────────────────
+    harness.send_line("task-run de_probe.wasm")?;
+    let probe = num(&cap_str(&harness.expect_capture(spawned)?, 1));
+    assert_eq!(probe, 0, "de_probe should take the free pool slot 0");
+    harness.expect_literal("DE_PROBE PASS")?;
+    // The probe kills its own children before exiting, so the pool is empty.
+    harness.send_line("tasks")?;
+    harness.expect_literal("(no tasks)")?;
+
+    // ── 3. Kill → relaunch: GUI ownership must not strand ────────────────────
+    harness.send_line("task-run wm.wasm")?;
+    let caps = harness.expect_capture(spawned)?;
+    assert_eq!(cap_str(&caps, 2), "wm", "expected wm.wasm to spawn");
+    let wm = num(&cap_str(&caps, 1));
+
+    harness.send_line(&format!("task-kill {}", wm))?;
+    assert_eq!(num(&cap_str(&harness.expect_capture(killed)?, 1)), wm);
+
+    // A stranded `GUI_TASK_SLOT` would make this selftest print the
+    // gui_acquire diagnostic (or nothing) instead of passing.
+    harness.send_line("run wm.wasm selftest")?;
+    harness.expect_literal("SELFTEST PASS")?;
+
+    // Relaunch as a task: the pool slot is reusable and the spawn succeeds.
+    harness.send_line("task-run wm.wasm")?;
+    let wm2 = num(&cap_str(&harness.expect_capture(spawned)?, 1));
+    harness.send_line("tasks")?;
+    let caps = harness.expect_capture(list_row)?;
+    assert_eq!(num(&cap_str(&caps, 1)), wm2, "tasks list disagrees with spawn");
+    harness.send_line(&format!("task-kill {}", wm2))?;
+    assert_eq!(num(&cap_str(&harness.expect_capture(killed)?, 1)), wm2);
+    harness.send_line("tasks")?;
+    harness.expect_literal("(no tasks)")?;
+
+    // ── 4. GUI-stomp guard: an unlisted framebuffer app must be rejected ──────
+    harness.send_line("task-run wm.wasm")?;
+    let wm3 = num(&cap_str(&harness.expect_capture(spawned)?, 1));
+    harness.send_line("task-run nes.wasm")?;
+    let nes = num(&cap_str(&harness.expect_capture(spawned)?, 1));
+    let caps = harness.expect_capture(stomp_re)?;
+    assert_eq!(
+        num(&cap_str(&caps, 1)), nes,
+        "the rejected blit must name nes's slot, not the WM's"
+    );
+
+    harness.send_line(&format!("task-kill {}", nes))?;
+    assert_eq!(num(&cap_str(&harness.expect_capture(killed)?, 1)), nes);
+    harness.send_line(&format!("task-kill {}", wm3))?;
+    assert_eq!(num(&cap_str(&harness.expect_capture(killed)?, 1)), wm3);
+    harness.send_line("tasks")?;
+    harness.expect_literal("(no tasks)")?;
+    harness.expect_literal("> ")?;
+    Ok(())
+}
