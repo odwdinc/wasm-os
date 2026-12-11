@@ -243,10 +243,11 @@ The kernel seeds its ARP cache from the Ethernet source MAC of every incoming IP
 See [wasm-runtime.md](wasm-runtime.md) for full details.
 
 - **`loader.rs`** — zero-copy WASM binary parser
-- **`engine.rs`** — instance pool, host function registry, `spawn`/`start_task`/`resume_task`/`destroy` API; per-task 256 KiB fiber stacks for cooperative yield/resume
+- **`engine.rs`** — instance pool (`MAX_INSTANCES = 8`), host function registry, `spawn`/`start_task`/`resume_task`/`destroy` API; per-task 2 MiB fiber stacks for cooperative yield/resume (a task-context `spawn` peaks ~1.46 MiB — see DE-epic note in `AGENTS.md`)
 - **`interp.rs`** — stack machine interpreter; fixed-size arrays plus heap-boxed call frames
 - **`task.rs`** — cooperative task wrapper; integrates with `scheduler.rs`
 - **`ipc.rs`** — inter-task RPC mailbox state machine (pure core; § IPC below)
+- **`console.rs`** / **`input.rs`** — DE-epic (Sprint 0): per-task console-capture rings and input event queues + focus registry (pure cores + wrappers); keyboard focus routing via a fn-pointer hook
 
 ### IPC (`wasm/ipc.rs`)
 
@@ -268,8 +269,8 @@ interpreter.  Epic plan: [IPC_Agile_plan.md](IPC_Agile_plan.md).
   a dead callee unblock with `-4`; the dead slot's own mailbox and blocked
   record are swept, so slot reuse can never inherit them.
 - **Cycle guard** (`IpcState::would_cycle`, checked at block time): a
-  blocked-chain walk rejects A→B→A with `-9` — at `MAX_INSTANCES = 2` the
-  two-task wedge cannot form.
+  blocked-chain walk rejects A→B→A (and longer) wait chains with `-9` — no
+  wedge can form regardless of pool size (now `MAX_INSTANCES = 8`).
 - **Debug**: the `ipc` shell command (`ipc dump`) prints each slot's
   mailbox + blocked record.
 
@@ -382,6 +383,24 @@ the callee polls and responds from its own loop.
 | `"ipc"."func_name"` | `(param i32 i32) → i32` | Copy the pending request's function name into memory (dst, cap); returns bytes copied, -1 if none |
 | `"ipc"."respond"` | `(param i64) → i32` | Complete the pending request with `result` and unblock the caller; 0 on success, -1 if no request is pending |
 
-The registry capacity is `MAX_HOST_FUNCS = 64`; 54 are registered (33 `env` + 14 `net`
+**DE-epic host functions (registered under `"env"`):**
+
+Desktop Environment plumbing (Sprint 0 — plan in [DE_Agile_plan.md](DE_Agile_plan.md),
+work log in [de_work.md](de_work.md)).  All keyed by the **engine pool handle**
+returned by `task_spawn`, not a raw task id.
+
+| Import | Signature | Description |
+|---|---|---|
+| `"env"."task_spawn"` | `(param i32 i32 i32 i32 i32) → i32` | `(name_ptr, name_len, args_ptr, argc, flags)` — spawn `<name>.wasm` as a new task; returns pool handle ≥ 0, or -1 no file/spawn failed, -2 pool full, -3 bad name, -4 bad argc, -10 foreground context. `flags` bit0 = console capture |
+| `"env"."task_kill"` | `(param i32) → i32` | Kill task by pool handle (the `destroy` funnel); 0 on success, -1 invalid/dead |
+| `"env"."task_list"` | `(param i32 i32) → i32` | Copy up to `cap` records `(handle, name[32], state, uptime_ms, flags)`; returns count (read-only snapshot) |
+| `"env"."task_self"` | `() → i32` | The calling task's own pool handle |
+| `"env"."fs_list"` | `(param i32 i32) → i32` | Copy up to `cap` FAT-root entries `(name[32], size, is_dir, flags)`; returns count (flags bit1 = `*.wasm`) |
+| `"env"."console_read"` | `(param i32 i32 i32 i32) → i32` | `(handle, dst, cap, clear)` — drain a task's 4 KiB capture ring; returns bytes, -1 invalid handle. Rings survive task death until slot reuse |
+| `"env"."input_focus"` | `(param i32) → i32` | Set keyboard-routing target to a pool handle (-1 = shell keeps keys); auto-clears when the focused task dies |
+| `"env"."input_push"` | `(param i32 i32 i32 i32) → i32` | `(handle, kind, a, b)` — inject an event; -1 if dead. kind: 1 key, 2 mouse move, 3 mouse button |
+| `"env"."input_next"` | `() → i64` | Pop the caller's next event, packed `(kind << 32) \| (a << 16) \| b`; 0 if none (non-blocking) |
+
+The registry capacity is `MAX_HOST_FUNCS = 96`; 63 are registered (42 `env` + 14 `net`
 + 7 `ipc` built-ins).  Additional functions can be registered via `engine::register_host`
 before any module is spawned.

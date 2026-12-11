@@ -4,6 +4,7 @@
 Sprint F (JIT compilation) is complete — plan in [`JIT_Agile_plan.md`](JIT_Agile_plan.md), work log in [`docs/jit_work.md`](docs/jit_work.md). NES emulator: 1200ms/frame interpreted → **17–18ms/frame under KVM** (~65×), zero interpreter ops/frame, golden frame-12 checksum asserted in-module.
 WM epic: Sprint 0 (PS/2 mouse + keyboard, signed off on real hardware), Sprint 1 (first pixels: `userland/wm` desktop + menu bar + mouse-tracking cursor under exclusive-screen "GUI mode"), Sprint 2 (windows: System-1 chrome, drag, raise, close), Sprint 3 (edge/corner resize with min-size clamp, zoom maximize/restore), Sprint 4 (menu bar with dropdowns, hover highlight, New/Close Window actions, input capture) and Sprint 5 (modal alerts: centered info/confirm dialogs with drop shadow + inverted default button, modal input blocking, menu triggers; golden-pixel `wm selftest`) are complete — work log in [`docs/wm_work.md`](docs/wm_work.md).
 IPC epic (WASM apps calling functions in other WASM apps): Sprint 0 (kernel mailbox RPC core — `ipc.call` blocking caller, poll/`respond` callee API, blocked-task scheduler state), Sprint 1 (`userland/ipc_srv` + `ipc_cli`, first live cross-task RPC under QEMU; surfaced and fixed JIT multi-module context isolation — per-slot JIT ctx snapshots + per-task host-call state — and entry-arg zero-padding), and Sprint 2 (full error-matrix E2E test `qemu_test_ipc`, A→B→A cycle guard `-9`, `ipc dump` shell command) are complete — plan in [`docs/IPC_Agile_plan.md`](docs/IPC_Agile_plan.md), work log in [`docs/ipc_work.md`](docs/ipc_work.md).
+DE epic (Desktop Environment — desktop icons, windows per app, input routing, task manager): Sprint 0 (kernel plumbing — task pool `MAX_INSTANCES` 2 → **8**, spawn/kill/list + `fs_list` + console-capture rings + input focus/queues host fns, 9 new `env` built-ins; surfaced and fixed JIT mid-task-spawn context restore and a task fiber-stack overflow — 256 KiB → **2 MiB** per slot) is complete; Sprints 1–5 (icons + click-to-launch, console windows, GUI windows via surface redirection, input routing, task manager) are planned — plan in [`docs/DE_Agile_plan.md`](docs/DE_Agile_plan.md), work log in [`docs/de_work.md`](docs/de_work.md).
 
 ---
 
@@ -40,11 +41,27 @@ Inter-task RPC (IPC epic): a task calls an exported function of another task by 
 | `"func_name"` | `(param i32 i32) → i32` | Copy the pending request's function name into callee memory (dst, cap); returns bytes copied, -1 if none |
 | `"respond"` | `(param i64) → i32` | Complete the pending request with `result` and unblock the caller; 0 on success, -1 if no request is pending |
 
-Registry capacity: `MAX_HOST_FUNCS = 64` (currently 33 `env` + 14 `net` + 7 `ipc` built-ins are registered).
+## Host Functions (registered under "env", DE epic)
+
+Desktop Environment plumbing (DE epic, Sprint 0): a task can spawn/kill/list sibling tasks, enumerate the FAT disk, capture another task's console output, and route/queue input. All new fns are keyed by the **engine pool handle** returned by `task_spawn` (the same currency the IPC mailboxes use), not raw task ids. Plan: [`docs/DE_Agile_plan.md`](docs/DE_Agile_plan.md), work log in [`docs/de_work.md`](docs/de_work.md).
+
+| Name | Signature | Behaviour |
+|---|---|---|
+| `"task_spawn"` | `(param i32 i32 i32 i32 i32) → i32` | `(name_ptr, name_len, args_ptr, argc, flags)` — spawn `<name>.wasm` from the FAT root as a new task (reuses `start_task`'s load + fiber setup; JIT ctx of the caller is restored after the fresh publish). Returns pool handle ≥ 0, or negative: -1 no such file / spawn failed, -2 pool full, -3 bad name ptr/len, -4 bad argc, -10 foreground (`run`) context (same `is_task_slot` guard as `ipc.call`). `flags` bit0 = enable console capture. |
+| `"task_kill"` | `(param i32) → i32` | Kill the task at pool handle (same `destroy` funnel as shell `task-kill` / Ctrl+C, so GUI auto-release, IPC waiter cancel, and JIT cleanup all fire). 0 on success, -1 invalid/dead handle. |
+| `"task_list"` | `(param i32 i32) → i32` | Copy up to `cap` task records `(handle, name[32], state, uptime_ms, flags)` into caller memory; returns count. Read-only snapshot — no mailbox contention with IPC. |
+| `"task_self"` | `() → i32` | The calling task's own pool handle (so a probe/WM can address itself without a round-trip). |
+| `"fs_list"` | `(param i32 i32) → i32` | Copy up to `cap` directory entries `(name[32], size, is_dir, flags)` from the FAT root into caller memory; returns count. Flags bit1 = is a `*.wasm` app. Mirrors the shell `ls` path (`fat_list_path`). WM filters `*.wasm` and drops its own name. |
+| `"console_read"` | `(param i32 i32 i32 i32) → i32` | `(handle, dst, cap, clear)` — drain up to `cap` bytes from a task's 4 KiB capture ring into caller memory; returns bytes copied, -1 invalid handle. `clear` truncates the ring after the read. Ring drops oldest on overflow with a sticky flag; rings **survive task death** (exit-banner drain) until slot reuse. |
+| `"input_focus"` | `(param i32) → i32` | Set the keyboard-routing target to a pool handle (-1 = shell keeps keys). Focus clears automatically when the focused task dies. |
+| `"input_push"` | `(param i32 i32 i32 i32) → i32` | `(handle, kind, a, b)` — inject an event into a task's queue; -1 if the handle is dead. kind: 1 = key (a = keycode, b = modifiers), 2 = mouse move (a/b = x/y), 3 = mouse button (a = mask, b = up/down). |
+| `"input_next"` | `() → i64` | Pop the next queued event for the *calling* task: packed `(kind << 32) \| (a << 16) \| b`; 0 if none. Non-blocking (the `net.recv` pattern). |
+
+Registry capacity: `MAX_HOST_FUNCS = 96` (currently 42 `env` + 14 `net` + 7 `ipc` built-ins are registered).
 
 ## Implementation note
 
-All 54 built-in host functions are registered in `kernel/src/wasm/engine.rs` via `init_host_fns()`:
+All 63 built-in host functions are registered in `kernel/src/wasm/engine.rs` via `init_host_fns()`:
 - `env.print`, `env.print_int`, `env.print_i64`, `env.print_char`, `env.print_hex`
 - `env.yield`, `env.sleep_ms`, `env.uptime_ms`, `env.wasm_opcount`, `env.exit`
 - `env.jit_oob_count`, `env.jit_ci_count`, `env.jit_ci_no_jit_count`
@@ -60,12 +77,19 @@ All 54 built-in host functions are registered in `kernel/src/wasm/engine.rs` via
 - `net.listen`, `net.connect`, `net.accept`, `net.recv`, `net.send`, `net.close`, `net.status`
 - `net.get_ip`, `net.set_ip`, `net.udp_bind`, `net.udp_connect`, `net.udp_send`, `net.udp_recv`, `net.udp_close`
 - `ipc.call`, `ipc.status`, `ipc.recv`, `ipc.argc`, `ipc.arg`, `ipc.func_name`, `ipc.respond` — inter-task RPC (IPC epic, Sprint 0): mailbox state machine in `kernel/src/wasm/ipc.rs` (pure, host-side unit-tested); the caller blocks via the same fiber switch `env.yield` uses; `engine::destroy` unblocks waiters of a dead callee (`cancel_waiters_for`), and `scheduler.rs` expires deadlines (`ipc::pump`).  Sprint 2: `submit` rejects A→B→A wait chains at block time (`would_cycle` → -9), and the `ipc dump` shell command prints each slot's mailbox + blocked record
+- `env.task_spawn`, `env.task_kill`, `env.task_list`, `env.task_self`, `env.fs_list`, `env.console_read`, `env.input_focus`, `env.input_push`, `env.input_next` — DE epic plumbing (Sprint 0): console-capture rings + input focus/queues in `kernel/src/wasm/console.rs` / `kernel/src/wasm/input.rs` (both pure cores + `static mut` wrappers, host-side unit-tested); keyboard routing via a fn-pointer hook (`keyboard::ROUTE_KEY_HOOK` ← `input::route_key`) so the driver stays pure, with **Ctrl+C never routed**; `spawn`'s JIT restore fix (re-publish the caller's `JIT_CTX` after a mid-task spawn's fresh compile) is what makes icon-click launch safe
+
+DE-epic notes (Sprint 0):
+- Task pool `MAX_INSTANCES = 8` (`kernel/src/wasm/engine.rs:472`) — was 2.  Per-slot statics sized to 8: console rings (`console.rs`), input queues (`input.rs`), IPC mailboxes (`ipc.rs`), each asserted `== MAX_INSTANCES` in `init_host_fns`.  BSS ~319 MiB → QEMU needs `-m 1G` (`tools/run-qemu.sh`, `tools/mcp-qemu/server.js`).
+- Task fiber stacks `TASK_STACK_SIZE = 2 MiB` (was 256 KiB).  A task-context `spawn` peaks at ~1.46 MiB (`spawn`'s ~1.15 MiB stack-local `Interpreter` + `Instance` move-temporary, plus `Interpreter::new`'s ~312 KiB construction frame); Rust's stack-clash probe *zeroes* each 4 KiB page of the frame, so a 256 KiB fiber underflowed and marched zeros through `HOST_COUNT` + the fiber-state BSS below `TASK_STACKS[0]`.  Re-check the budget if `MAX_FUNCS` / `JUMP_SLOTS` / the `Interpreter` layout grow (the comment at `TASK_STACK_SIZE` says so).  See `docs/de_work.md` Bug 2/3.
 
 Mouse driver note (WM epic): `kernel/src/drivers/mouse.rs` — IRQ12 ISR sets `MOUSE_MODE` and queues 3-byte packets; `pump()` (scheduler loop + `env.mouse_state`) drains a FIFO that the shell `mouse <dx> <dy> <btn>` command also feeds (headless E2E input source), updating clamped absolute cursor state. Reentrancy fixes (Sprint 3/4): FIFO drain + `drain_mouse` + stale-partial guard under `cli`/`sti`; `drain_keyboard` runs after `sti` so bytes buffered behind a pending IRQ12 are never misdecoded as scancodes. Full input-path diagram: `docs/architecture.md` § Mouse + Input Path.
 
 Integration tests:
 - `wasm-test/tests/userland.rs` — runs userland modules host-side via `run_app` and asserts output (hello, greet, fib).
 - `wasm-test/tests/qemu.rs` — drives a real QEMU session and asserts shell/task output for hello, arith, collatz, counter, fib, and primes; the `httpd` test exercises the TCP path end-to-end (module listens on :8080, `curl` fetches the response, then `task-kill`).
+- `wasm-test/tests/{console,input,keyboard_routing}.rs` — DE-epic host-side unit tests (`#[path]`-includes the kernel modules): console capture ring wrap/overflow, input queues + focus, and keyboard routing priority (Ctrl+C never routed, focused-task-first, shell-fallback).
+- `userland/test/de_probe.wat` — live QEMU probe run via `task-run de_probe.wasm`: exercises every DE host fn (spawn error matrix, spawn hello ×2, kill, console-capture drain, input focus/push/pop) and self-checks to `DE_PROBE PASS` / `DE_PROBE FAIL` on serial.
 
 ## Debugging (MCP)
 
