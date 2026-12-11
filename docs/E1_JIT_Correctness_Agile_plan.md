@@ -2,8 +2,9 @@
 
 > **Status:** **Sprints 1 and 2 complete** (2026-12-11) — the silent-`return 0`
 > class is closed and f32 is JIT-compiled and bit-exact against the interpreter,
-> both verified under KVM. Sprints 3–4 not started. **One Sprint-1 regression is
-> open and needs its own fix: DOOM no longer runs** (see *New findings* #5).
+> both verified under KVM. Sprints 3–4 not started. The Sprint-1 "DOOM no longer
+> runs" regression is **resolved** — it was the JIT's no-op address mask, not a
+> DOOM bug (see *New findings* #5).
 > Derived from a deferred-work audit, 2026-12-11.
 > **Priority:** **P0 — correctness foundation. Do this first.**
 >
@@ -138,24 +139,26 @@ unregressed. All 191 host-side tests pass. Kernel warning count unchanged (49).
    multi-pass loop, so each rejection prints its `REJECTED` line once per pass
    (observed twice for a single function). Cosmetic, but it inflates the reject
    counters too.
-5. **DOOM no longer runs — a Sprint 1 regression, found during Sprint 2.** DOOM
-   still compiles 448/448 with zero rejects, but the task dies at startup:
-   `[jit] trap: memory access out of bounds (ea=0xffffffff005e1320)`. This is
-   *not* a Sprint 2 regression: the pre-Sprint-1 kernel (`45d4753`) and the
-   Sprint 1 kernel (`4748e6a`) produce the byte-identical trap. What Sprint 1
-   changed is the *consequence* — the OOB guard used to run
-   `mov rsp, r12; xor rax, rax; epilogue`, a silent `0`, so DOOM's bad access was
-   discarded and the attract mode kept rendering. Rebuilt at `45d4753` it renders
-   the CREDIT page again. **DOOM has been computing an out-of-bounds address all
-   along and only ever survived by ignoring the result**, which is precisely the
-   silent-corruption class this epic exists to surface. The printed `ea` is the
-   linear-memory index (the memory base is added only on the in-bounds path), and
-   its high half being all-ones is *inconsistent* with every load/store path, each
-   of which does `and rax, 0xFFFFFFFF` before the guard — so the EA should be
-   < 2^33. That points at the JIT's address computation rather than the DOOM port.
-   Needs GDB-level work (break on `engine::jit_trap`, inspect RAX and the
-   enclosing function). **This is the next thing to fix**; `AGENTS.md`'s DOOM
-   section now says so.
+5. **DOOM no longer runs — RESOLVED 2026-12-11; the bug was in the JIT, not DOOM.**
+   DOOM still compiles 448/448 with zero rejects, but on the Sprint-1 kernel the
+   task died at startup with
+   `[jit] trap: memory access out of bounds (ea=0xffffffff005e1320)`. The lead was
+   right: the `ea`'s all-ones high half is inconsistent with every load/store path,
+   each of which *claims* to do `and rax, 0xFFFFFFFF` before the guard. It didn't.
+   The emitted mask was `48 81 E0 FF FF FF FF` — `AND r/m64, imm32` — and the imm32
+   `0xFFFFFFFF` is **sign-extended** to the 64-bit operand size, so it computed
+   `and rax, -1`: a no-op. Both encodings were executed on the host against
+   `0xFFFFFFFF005E1320` to settle it; the REX.W form returned it unchanged. The 14
+   load/store sites now share `emit_zext_addr_rax` (no REX.W: a 32-bit write
+   zero-extends RAX). With the mask working DOOM's address was in bounds all along
+   (`0x005E1320` = 6.1 MiB into a 26.5 MiB linear memory) and it renders
+   `TITLEPIC → CREDIT` again. **DOOM was never out of bounds** — its address slot
+   carried a dirty high half that pre-Sprint-1 the guard silently answered with a
+   fabricated `0`, i.e. DOOM had been reading zeros for real data. Same class fixed
+   alongside: `jit_memory_copy`/`fill` bounds-checked raw 64-bit operands and now
+   narrow to `u32`. No `.wat` fixture reproduces it (a dirty high half with a valid
+   low 32 bits cannot arise from valid i32 wasm); the guards are the helper's doc
+   comment and the render. See `AGENTS.md` § DOOM port.
 6. **`wasm-test`'s `run_wasm` ran the wrong function for any module with
    imports.** It hardcoded `Interpreter::new(..., import_count = 0, ...)`, but
    `find_export` returns an *absolute* index and `Interpreter::call` subtracts

@@ -333,12 +333,18 @@ pub unsafe extern "C" fn jit_memory_grow(delta: u64, mem_ptr: *mut u8) -> i64 {
 
 /// Called from JIT code to implement `memory.copy`.
 /// Stack order (TOS first): count, src, dst  → args: dst, src, count, mem_ptr.
+///
+/// All three operands are narrowed to `u32` first.  The JIT does not mask the
+/// values it pushes for i32 (see `emit_zext_addr_rax`), so a slot's high half
+/// can be garbage; WASM's addresses and lengths are `u32`, and checking the
+/// raw 64-bit value would compare a huge number against `JIT_MEM_LEN` and
+/// silently drop the copy.
 #[no_mangle]
 pub unsafe extern "C" fn jit_memory_copy(dst: u64, src: u64, count: u64, mem_ptr: *mut u8) {
-    let n = count as usize;
+    let n = (count as u32) as usize;
     if n == 0 { return; }
-    let d = dst as usize;
-    let s = src as usize;
+    let d = (dst as u32) as usize;
+    let s = (src as u32) as usize;
     if d.saturating_add(n) <= JIT_MEM_LEN && s.saturating_add(n) <= JIT_MEM_LEN {
         core::ptr::copy(mem_ptr.add(s), mem_ptr.add(d), n);
     }
@@ -346,11 +352,12 @@ pub unsafe extern "C" fn jit_memory_copy(dst: u64, src: u64, count: u64, mem_ptr
 
 /// Called from JIT code to implement `memory.fill`.
 /// Stack order (TOS first): count, val, dst  → args: dst, val, count, mem_ptr.
+/// Narrowed to `u32` for the same reason as `jit_memory_copy`.
 #[no_mangle]
 pub unsafe extern "C" fn jit_memory_fill(dst: u64, val: u64, count: u64, mem_ptr: *mut u8) {
-    let n = count as usize;
+    let n = (count as u32) as usize;
     if n == 0 { return; }
-    let d = dst as usize;
+    let d = (dst as u32) as usize;
     if d.saturating_add(n) <= JIT_MEM_LEN {
         core::ptr::write_bytes(mem_ptr.add(d), val as u8, n);
     }
@@ -2193,11 +2200,7 @@ pub fn jit_compile_body(
                 let offset = read_memarg!(body, ip);
                 buf.emit_pop(Reg::Rax);
                 
-                // AND RAX, 0xFFFFFFFF
-                buf.emit_rex_w(); // 0x48
-                buf.emit_u8(0x81); // AND r/m64, imm32
-                buf.emit_u8(0xE0); // ModRM: /4, rm=RAX
-                buf.emit_u32(0xFFFFFFFFu32);
+                emit_zext_addr_rax(buf);
                 
                 emit_mem_bounds_and_ea(buf, offset, 4);
                 buf.emit_u8(0x8B); buf.emit_u8(0x00);
@@ -2208,11 +2211,7 @@ pub fn jit_compile_body(
                 let offset = read_memarg!(body, ip);
                 buf.emit_pop(Reg::Rax);
                 
-                // AND RAX, 0xFFFFFFFF
-                buf.emit_rex_w(); // 0x48
-                buf.emit_u8(0x81); // AND r/m64, imm32
-                buf.emit_u8(0xE0); // ModRM: /4, rm=RAX
-                buf.emit_u32(0xFFFFFFFFu32);
+                emit_zext_addr_rax(buf);
                 
                 
                 emit_mem_bounds_and_ea(buf, offset, 8);
@@ -2224,11 +2223,7 @@ pub fn jit_compile_body(
                 let offset = read_memarg!(body, ip);
                 buf.emit_pop(Reg::Rax);
                 
-                // AND RAX, 0xFFFFFFFF
-                buf.emit_rex_w(); // 0x48
-                buf.emit_u8(0x81); // AND r/m64, imm32
-                buf.emit_u8(0xE0); // ModRM: /4, rm=RAX
-                buf.emit_u32(0xFFFFFFFFu32);
+                emit_zext_addr_rax(buf);
                 
                 
                 emit_mem_bounds_and_ea(buf, offset, 1);
@@ -2240,11 +2235,7 @@ pub fn jit_compile_body(
                 let offset = read_memarg!(body, ip);
                 buf.emit_pop(Reg::Rax);
                 
-                // AND RAX, 0xFFFFFFFF
-                buf.emit_rex_w(); // 0x48
-                buf.emit_u8(0x81); // AND r/m64, imm32
-                buf.emit_u8(0xE0); // ModRM: /4, rm=RAX
-                buf.emit_u32(0xFFFFFFFFu32);
+                emit_zext_addr_rax(buf);
                 
                 
                 emit_mem_bounds_and_ea(buf, offset, 1);
@@ -2256,11 +2247,7 @@ pub fn jit_compile_body(
                 let offset = read_memarg!(body, ip);
                 buf.emit_pop(Reg::Rax);
                 
-                // AND RAX, 0xFFFFFFFF
-                buf.emit_rex_w(); // 0x48
-                buf.emit_u8(0x81); // AND r/m64, imm32
-                buf.emit_u8(0xE0); // ModRM: /4, rm=RAX
-                buf.emit_u32(0xFFFFFFFFu32);
+                emit_zext_addr_rax(buf);
                 
                 
                 emit_mem_bounds_and_ea(buf, offset, 1);
@@ -2273,11 +2260,7 @@ pub fn jit_compile_body(
                 let offset = read_memarg!(body, ip);
                 buf.emit_pop(Reg::Rax);
                 
-                // AND RAX, 0xFFFFFFFF
-                buf.emit_rex_w(); // 0x48
-                buf.emit_u8(0x81); // AND r/m64, imm32
-                buf.emit_u8(0xE0); // ModRM: /4, rm=RAX
-                buf.emit_u32(0xFFFFFFFFu32);
+                emit_zext_addr_rax(buf);
                 
                 
                 emit_mem_bounds_and_ea(buf, offset, 2);
@@ -2289,11 +2272,7 @@ pub fn jit_compile_body(
                 let offset = read_memarg!(body, ip);
                 buf.emit_pop(Reg::Rax);
                 
-                // AND RAX, 0xFFFFFFFF
-                buf.emit_rex_w(); // 0x48
-                buf.emit_u8(0x81); // AND r/m64, imm32
-                buf.emit_u8(0xE0); // ModRM: /4, rm=RAX
-                buf.emit_u32(0xFFFFFFFFu32);
+                emit_zext_addr_rax(buf);
                 
                 
                 emit_mem_bounds_and_ea(buf, offset, 2);
@@ -2305,11 +2284,7 @@ pub fn jit_compile_body(
                 let offset = read_memarg!(body, ip);
                 buf.emit_pop(Reg::Rax);
                 
-                // AND RAX, 0xFFFFFFFF
-                buf.emit_rex_w(); // 0x48
-                buf.emit_u8(0x81); // AND r/m64, imm32
-                buf.emit_u8(0xE0); // ModRM: /4, rm=RAX
-                buf.emit_u32(0xFFFFFFFFu32);
+                emit_zext_addr_rax(buf);
                 
                 
                 emit_mem_bounds_and_ea(buf, offset, 2);
@@ -2321,11 +2296,7 @@ pub fn jit_compile_body(
                 let offset = read_memarg!(body, ip);
                 buf.emit_pop(Reg::Rax);
                 
-                // AND RAX, 0xFFFFFFFF
-                buf.emit_rex_w(); // 0x48
-                buf.emit_u8(0x81); // AND r/m64, imm32
-                buf.emit_u8(0xE0); // ModRM: /4, rm=RAX
-                buf.emit_u32(0xFFFFFFFFu32);
+                emit_zext_addr_rax(buf);
                 
                 
                 emit_mem_bounds_and_ea(buf, offset, 4);
@@ -2337,11 +2308,7 @@ pub fn jit_compile_body(
                 let offset = read_memarg!(body, ip);
                 buf.emit_pop(Reg::Rax);
                 
-                // AND RAX, 0xFFFFFFFF
-                buf.emit_rex_w(); // 0x48
-                buf.emit_u8(0x81); // AND r/m64, imm32
-                buf.emit_u8(0xE0); // ModRM: /4, rm=RAX
-                buf.emit_u32(0xFFFFFFFFu32);
+                emit_zext_addr_rax(buf);
                 
                 emit_mem_bounds_and_ea(buf, offset, 4);
                 buf.emit_u8(0x48); buf.emit_u8(0x63); buf.emit_u8(0x00); // MOVSXD RAX, [RAX]
@@ -2358,11 +2325,7 @@ pub fn jit_compile_body(
                 buf.emit_pop(Reg::Rdx); // value
                 buf.emit_pop(Reg::Rax); // addr
                 
-                // AND RAX, 0xFFFFFFFF
-                buf.emit_rex_w(); // 0x48
-                buf.emit_u8(0x81); // AND r/m64, imm32
-                buf.emit_u8(0xE0); // ModRM: /4, rm=RAX
-                buf.emit_u32(0xFFFFFFFFu32);
+                emit_zext_addr_rax(buf);
                 
                 emit_mem_bounds_and_ea(buf, offset, 4);
                 buf.emit_u8(0x89); buf.emit_u8(0x10); // MOV DWORD [RAX], EDX
@@ -2373,11 +2336,7 @@ pub fn jit_compile_body(
                 buf.emit_pop(Reg::Rdx);
                 buf.emit_pop(Reg::Rax);
                 
-                // AND RAX, 0xFFFFFFFF
-                buf.emit_rex_w(); // 0x48
-                buf.emit_u8(0x81); // AND r/m64, imm32
-                buf.emit_u8(0xE0); // ModRM: /4, rm=RAX
-                buf.emit_u32(0xFFFFFFFFu32);
+                emit_zext_addr_rax(buf);
                 
                 emit_mem_bounds_and_ea(buf, offset, 8);
                 buf.emit_u8(0x48); buf.emit_u8(0x89); buf.emit_u8(0x10); // MOV QWORD [RAX], RDX
@@ -2388,11 +2347,7 @@ pub fn jit_compile_body(
                 buf.emit_pop(Reg::Rdx);
                 buf.emit_pop(Reg::Rax);
                 
-                // AND RAX, 0xFFFFFFFF
-                buf.emit_rex_w(); // 0x48
-                buf.emit_u8(0x81); // AND r/m64, imm32
-                buf.emit_u8(0xE0); // ModRM: /4, rm=RAX
-                buf.emit_u32(0xFFFFFFFFu32);
+                emit_zext_addr_rax(buf);
                 
                 emit_mem_bounds_and_ea(buf, offset, 1);
                 buf.emit_u8(0x88); buf.emit_u8(0x10); // MOV BYTE [RAX], DL
@@ -2403,11 +2358,7 @@ pub fn jit_compile_body(
                 buf.emit_pop(Reg::Rdx);
                 buf.emit_pop(Reg::Rax);
                 
-                // AND RAX, 0xFFFFFFFF
-                buf.emit_rex_w(); // 0x48
-                buf.emit_u8(0x81); // AND r/m64, imm32
-                buf.emit_u8(0xE0); // ModRM: /4, rm=RAX
-                buf.emit_u32(0xFFFFFFFFu32);
+                emit_zext_addr_rax(buf);
                 
                 emit_mem_bounds_and_ea(buf, offset, 2);
                 buf.emit_u8(0x66); buf.emit_u8(0x89); buf.emit_u8(0x10); // MOV WORD [RAX], DX
@@ -2494,6 +2445,28 @@ pub fn jit_compile_body(
 }
 
 // ── Helper functions ──────────────────────────────────────────────────────────
+
+/// Zero-extend RAX's low 32 bits into RAX — the WASM linear-memory address.
+///
+/// A WASM address is a `u32`, but the JIT's 8-byte slots are **not** canonical
+/// for i32: `i32.add`/`sub`/`mul`/`and`/`or`/`xor` are plain 64-bit operations
+/// (see `emit_binop`), so the high half of a slot is whatever the previous value
+/// left there.  This mask is the only thing that normalizes it, which makes it
+/// load-bearing rather than cosmetic — without it a dirty high half reaches the
+/// bounds check as a huge unsigned address and traps.
+///
+/// **REX.W must not be used here.**  `48 81 E0 FF FF FF FF` is `and rax, imm32`,
+/// and the imm32 `0xFFFFFFFF` is *sign-extended* to the 64-bit operand size, so
+/// it computes `and rax, -1` — a no-op that leaves the high half untouched.
+/// Dropping REX.W gives `and eax, 0xFFFFFFFF`: at 32-bit operand size there is
+/// no upper half for the immediate to bleed into, and writing EAX zero-extends
+/// RAX.  Both encodings were executed on the host against `0xFFFFFFFF005E1320`:
+/// the REX.W form returned it unchanged, this one returned `0x005E1320`.
+fn emit_zext_addr_rax(buf: &mut CodeBuf) {
+    buf.emit_u8(0x81); // AND eax, imm32
+    buf.emit_u8(0xE0); // ModRM: /4, rm=EAX
+    buf.emit_u32(0xFFFF_FFFF);
+}
 
 /// Emit effective-address computation + bounds check for a memory access.
 ///
