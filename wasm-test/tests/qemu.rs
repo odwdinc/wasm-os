@@ -263,10 +263,14 @@ fn qemu_test_f32() -> Result<(), Error> {
     harness.expect_literal("[jit] compiled")?;
     harness.expect_literal("F32 BEGIN")?;
 
-    // A whole line at a time: `\d+` alone would happily match a fragment if the
-    // guest's output were ever split mid-number.
+    // One whole number per match.  The trailing `\n` is what makes that true —
+    // without it, a chunk boundary landing mid-number would let `\d+` match a
+    // fragment.  The *leading* newline must NOT be anchored or consumed: after
+    // `F32 BEGIN` the stream is line-aligned, and `\n(-?\d+)\n` would eat the
+    // delimiter that starts the next line, skipping every alternate result.
+    // `f32_result_lines_parse` below pins this down.
     for (idx, desc, want) in common::f32_expected() {
-        let caps = harness.expect_capture(r"\n(-?\d+)\n")?;
+        let caps = harness.expect_capture(r"(-?\d+)\n")?;
         let got: i64 = cap_str(&caps, 1)
             .trim()
             .parse()
@@ -278,6 +282,31 @@ fn qemu_test_f32() -> Result<(), Error> {
     harness.expect_literal("> ")?;
 
     Ok(())
+}
+
+/// Pure parsing check for `qemu_test_f32`'s line matcher — no QEMU involved.
+///
+/// The pattern has to (a) take a whole number rather than a fragment, (b) not
+/// consume the newline that *starts* the next line, and (c) handle negatives.
+/// A leading `\n` anchor fails (b): it eats the delimiter and skips every
+/// alternate result.  That is not hypothetical — the first version of
+/// `qemu_test_f32` used `\n(-?\d+)\n` and would have compared the wrong numbers.
+#[test]
+fn f32_result_lines_parse() {
+    let stream = "F32 BEGIN\n1\n0\n1\n0\n-4613937818241073152\n1073741824\nF32 END\n";
+
+    let re = regex::Regex::new(r"(-?\d+)\n").unwrap();
+    let got: Vec<i64> = re
+        .captures_iter(stream)
+        .map(|c| c[1].parse::<i64>().expect("numeric capture"))
+        .collect();
+    assert_eq!(got, vec![1, 0, 1, 0, -4613937818241073152, 1073741824]);
+
+    // And the leading-anchor form really does lose lines, so the comment is not
+    // superstition.
+    let bad = regex::Regex::new(r"\n(-?\d+)\n").unwrap();
+    let bad_got: Vec<String> = bad.captures_iter(stream).map(|c| c[1].to_owned()).collect();
+    assert_eq!(bad_got.len(), 3, "the leading-anchor form skips alternate lines");
 }
 
 #[test]
