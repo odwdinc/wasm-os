@@ -29,6 +29,7 @@ use super::loader::{load, find_export, read_memory_min_pages, for_each_func_impo
 use super::interp::{Interpreter, InterpError, HostFn, MAX_FUNCS, MAX_TYPES, MAX_TABLE,
                     STACK_DEPTH, read_i32_leb128};
 use super::ipc;
+use super::{console, input};
 use alloc::vec::Vec;
 
 // ── Per-task fiber stacks (cooperative coroutine switching) ───────────────────
@@ -39,7 +40,20 @@ use alloc::vec::Vec;
 // native stack is preserved, the JIT call chain survives the yield/resume
 // cycle transparently — no frame-state serialisation or JIT exclusion needed.
 
-const TASK_STACK_SIZE: usize = 256 * 1024; // 256 KiB per slot
+// 2 MiB per slot.  Normal task execution (WM, NES, console apps) uses well
+// under 256 KiB, but `env.task_spawn` runs the *whole* spawn — `Interpreter::new`
+// (~312 KiB frame of construction temporaries) plus `engine::spawn`'s own frame
+// (~1.15 MiB: the stack-local `Interpreter` + the `Instance` move-temporary) —
+// on the *calling task's* fiber.  A task-context spawn (the WM's icon click,
+// `de_probe`) therefore peaks at ~1.46 MiB of stack.  The old 256 KiB stacks
+// overflowed: Rust's stack-clash probe walks `rsp` down page-by-page *zeroing*
+// each page, so the underflow marched past `TASK_STACKS[0]`'s base and stomped
+// the adjacent BSS (`HOST_COUNT` and the fiber-state block) with zeros — the
+// DE-epic "HOST_COUNT=0 / ImportNotFound on the 2nd task-context spawn" bug.
+// 2 MiB covers the spawn peak with ~44% headroom; the 3 MiB kernel stack has
+// always absorbed shell-context spawns for the same reason.  If `MAX_FUNCS`,
+// `JUMP_SLOTS`, or the `Interpreter` layout grow, re-check this budget.
+const TASK_STACK_SIZE: usize = 2 * 1024 * 1024; // 2 MiB per slot
 
 #[derive(Copy, Clone)]
 #[repr(C, align(16))]
@@ -450,7 +464,12 @@ pub fn take_pending_sleep_ms() -> u32 {
 /// Maximum WASM pages (64 KiB each) any module may request.
 pub const MAX_MEM_PAGES: u32  = 512;
 /// Maximum simultaneously live instances.
-pub const MAX_INSTANCES: usize = 2;
+///
+/// Raised 2 → 8 in DE epic Sprint 0 (docs/DE_Agile_plan.md): the desktop WM
+/// holds one slot, so 2 left room for exactly one app.  The cost is
+/// `SLOT_MEM` — 8 × 32 MiB = 256 MiB of BSS — so QEMU must boot with at
+/// least 1 GiB (`-m 1G` in `tools/run-qemu.sh` and `tools/mcp-qemu`).
+pub const MAX_INSTANCES: usize = 8;
 const PAGE_SIZE: usize = 65536;
 
 // ── Per-slot memory pool ──────────────────────────────────────────────────────
@@ -464,8 +483,10 @@ static mut SLOT_MEM: [[u8; MAX_MEM_PAGES as usize * PAGE_SIZE]; MAX_INSTANCES] =
 // ── Host function registry ────────────────────────────────────────────────────
 
 /// Maximum number of host functions that can be registered.
-/// Raised 48 → 64 in WM epic Sprint 1 (graphics fast paths + GUI mode).
-pub const MAX_HOST_FUNCS: usize = 64;
+/// Raised 48 → 64 in WM epic Sprint 1 (graphics fast paths + GUI mode),
+/// 64 → 96 in DE epic Sprint 0 (task lifecycle, fs_list, console capture,
+/// input routing — registry 54 → 63 with headroom for Sprint 3's surfaces).
+pub const MAX_HOST_FUNCS: usize = 96;
 
 #[derive(Clone, Copy)]
 struct HostEntry {
@@ -549,8 +570,27 @@ fn host_print(vstack: &mut [i64], vsp: &mut usize, mem: &mut [u8]) -> Result<(),
 
     if let Ok(s) = core::str::from_utf8(&mem[ptr..end]) {
         crate::print!("{}", s);
+        // DE epic: mirror task output into the console capture ring.
+        capture_console(s.as_bytes());
     }
     Ok(())
+}
+
+/// DE epic (Sprint 0): mirror a chunk of *task* output into the calling
+/// task's console capture ring.  No-op unless the task was spawned with the
+/// capture flag (`env.task_spawn` bit 0) — shell and kernel `print!` output
+/// never passes through here, so only captured tasks' bytes land in rings.
+fn capture_console(bytes: &[u8]) {
+    let slot = unsafe { CURRENT_TASK_SLOT };
+    crate::wasm::console::push(slot, bytes);
+}
+
+/// `println!` + console capture for one whole formatted line (the `fmt_*`
+/// helpers and `print_int`/`print_i64`/`print_hex` all end in a newline).
+fn print_line_capture(s: &str) {
+    crate::println!("{}", s);
+    capture_console(s.as_bytes());
+    capture_console(b"\n");
 }
 
 /// `print_int(n: i32)` — print a decimal integer followed by a newline.
@@ -607,6 +647,7 @@ fn host_print_char(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Resu
     *vsp -= 1;
     if let Ok(s) = core::str::from_utf8(core::slice::from_ref(&c)) {
         crate::print!("{}", s);
+        capture_console(s.as_bytes());
     }
     Ok(())
 }
@@ -1617,6 +1658,300 @@ fn host_ipc_status(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Resu
     Ok(())
 }
 
+// ── DE-epic host functions ("env" namespace) ───────────────────────────────────
+//
+// Desktop-environment plumbing (docs/DE_Agile_plan.md, Sprint 0): task
+// lifecycle from wasm (spawn/kill/list), FAT enumeration for desktop icons,
+// console capture rings, and the per-task input queues + keyboard focus.
+//
+// Addressing currency: these fns take/return **engine pool handles** (the
+// slot index `engine::spawn` returns) — the same currency the IPC mailboxes
+// use — *not* task-queue ids.  Two reasons: handles stay valid while a dead
+// task's console ring is still being drained (rings survive `destroy` until
+// slot reuse), and every DE host fn then needs no id↔handle translation.
+// The shell's `task-kill <id>` keeps its task-id semantics (it predates this
+// epic and matches `tasks`/`ps` output).
+
+/// Console rings and input queues are keyed by pool slot, so their slot
+/// counts must match the engine pool (same contract as the IPC assert).
+const _: () = assert!(console::CONSOLE_SLOTS == MAX_INSTANCES);
+const _: () = assert!(input::INPUT_SLOTS == MAX_INSTANCES);
+
+/// `task_spawn(name_ptr, name_len, args_ptr, argc, flags) → i32`
+///
+/// Spawn `<name>.wasm` from disk as a new background task.  A name without a
+/// `.wasm` suffix gets one appended (matches the shell command path).  `args`
+/// is a pointer to `argc` little-endian i32 values forwarded to `main`
+/// (≤ 8, same limit as the shell).  `flags` bit0 enables console capture
+/// (the task's `env.print*` output is mirrored into its ring for
+/// `console_read`).
+///
+/// Returns the new task's **pool handle** (≥ 0), or:
+/// -1 file not found · -2 pool full · -3 bad pointer/length/name ·
+/// -4 bad argc · -10 foreground (`run`) context — only registered tasks
+/// may spawn (same guard as `ipc.call`).
+fn host_task_spawn(vstack: &mut [i64], vsp: &mut usize, mem: &mut [u8]) -> Result<(), InterpError> {
+    if *vsp < 5 { return Err(InterpError::StackUnderflow); }
+    let flags    = vstack[*vsp - 1];
+    let argc     = vstack[*vsp - 2];
+    let args_ptr = vstack[*vsp - 3];
+    let name_len = vstack[*vsp - 4];
+    let name_ptr = vstack[*vsp - 5];
+    *vsp -= 5;
+
+    // Foreground guard: only task-context modules may spawn.
+    let cur = unsafe { CURRENT_TASK_SLOT };
+    if !crate::wasm::task::is_task_slot(cur) {
+        return push_result(vstack, vsp, -10);
+    }
+
+    // Name: bounds-checked, normalized to a full `<name>.wasm`.
+    let name_slice = match ipc_mem_slice(mem, name_ptr, name_len) {
+        Some(s) if !s.is_empty() && s.len() <= 42 => s,
+        _ => return push_result(vstack, vsp, -3),
+    };
+    let mut full = [0u8; 48];
+    let has_wasm = name_slice.ends_with(b".wasm");
+    let flen = name_slice.len() + if has_wasm { 0 } else { 5 };
+    full[..name_slice.len()].copy_from_slice(name_slice);
+    if !has_wasm { full[name_slice.len()..flen].copy_from_slice(b".wasm"); }
+    let name = match core::str::from_utf8(&full[..flen]) {
+        Ok(n) => n,
+        Err(_) => return push_result(vstack, vsp, -3),
+    };
+
+    // Args: argc little-endian i32 values out of the caller's memory.
+    if argc < 0 || argc > 8 { return push_result(vstack, vsp, -4); }
+    let mut args = [0i32; 8];
+    for i in 0..argc as usize {
+        let off = args_ptr as i64 + i as i64 * 4;
+        let slice = match ipc_mem_slice(mem, off, 4) {
+            Some(s) => s,
+            None => return push_result(vstack, vsp, -3),
+        };
+        args[i] = i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
+    }
+
+    // File lookup (the in-memory table loaded from FAT at boot).
+    let data = match crate::fs::find_file(name) {
+        Some(d) => d,
+        None => return push_result(vstack, vsp, -1),
+    };
+
+    // Spawn; console capture on the flag bit.
+    match crate::wasm::task::spawn_task_full(name, data, &args) {
+        Ok((_id, handle)) => {
+            if flags & 1 != 0 { console::enable(handle); }
+            push_result(vstack, vsp, handle as i64)
+        }
+        Err(e) => {
+            if matches!(e, RunError::PoolFull) { push_result(vstack, vsp, -2) }
+            else { push_result(vstack, vsp, -1) }
+        }
+    }
+}
+
+/// `task_kill(handle) → i32` — kill the task in pool slot `handle` (same
+/// `destroy` funnel as the shell's `task-kill` / Ctrl+C: GUI auto-release,
+/// IPC waiter cancel, focus clear).  0 on success, -1 if no live task.
+fn host_task_kill(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
+    if *vsp < 1 { return Err(InterpError::StackUnderflow); }
+    let handle = vstack[*vsp - 1] as usize;
+    *vsp -= 1;
+    let ok = handle < MAX_INSTANCES && crate::wasm::task::kill_by_instance(handle);
+    push_result(vstack, vsp, if ok { 0 } else { -1 })
+}
+
+/// One `task_list` record, 48 bytes, little-endian:
+/// `handle u32 | name[32] NUL-padded | state u32 | uptime_ms u32 | flags u32`.
+/// state: 0 ready · 1 running · 2 suspended · 3 sleeping.  flags bit0:
+/// console capture enabled.
+const TASK_LIST_RECORD: usize = 48;
+
+/// `task_list(dst, cap) → i32` — copy up to `cap` live-task records into
+/// caller memory; returns the number written (-3 on a bad pointer).
+fn host_task_list(vstack: &mut [i64], vsp: &mut usize, mem: &mut [u8]) -> Result<(), InterpError> {
+    if *vsp < 2 { return Err(InterpError::StackUnderflow); }
+    let cap = vstack[*vsp - 1] as usize;
+    let dst = vstack[*vsp - 2] as usize;
+    *vsp -= 2;
+
+    let avail = match mem.get(dst..) {
+        Some(s) => s.len(),
+        None => return push_result(vstack, vsp, -3),
+    };
+    let max_entries = cap.min(avail / TASK_LIST_RECORD);
+
+    let mut written = 0usize;
+    let mut buf = [0u8; TASK_LIST_RECORD];
+    crate::wasm::task::for_each_task_with_tick(|id, name, state, spawned| {
+        if written >= max_entries { return; }
+        buf.fill(0);
+        let handle = crate::wasm::task::instance_of(id).unwrap_or(usize::MAX);
+        buf[..4].copy_from_slice(&(handle as u32).to_le_bytes());
+        let nb = name.as_bytes();
+        let nl = nb.len().min(32);
+        buf[4..4 + nl].copy_from_slice(&nb[..nl]);
+        let state_code = match state {
+            crate::wasm::task::TaskState::Ready     => 0u32,
+            crate::wasm::task::TaskState::Running   => 1,
+            crate::wasm::task::TaskState::Suspended => 2,
+            crate::wasm::task::TaskState::Sleeping(_) => 3,
+        };
+        buf[36..40].copy_from_slice(&state_code.to_le_bytes());
+        let uptime = (crate::drivers::pit::ticks().saturating_sub(spawned))
+            .min(u32::MAX as u64) as u32;
+        buf[40..44].copy_from_slice(&uptime.to_le_bytes());
+        let flags = if console::is_enabled(handle) { 1u32 } else { 0 };
+        buf[44..48].copy_from_slice(&flags.to_le_bytes());
+        mem[dst + written * TASK_LIST_RECORD..][..TASK_LIST_RECORD].copy_from_slice(&buf);
+        written += 1;
+    });
+    push_result(vstack, vsp, written as i64)
+}
+
+/// One `fs_list` record, 40 bytes, little-endian:
+/// `name[32] NUL-padded | size u32 | flags u32` (bit0 is_dir — always 0,
+/// the boot table holds files only; bit1 is_wasm).
+const FS_LIST_RECORD: usize = 40;
+
+/// `fs_list(dst, cap) → i32` — copy up to `cap` directory entries (the
+/// in-memory table loaded from FAT at boot — the same source `find_file`
+/// and the shell's command discovery use) into caller memory; returns the
+/// number written (-3 on a bad pointer).
+fn host_fs_list(vstack: &mut [i64], vsp: &mut usize, mem: &mut [u8]) -> Result<(), InterpError> {
+    if *vsp < 2 { return Err(InterpError::StackUnderflow); }
+    let cap = vstack[*vsp - 1] as usize;
+    let dst = vstack[*vsp - 2] as usize;
+    *vsp -= 2;
+
+    let avail = match mem.get(dst..) {
+        Some(s) => s.len(),
+        None => return push_result(vstack, vsp, -3),
+    };
+    let max_entries = cap.min(avail / FS_LIST_RECORD);
+
+    let mut written = 0usize;
+    let mut buf = [0u8; FS_LIST_RECORD];
+    crate::fs::for_each_file(|name, size| {
+        if written >= max_entries { return; }
+        buf.fill(0);
+        let nb = name.as_bytes();
+        let nl = nb.len().min(32);
+        buf[..nl].copy_from_slice(&nb[..nl]);
+        buf[32..36].copy_from_slice(&((size as u32).min(u32::MAX)).to_le_bytes());
+        let mut flags = 0u32;
+        if name.ends_with(".wasm") { flags |= 2; }
+        buf[36..40].copy_from_slice(&flags.to_le_bytes());
+        mem[dst + written * FS_LIST_RECORD..][..FS_LIST_RECORD].copy_from_slice(&buf);
+        written += 1;
+    });
+    push_result(vstack, vsp, written as i64)
+}
+
+/// `console_read(handle, dst, cap, clear) → i32` — drain up to `cap` bytes
+/// from a task's console capture ring into caller memory (FIFO); returns the
+/// byte count (0 = empty), -1 invalid handle, -3 bad pointer.  `clear`
+/// truncates the ring after the read.  Rings survive task death until the
+/// slot is reused, so a console window can always show a finished app's
+/// final output.
+fn host_console_read(vstack: &mut [i64], vsp: &mut usize, mem: &mut [u8]) -> Result<(), InterpError> {
+    if *vsp < 4 { return Err(InterpError::StackUnderflow); }
+    let clear = vstack[*vsp - 1] != 0;
+    let cap   = vstack[*vsp - 2];
+    let dst   = vstack[*vsp - 3];
+    let handle = vstack[*vsp - 4] as usize;
+    *vsp -= 4;
+
+    if handle >= MAX_INSTANCES { return push_result(vstack, vsp, -1); }
+    if cap < 0 { return push_result(vstack, vsp, -3); }
+    let dst = dst as usize;
+    let dst_end = match dst.checked_add(cap as usize) {
+        Some(e) if e <= mem.len() => e,
+        _ => return push_result(vstack, vsp, -3),
+    };
+
+    let n = console::len(handle).min(cap as usize);
+    let got = if n == 0 {
+        if clear { console::read(handle, &mut [], true); 0 } else { 0 }
+    } else {
+        console::read(handle, &mut mem[dst..dst_end][..n], clear)
+    };
+    push_result(vstack, vsp, got as i64)
+}
+
+/// `task_self() → i32` — the calling task's own pool handle (the currency
+/// `console_read`/`input_push`/`input_focus`/`task_kill` use), or -10 in a
+/// foreground (`run`) context.  The WM uses this to focus itself, filter its
+/// own name out of `task_list`, etc.
+fn host_task_self(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
+    let cur = unsafe { CURRENT_TASK_SLOT };
+    if !crate::wasm::task::is_task_slot(cur) {
+        return push_result(vstack, vsp, -10);
+    }
+    push_result(vstack, vsp, cur as i64)
+}
+
+/// `input_focus(handle) → i32` — set the keyboard-routing target to pool
+/// handle `handle` (the WM sets this to the frontmost app window).  A
+/// negative handle clears focus (the shell keeps keys again).  The handle
+/// must name a **live** task — focusing a dead slot would route keys into
+/// a queue nobody drains (the shell would starve).  Focus also clears
+/// automatically when the focused task dies.  0 on success, -1 invalid.
+fn host_input_focus(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
+    if *vsp < 1 { return Err(InterpError::StackUnderflow); }
+    let handle = vstack[*vsp - 1];
+    *vsp -= 1;
+    if handle < 0 {
+        input::clear_focus_any();
+        return push_result(vstack, vsp, 0);
+    }
+    let handle = handle as usize;
+    if handle >= MAX_INSTANCES || !crate::wasm::task::is_task_slot(handle) {
+        return push_result(vstack, vsp, -1);
+    }
+    input::set_focus(handle);
+    push_result(vstack, vsp, 0)
+}
+
+/// `input_push(handle, kind, a, b) → i32` — inject an event into a **live**
+/// task's input queue (the WM pushes window-local mouse events; kind 2 =
+/// move with x/y in a/b, kind 3 = button with mask in a and 1/0
+/// press/release in b).  0 on success, -1 invalid or dead handle (a no-op —
+/// the WM closes the window instead), -2 queue full (event dropped).
+fn host_input_push(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
+    if *vsp < 4 { return Err(InterpError::StackUnderflow); }
+    let b = vstack[*vsp - 1] as u16;
+    let a = vstack[*vsp - 2] as u16;
+    let kind = vstack[*vsp - 3] as u16;
+    let handle = vstack[*vsp - 4] as usize;
+    *vsp -= 4;
+    if handle >= MAX_INSTANCES || !crate::wasm::task::is_task_slot(handle) {
+        return push_result(vstack, vsp, -1);
+    }
+    let ok = input::push(handle, input::Event { kind, a, b });
+    push_result(vstack, vsp, if ok { 0 } else { -2 })
+}
+
+/// `input_next() → i64` — pop the next queued input event for the calling
+/// task: `(kind << 32) | (a << 16) | b` (kind 1 = key: a = keycode — ASCII
+/// for printable chars, `input::KEY_*` for specials, b = modifier mask
+/// bit0 Shift / bit1 Ctrl; kinds 2/3 = mouse move/button).  0 = queue empty.
+/// Non-blocking (the `net.recv` polling pattern).
+fn host_input_next(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
+    let cur = unsafe { CURRENT_TASK_SLOT };
+    let packed = input::pop(cur).map(|ev| ev.pack()).unwrap_or(0);
+    push_result(vstack, vsp, packed)
+}
+
+/// Push an i64 result (DE host fns are all result-returning).
+fn push_result(vstack: &mut [i64], vsp: &mut usize, value: i64) -> Result<(), InterpError> {
+    if *vsp >= STACK_DEPTH { return Err(InterpError::StackOverflow); }
+    vstack[*vsp] = value;
+    *vsp += 1;
+    Ok(())
+}
+
 /// Register the kernel's built-in host functions.  Call once at boot before
 /// running any module.
 pub fn init_host_fns() {
@@ -1661,6 +1996,23 @@ pub fn init_host_fns() {
     register_host("env", "gui_acquire", host_gui_acquire);
     register_host("env", "gui_release", host_gui_release);
 
+    // DE epic (Sprint 0): install the keyboard focus-routing hook so decoded
+    // keys reach the focused task's input queue (driver stays pure — the
+    // hook is `None` in host-side test builds).
+    crate::drivers::keyboard::set_route_hook(Some(input::route_key));
+
+    // DE epic (Sprint 0): task lifecycle, disk enumeration, console
+    // capture, input routing — registry 54 → 63 of 96.
+    register_host("env", "task_spawn",   host_task_spawn);
+    register_host("env", "task_kill",    host_task_kill);
+    register_host("env", "task_list",    host_task_list);
+    register_host("env", "task_self",    host_task_self);
+    register_host("env", "fs_list",      host_fs_list);
+    register_host("env", "console_read", host_console_read);
+    register_host("env", "input_focus",  host_input_focus);
+    register_host("env", "input_push",   host_input_push);
+    register_host("env", "input_next",   host_input_next);
+
     register_host("net", "listen",      host_net_listen);
     register_host("net", "connect",     host_net_connect);
     register_host("net", "send",        host_net_send);
@@ -1694,7 +2046,7 @@ fn fmt_i32(n: i32) {
     let mut val: u32 = if n == i32::MIN { 2147483648 }
                        else if negative { (-n) as u32 }
                        else             { n as u32 };
-    if val == 0 { crate::println!("0"); return; }
+    if val == 0 { print_line_capture("0"); return; }
     while val > 0 {
         pos -= 1;
         buf[pos] = b'0' + (val % 10) as u8;
@@ -1702,7 +2054,7 @@ fn fmt_i32(n: i32) {
     }
     if negative { pos -= 1; buf[pos] = b'-'; }
     if let Ok(s) = core::str::from_utf8(&buf[pos..]) {
-        crate::println!("{}", s);
+        print_line_capture(s);
     }
 }
 
@@ -1714,7 +2066,7 @@ fn fmt_i64(n: i64) {
     let mut val: u64 = if n == i64::MIN { 9223372036854775808 }
                        else if negative { (-n) as u64 }
                        else             { n as u64 };
-    if val == 0 { crate::println!("0"); return; }
+    if val == 0 { print_line_capture("0"); return; }
     while val > 0 {
         pos -= 1;
         buf[pos] = b'0' + (val % 10) as u8;
@@ -1722,7 +2074,7 @@ fn fmt_i64(n: i64) {
     }
     if negative { pos -= 1; buf[pos] = b'-'; }
     if let Ok(s) = core::str::from_utf8(&buf[pos..]) {
-        crate::println!("{}", s);
+        print_line_capture(s);
     }
 }
 
@@ -1736,7 +2088,7 @@ fn fmt_hex(n: u32) {
         buf[9 - i] = HEX[((n >> (i * 4)) & 0xF) as usize];
     }
     if let Ok(s) = core::str::from_utf8(&buf) {
-        crate::println!("{}", s);
+        print_line_capture(s);
     }
 }
 
@@ -1925,15 +2277,18 @@ pub fn spawn(name: &str, bytes: &'static [u8]) -> Result<usize, RunError> {
     if let Some(sec) = module.import_section {
         for_each_func_import(sec, &mut |module_name, func_name| {
             if idx < MAX_FUNCS {
-                match lookup_host(module_name, func_name) {
-                    Some(fp) => { host_fns[idx] = Some(fp); }
-                    None     => { missing = true; }
+                if let Some(fp) = lookup_host(module_name, func_name) {
+                    host_fns[idx] = Some(fp);
+                } else {
+                    missing = true;
                 }
                 idx += 1;
             }
         });
     }
-    if missing { return Err(RunError::ImportNotFound); }
+    if missing {
+        return Err(RunError::ImportNotFound);
+    }
 
     let mut interp = Interpreter::new(&module, import_count, mem, host_fns, min_pages)
         .map_err(RunError::Interp)?;
@@ -1953,6 +2308,26 @@ pub fn spawn(name: &str, bytes: &'static [u8]) -> Result<usize, RunError> {
     // Snapshot this module's published JIT state for per-slot restore on
     // fiber switches (IPC epic, Sprint 1) — see the JitCtx section.
     unsafe { JIT_CTX[slot] = Some(snapshot_jit_ctx()); }
+
+    // DE epic Sprint 0: `compile_jit` above published the *new* module's
+    // tables into the shared JIT globals — but if spawn was called from
+    // *inside a running task* (`env.task_spawn`, the WM's icon click),
+    // that task's compiled code is still live and keeps referencing its
+    // own `JIT_FN_TABLE`; without this restore its next internal call
+    // hits a NULL slot.  The IPC-epic per-slot snapshots cover fiber
+    // switch-in/out (`restore_jit_ctx` in start/resume_task) but not
+    // mid-task spawns — every IPC-epic spawn came from the shell.
+    // Re-publish the caller's snapshot when it is a live task.
+    let cur = unsafe { CURRENT_TASK_SLOT };
+    if crate::wasm::task::is_task_slot(cur) {
+        unsafe { restore_jit_ctx(cur); }
+    }
+
+    // Reset the DE-epic per-slot input queue and console ring: a reused
+    // slot starts clean (capture disabled until `task_spawn`'s flag bit
+    // re-enables it; focus for this handle was cleared by `destroy`).
+    console::reset(slot);
+    input::reset_slot(slot);
 
     // Write instance into the pool slot.
     unsafe {
@@ -1993,6 +2368,11 @@ pub fn destroy(handle: usize) {
         // strand a blocked caller, and a killed caller's outgoing request
         // can never be answered into a reused slot.
         crate::wasm::ipc::cancel_waiters_for(handle);
+        // DE epic: drop the dying task's input queue and clear keyboard focus
+        // if it held one — the shell must regain keys immediately.  The
+        // console ring deliberately survives (the WM drains a dead app's
+        // final output for its exit banner); `spawn` resets it on slot reuse.
+        crate::wasm::input::slot_died(handle);
         // Drop the slot's JIT ctx snapshot (IPC epic, Sprint 1) — a reused
         // slot snapshots afresh at spawn.
         JIT_CTX[handle] = None;

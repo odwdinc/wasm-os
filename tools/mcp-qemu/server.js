@@ -420,7 +420,7 @@ async function startQemu(waitForHalt, haltOnly) {
   const qemuArgs = [
     '-machine', `accel=${accel},type=q35`,
     '-drive', `format=raw,file=${BOOT_IMG}`,
-    '-m', '512M',
+    '-m', '1G',
     '-netdev', 'user,id=net0,hostfwd=tcp::8080-:8080',
     '-device', 'virtio-net-pci,netdev=net0',
     '-display', 'none',

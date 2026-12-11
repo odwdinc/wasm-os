@@ -74,6 +74,8 @@ struct Task {
     /// Parsed i32 arguments forwarded to `main` on first step.
     wasm_args:  [i32; MAX_TASK_ARGS],
     wasm_argc:  usize,
+    /// PIT tick at spawn — the task manager's uptime baseline (DE epic).
+    spawned_tick: u64,
 }
 
 // ── Static queue ──────────────────────────────────────────────────────────────
@@ -98,6 +100,13 @@ static mut TASK_QUEUE: [Option<Task>; MAX_TASKS] = [BLANK; MAX_TASKS];
 /// Propagates [`RunError`](crate::wasm::engine::RunError) from the engine
 /// (e.g. `PoolFull`, `ImportNotFound`, parse errors).
 pub fn task_spawn(name: &str, bytes: &'static [u8], args: &[i32]) -> Result<usize, RunError> {
+    spawn_task_full(name, bytes, args).map(|(id, _)| id)
+}
+
+/// Like [`task_spawn`], but also returns the engine pool *handle* of the new
+/// instance — the currency the DE-epic host functions use (`env.console_read`,
+/// `env.input_push`, `env.task_list` records).  Returns `(task id, handle)`.
+pub fn spawn_task_full(name: &str, bytes: &'static [u8], args: &[i32]) -> Result<(usize, usize), RunError> {
     let slot = unsafe {
         (*core::ptr::addr_of!(TASK_QUEUE)).iter().position(|t| t.is_none()).ok_or(RunError::PoolFull)?
     };
@@ -121,9 +130,10 @@ pub fn task_spawn(name: &str, bytes: &'static [u8], args: &[i32]) -> Result<usiz
             name_len: nl,
             wasm_args,
             wasm_argc,
+            spawned_tick: crate::drivers::pit::ticks(),
         });
     }
-    Ok(slot)
+    Ok((slot, instance))
 }
 
 /// Kill a task: remove it from the queue and free its engine pool slot.
@@ -245,6 +255,40 @@ pub fn is_task_runnable(id: usize) -> bool {
             _ => false,
         };
         runnable && !ipc::is_blocked(t.instance)
+    }
+}
+
+/// Find the task id whose engine pool slot is `instance`, or `None`.
+/// Inverse of [`instance_of`]; used by `env.task_kill` (handle-addressed).
+pub fn task_id_of_instance(instance: usize) -> Option<usize> {
+    if instance >= MAX_TASKS { return None; }
+    unsafe {
+        (*core::ptr::addr_of!(TASK_QUEUE)).iter().position(|t| {
+            t.as_ref().map_or(false, |t| t.instance == instance)
+        })
+    }
+}
+
+/// Kill the task occupying engine pool slot `instance` (no-op if none).
+/// Returns `true` if a task was killed.
+pub fn kill_by_instance(instance: usize) -> bool {
+    match task_id_of_instance(instance) {
+        Some(id) => { task_kill(id); true }
+        None     => false,
+    }
+}
+
+/// Call `f(id, name, state, spawned_tick)` for every non-empty task slot.
+///
+/// Used by `env.task_list` (DE epic) — the uptime baseline is `spawned_tick`.
+pub fn for_each_task_with_tick<F: FnMut(usize, &str, TaskState, u64)>(mut f: F) {
+    unsafe {
+        for (i, slot) in (*core::ptr::addr_of!(TASK_QUEUE)).iter().enumerate() {
+            if let Some(t) = slot {
+                let name = core::str::from_utf8(&t.name[..t.name_len]).unwrap_or("?");
+                f(i, name, t.state, t.spawned_tick);
+            }
+        }
     }
 }
 

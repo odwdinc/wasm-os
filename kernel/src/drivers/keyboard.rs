@@ -14,6 +14,25 @@
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
+// ── Focus-routing hook (DE epic, Sprint 0) ───────────────────────────────────
+//
+// The kernel installs `crate::wasm::input::route_key` at boot
+// (`engine::init_host_fns`).  When set, every decoded key except Ctrl+C is
+// offered to the hook first: if it returns `true` the focused task consumed
+// the key and the shell queues never see it.  Left `None` (the host-side
+// test default) the driver stays pure — `feed` behaves exactly as before
+// the DE epic.
+
+/// Keycode/routing hook: `(keycode, modifiers) → consumed`.
+pub static mut ROUTE_KEY_HOOK: Option<fn(u16, u16) -> bool> = None;
+
+/// Install (or clear, with `None`) the focus-routing hook.  Called once at
+/// boot from `engine::init_host_fns`.
+pub fn set_route_hook(hook: Option<fn(u16, u16) -> bool>) {
+    // SAFETY: single-core kernel; boot-time wiring only.
+    unsafe { ROUTE_KEY_HOOK = hook; }
+}
+
 /// Tracks whether either Shift key is currently held.
 static SHIFT: AtomicBool = AtomicBool::new(false);
 /// Tracks whether either Ctrl key is currently held (scancode `0x1D`).
@@ -80,13 +99,6 @@ pub fn feed(sc: u8) {
         }
         if sc & 0x80 != 0 { return; } // key-release
 
-        // Raw queue (drained by try_sc).
-        if RAW_QLEN < KBD_QUEUE_CAP {
-            RAW_Q[(RAW_QHEAD + RAW_QLEN) % KBD_QUEUE_CAP] = sc;
-            RAW_QLEN += 1;
-        }
-
-        // Decoded queue (drained by try_next_key).
         let shift = SHIFT.load(Ordering::Relaxed);
         let ctrl  = CTRL.load(Ordering::Relaxed);
         let key = match sc {
@@ -106,11 +118,70 @@ pub fn feed(sc: u8) {
                 None    => Key::Unknown,
             },
         };
+
+        // DE epic (Sprint 0): keyboard focus routing.  When the WM has set a
+        // focus, every decoded key except Ctrl+C goes to the focused task's
+        // input queue and the shell queues never see it (Ctrl+C stays a
+        // kernel-level foreground kill).  With no focus — no hook installed,
+        // or for keys the mapping doesn't cover — the existing shell queues
+        // keep the event exactly as before.
+        if !matches!(key, Key::CtrlC | Key::Unknown) {
+            let mods = (shift as u16) | ((ctrl as u16) << 1);
+            if let Some((a, b)) = key_to_event(key, mods) {
+                if let Some(hook) = ROUTE_KEY_HOOK {
+                    if hook(a, b) { return; }
+                }
+            }
+        }
+
+        // Raw queue (drained by try_sc).
+        if RAW_QLEN < KBD_QUEUE_CAP {
+            RAW_Q[(RAW_QHEAD + RAW_QLEN) % KBD_QUEUE_CAP] = sc;
+            RAW_QLEN += 1;
+        }
+
+        // Decoded queue (drained by try_next_key).
         if KEY_QLEN < KBD_QUEUE_CAP {
             KEY_Q[(KEY_QHEAD + KEY_QLEN) % KBD_QUEUE_CAP] = key;
             KEY_QLEN += 1;
         }
     }
+}
+
+/// Keycode constants for the routing hook — these mirror the `KEY_*`
+/// constants in `kernel/src/wasm/input.rs` (the driver can't depend on the
+/// wasm module and stay pure for host-side tests).  `tests/keyboard_routing.rs`
+/// includes both files and asserts the values agree.
+pub const KEY_ENTER: u16 = 13;
+pub const KEY_BACKSPACE: u16 = 8;
+pub const KEY_TAB: u16 = 9;
+pub const KEY_DELETE: u16 = 127;
+pub const KEY_UP: u16 = 0x8001;
+pub const KEY_DOWN: u16 = 0x8002;
+pub const KEY_LEFT: u16 = 0x8003;
+pub const KEY_RIGHT: u16 = 0x8004;
+pub const KEY_HOME: u16 = 0x8005;
+pub const KEY_END: u16 = 0x8006;
+
+/// Map a decoded [`Key`] to the DE-epic input event `(keycode, modifiers)`,
+/// or `None` for events that are never routed (Ctrl+C — kernel kill — and
+/// unmapped keys).  Keycodes: ASCII for printable chars; the specials above;
+/// modifier mask bit0 Shift / bit1 Ctrl.
+fn key_to_event(key: Key, mods: u16) -> Option<(u16, u16)> {
+    Some(match key {
+        Key::Char(c)    => (c as u16, mods),
+        Key::Enter      => (KEY_ENTER, mods),
+        Key::Backspace  => (KEY_BACKSPACE, mods),
+        Key::Tab        => (KEY_TAB, mods),
+        Key::Delete     => (KEY_DELETE, mods),
+        Key::ArrowUp    => (KEY_UP, mods),
+        Key::ArrowDown  => (KEY_DOWN, mods),
+        Key::ArrowLeft  => (KEY_LEFT, mods),
+        Key::ArrowRight => (KEY_RIGHT, mods),
+        Key::Home       => (KEY_HOME, mods),
+        Key::End        => (KEY_END, mods),
+        Key::CtrlC | Key::Unknown => return None,
+    })
 }
 
 /// Non-blocking: pop the next decoded key event.  Returns `None` if the queue

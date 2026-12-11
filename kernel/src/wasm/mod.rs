@@ -20,3 +20,5 @@ pub mod loader;
 pub mod task;
 pub mod opcode;
 pub mod ipc;
+pub mod console;
+pub mod input;

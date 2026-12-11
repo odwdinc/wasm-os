@@ -23,7 +23,7 @@
 // ── Capacity ──────────────────────────────────────────────────────────────────
 
 /// Number of IPC slots — must match `engine::MAX_INSTANCES` (asserted there).
-pub const IPC_SLOTS: usize = 2;
+pub const IPC_SLOTS: usize = 8;
 
 /// Max i32 arguments per request (mirrors `task::MAX_TASK_ARGS`).
 pub const MAX_IPC_ARGS: usize = 8;
@@ -184,7 +184,7 @@ impl IpcState {
         // blocking would deadlock both tasks (nobody can respond, and with
         // `deadline == NO_DEADLINE` neither can a timeout).  Reject at block
         // time with -9 instead.  A blocked task never runs `ipc.call`, so
-        // this is exactly the A→B→A shape at `MAX_INSTANCES = 2`.
+        // this is exactly the A→B→A shape (any slot count ≥ 2).
         if self.would_cycle(caller, callee) {
             return self.note_error(caller, ERR_CYCLE);
         }

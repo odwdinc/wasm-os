@@ -96,7 +96,7 @@ qemu-system-x86_64 \
     -machine accel=$ACCEL,type=q35 \
     -drive format=raw,file="$IMG" \
     $FS_DEVICE \
-    -m 512M \
+    -m 1G \
     -netdev user,id=net0,hostfwd=tcp::8080-:8080 \
     -device virtio-net-pci,netdev=net0 \
     $SERIAL_ARGS \
