@@ -367,10 +367,20 @@ pub fn print_jit_reject_stats() {
 
 // ── Control-flow compilation structures ──────────────────────────────────────
 
-const MAX_JIT_CTRL: usize = 64;
-const MAX_PATCHES: usize  = 48; // forward-branch patch sites per block
+// Control-flow capacity.  Both were sized for hand-written wasm and are far
+// too small for LLVM-compiled Rust: rustc lowers a large `match` into a chain
+// of nested `block`s (one per arm) and a jump-table `br_table`.  Measured on
+// `gb.wasm` (rgy): `Cpu::decode` nests **495** blocks and its `br_table`s carry
+// up to **257** labels, which put 371 forward-branch patches on a single block.
+// With the old 64/48 limits those functions were rejected, left an empty
+// `JIT_FN_TABLE` slot, and every direct call into them silently returned 0 —
+// the emulator then diverged and trapped.
+const MAX_JIT_CTRL: usize = 512;
+const MAX_PATCHES: usize  = 512; // forward-branch patch sites per block
+/// Largest `br_table` (entries + default) the JIT will compile.
+const MAX_BR_TABLE: usize = 512;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum JitBlockKind { Block, Loop, If }
 
 #[derive(Clone, Copy)]
@@ -392,6 +402,20 @@ const BLANK_CTRL: JitCtrl = JitCtrl {
     loop_start: 0, else_patch: 0, has_else_patch: false,
     patches: [0usize; MAX_PATCHES], patch_count: 0,
 };
+
+/// Control-frame stack, in BSS rather than on the compile stack.
+///
+/// `JitCtrl` is ~4 KiB at `MAX_PATCHES = 512`, and a body can nest
+/// `MAX_JIT_CTRL` frames deep (LLVM emits one `block` per `match` arm — 495 in
+/// rgy's `Cpu::decode`), so an on-stack array would be a ~2 MiB frame.  That is
+/// the entire 2 MiB task-fiber budget DE Sprint 0 had to raise after a
+/// stack-clash underflow (`docs/de_work.md` Bug 2/3).  Compilation runs once
+/// per function at spawn, single-threaded and non-reentrant, so BSS is safe —
+/// and being all-zero it costs nothing in the image.
+///
+/// Every field is written by `ctrl_push!` before it is read, so the array does
+/// not need re-zeroing between functions.
+static mut JIT_CTRL: [JitCtrl; MAX_JIT_CTRL] = [BLANK_CTRL; MAX_JIT_CTRL];
 
 // ── Call-target info (passed from compile_jit) ────────────────────────────────
 
@@ -440,6 +464,12 @@ fn jit_null_slot_dbg_addr() -> u64 {
     jit_null_slot_dbg as *const () as usize as u64
 }
 
+/// Address of the engine's trap stub, called from JIT'd code for wasm
+/// `unreachable` (see `OP_UNREACHABLE` and `engine::jit_trap_unreachable`).
+fn jit_trap_unreachable_addr() -> u64 {
+    crate::wasm::engine::jit_trap_unreachable as *const () as usize as u64
+}
+
 /// Diagnostic: a direct JIT call resolved `JIT_FN_TABLE[callee_idx]` to NULL,
 /// so the callee was skipped and 0 was returned in its place.  This is
 /// indistinguishable from a callee that legitimately returns 0, so report it
@@ -454,6 +484,11 @@ pub extern "C" fn jit_null_slot_dbg(callee_idx: u64) {
 
 /// Count of direct JIT calls that hit an empty `JIT_FN_TABLE` slot.
 pub static mut JIT_NULL_SLOT_COUNT: u64 = 0;
+
+/// Diagnostic: opcode byte and body offset of the last instruction
+/// `jit_compile_body` decoded, so a `false` return can be localised.
+pub static mut JIT_LAST_OP: u32 = 0;
+pub static mut JIT_LAST_IP: usize = 0;
 
 /// When this holds a function's absolute index, the JIT emits entry/exit
 /// tracing for that function alone.  `u32::MAX` disables tracing.
@@ -880,8 +915,9 @@ pub fn jit_compile_body(
 
     // Entry trace (opt-in via JIT_TRACE_FN).  RSP is 16-byte aligned here: the
     // prologue is 6 pushes (48) + `sub rsp, 8` = 56, turning the SysV entry
-    // value of ≡8 (mod 16) into ≡0, and the 512-byte control-frame reservation
-    // above keeps it ≡0 — so the `call` below is correctly aligned.
+    // value of ≡8 (mod 16) into ≡0, and the control-frame reservation above
+    // (`MAX_JIT_CTRL * 8` bytes, a multiple of 16) keeps it ≡0 — so the `call`
+    // below is correctly aligned.
     if unsafe { JIT_TRACE_FN } == func_abs_idx as u32 {
         buf.emit_mov_ri64(Reg::Rdi, func_abs_idx as u64);
         buf.emit_mov_rr(Reg::Rsi, Reg::Rsp);
@@ -905,12 +941,19 @@ pub fn jit_compile_body(
     }
 
     // ── Control-flow stack ────────────────────────────────────────────────────
-    let mut ctrl:       [JitCtrl; MAX_JIT_CTRL] = [BLANK_CTRL; MAX_JIT_CTRL];
+    let ctrl: &mut [JitCtrl; MAX_JIT_CTRL] =
+        unsafe { &mut *core::ptr::addr_of_mut!(JIT_CTRL) };
     let mut ctrl_depth: usize = 0;
 
     macro_rules! ctrl_push {
         ($frame:expr) => {{
-            if ctrl_depth >= MAX_JIT_CTRL { return false; }
+            if ctrl_depth >= MAX_JIT_CTRL {
+                crate::println!(
+                    "[jit] REJECT ctrl_depth={} >= {} (fn abs={})",
+                    ctrl_depth, MAX_JIT_CTRL, func_abs_idx
+                );
+                return false;
+            }
             // Record this frame's entry RSP so a branch to it can restore the
             // WASM operand stack.  Slot: [r12 - 8*(idx+1)].
             buf.emit_save_rsp_r12(-(((ctrl_depth as i32) + 1) * 8));
@@ -992,17 +1035,34 @@ pub fn jit_compile_body(
         let op = body[ip];
         ip += 1;
 
+        // Diagnostic: where compilation gave up.  `jit_compile_body` has many
+        // silent `return false` paths; the caller prints these so a rejection
+        // localises to an opcode instead of just "compile_failed".
+        unsafe { JIT_LAST_OP = op as u32; JIT_LAST_IP = ip - 1; }
+
         match op {
 
             // ── Control flow ──────────────────────────────────────────────────
 
             opcode::OP_NOP => {}
             opcode::OP_UNREACHABLE => {
-                // Emit trap (early return) but continue parsing — do NOT stop here.
-                // Code after unreachable is dead but we still need to process remaining
-                // opcodes (especially OP_END) so pending jz/jmp placeholders from
-                // enclosing if/block frames get patched correctly.
-                emit_early_return!(buf);
+                // Trap, exactly as the interpreter does
+                // (`return Err(InterpError::Unreachable)`).  This arm used to
+                // emit a plain early return with 0, so execution continued past
+                // the trap: a userland `panic()` — whose handler ends in
+                // `unreachable` — returned from the handler instead of ending
+                // the task, and the caller ran on in a corrupted state.  Call
+                // the engine's trap stub instead; it never returns.
+                //
+                // Parsing still continues past the opcode: code after
+                // `unreachable` is dead, but pending jz/jmp placeholders from
+                // enclosing if/block frames must still be patched at their
+                // `OP_END`.
+                buf.emit_mov_rr(Reg::Rbx, Reg::Rsp); // save WASM stack ptr
+                buf.emit_and_rsp_align16();
+                buf.emit_mov_ri64(Reg::Rax, jit_trap_unreachable_addr());
+                buf.emit_call_r(Reg::Rax);
+                buf.emit_mov_rr(Reg::Rsp, Reg::Rbx); // dead; keeps the trampoline shape
             }
 
             opcode::OP_BLOCK => {
@@ -1085,7 +1145,7 @@ pub fn jit_compile_body(
             opcode::OP_BR => {
                 let Some((n, sz)) = read_u32_leb128(&body[ip..]) else { return false; };
                 ip += sz;
-                if !emit_br(buf, &mut ctrl, ctrl_depth, n as usize) { return false; }
+                if !emit_br(buf, &mut *ctrl, ctrl_depth, n as usize) { return false; }
             }
 
             opcode::OP_BR_IF => {
@@ -1094,16 +1154,22 @@ pub fn jit_compile_body(
                 // Pop condition (a WASM i32) — 32-bit `test`, see `emit_test32`.
                 buf.emit_pop(Reg::Rax);
                 emit_test32(buf, Reg::Rax);
-                if !emit_br_if(buf, &mut ctrl, ctrl_depth, n as usize) { return false; }
+                if !emit_br_if(buf, &mut *ctrl, ctrl_depth, n as usize) { return false; }
             }
 
             opcode::OP_BR_TABLE => {
                 let Some((count, sz)) = read_u32_leb128(&body[ip..]) else { return false; };
                 ip += sz;
                 // Collect all target labels (count entries + 1 default).
-                let mut targets_arr = [0u32; 32];
+                let mut targets_arr = [0u32; MAX_BR_TABLE];
                 let n_entries = count as usize + 1; // +1 for default
-                if n_entries > 32 { return false; }
+                if n_entries > MAX_BR_TABLE {
+                    crate::println!(
+                        "[jit] REJECT br_table entries={} > {} (fn abs={})",
+                        n_entries, MAX_BR_TABLE, func_abs_idx
+                    );
+                    return false;
+                }
                 for i in 0..n_entries {
                     let Some((t, tsz)) = read_u32_leb128(&body[ip..]) else { return false; };
                     ip += tsz;
@@ -1131,7 +1197,7 @@ pub fn jit_compile_body(
                     // je .target_i
                     buf.emit_u8(0x0F); buf.emit_u8(0x84); // JE rel32
                     let patch_pos = buf.pos(); buf.emit_u32(0);
-                    if !emit_br_to_frame_and_patch(buf, &mut ctrl, ctrl_depth, target_depth, patch_pos) {
+                    if !emit_br_to_frame_and_patch(buf, &mut *ctrl, ctrl_depth, target_depth, patch_pos) {
                         return false;
                     }
                 }
@@ -2395,7 +2461,13 @@ fn emit_br(buf: &mut CodeBuf, ctrl: &mut [JitCtrl; MAX_JIT_CTRL], ctrl_depth: us
             buf.emit_u8(0xE9); // JMP rel32
             let pp = buf.pos();
             buf.emit_u32(0);
-            if ctrl[idx].patch_count >= MAX_PATCHES { return false; }
+            if ctrl[idx].patch_count >= MAX_PATCHES {
+                crate::println!(
+                    "[jit] REJECT patch_count={} >= {} on a {:?} block",
+                    ctrl[idx].patch_count, MAX_PATCHES, ctrl[idx].kind
+                );
+                return false;
+            }
             ctrl[idx].patches[ctrl[idx].patch_count] = pp;
             ctrl[idx].patch_count += 1;
         }
@@ -2431,7 +2503,13 @@ fn emit_br_if(buf: &mut CodeBuf, ctrl: &mut [JitCtrl; MAX_JIT_CTRL], ctrl_depth:
             buf.emit_u8(0xE9); // JMP rel32
             let pp = buf.pos();
             buf.emit_u32(0);
-            if ctrl[idx].patch_count >= MAX_PATCHES { return false; }
+            if ctrl[idx].patch_count >= MAX_PATCHES {
+                crate::println!(
+                    "[jit] REJECT patch_count={} >= {} on a {:?} block",
+                    ctrl[idx].patch_count, MAX_PATCHES, ctrl[idx].kind
+                );
+                return false;
+            }
             ctrl[idx].patches[ctrl[idx].patch_count] = pp;
             ctrl[idx].patch_count += 1;
         }
@@ -2491,7 +2569,13 @@ fn emit_br_to_frame_and_patch(
             buf.emit_u8(0xE9); // JMP rel32 → block end
             let pp = buf.pos();
             buf.emit_u32(0);
-            if ctrl[idx].patch_count >= MAX_PATCHES { return false; }
+            if ctrl[idx].patch_count >= MAX_PATCHES {
+                crate::println!(
+                    "[jit] REJECT patch_count={} >= {} on a {:?} block",
+                    ctrl[idx].patch_count, MAX_PATCHES, ctrl[idx].kind
+                );
+                return false;
+            }
             ctrl[idx].patches[ctrl[idx].patch_count] = pp;
             ctrl[idx].patch_count += 1;
 

@@ -656,7 +656,33 @@ fn host_yield(_vstack: &mut [i64], _vsp: &mut usize, _mem: &mut [u8]) -> Result<
     Ok(())
 }
 
-/// `sleep_ms(ms: i32)` — yield for at least `ms` milliseconds.
+/// Trap entry called from JIT'd code when the wasm body executes an opcode the
+/// interpreter would trap on.  Mirrors the interpreter's
+/// `Err(InterpError::Unreachable)`: mark the fiber failed and switch back to
+/// the engine, so `task_step`'s `Err(_)` branch destroys the task and the
+/// shell reports the error.
+///
+/// The JIT used to emit a plain `return 0` for `unreachable`, which let
+/// execution continue past the trap: a userland `panic()` — whose handler ends
+/// in `unreachable` — returned from the handler instead of ending the task, so
+/// the caller ran on in a corrupted state (`gb-wasm` re-panicked in a loop
+/// until the guest halted).  See `OP_UNREACHABLE` in `jit/compile.rs`.
+///
+/// Never returns: the switch back to the engine ends this fiber.
+#[no_mangle]
+pub extern "C" fn jit_trap_unreachable() -> ! {
+    unsafe {
+        FIBER_DONE = true;
+        FIBER_OK   = false;
+        FIBER_ERR  = InterpError::Unreachable;
+        task_context_switch(&raw mut TASK_RSP[CURRENT_TASK_SLOT], ENGINE_RSP);
+    }
+    // The switch above does not return to this fiber.  If it ever did, halting
+    // is safer than resuming a task that just trapped.
+    loop {
+        core::hint::spin_loop();
+    }
+}
 fn host_sleep_ms(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
     if *vsp < 1 { return Err(InterpError::StackUnderflow); }
     let ms = vstack[*vsp - 1] as i32;

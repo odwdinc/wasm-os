@@ -749,7 +749,21 @@ impl<'a> Interpreter<'a> {
                         self.type_count,
                         &mut buf,
                     );
-                    if !ok { continue; }
+                    if !ok {
+                        // Diagnostic: `jit_compile_body` records the last opcode
+                        // it decoded, so a rejection names the construct rather
+                        // than just saying "compile_failed".
+                        unsafe {
+                            crate::println!(
+                                "[jit] fn abs={} REJECTED at ip={} op=0x{:02X} (body_len={})",
+                                abs_idx,
+                                crate::jit::compile::JIT_LAST_IP,
+                                crate::jit::compile::JIT_LAST_OP,
+                                body.len(),
+                            );
+                        }
+                        continue;
+                    }
 
                     let code_size = buf.len();
                     if code_size == 0 { continue; }
