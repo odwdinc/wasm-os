@@ -2473,6 +2473,13 @@ impl PoolSlot {
 const BLANK_SLOT: PoolSlot = PoolSlot::blank();
 static mut POOL: [PoolSlot; MAX_INSTANCES] = [BLANK_SLOT; MAX_INSTANCES];
 
+// Sprint 3 (E1 finding 1.13): `spawn` routes its module parse and interpreter
+// construction into a per-slot bounded arena (`memory/allocator.rs`, the
+// TASK_ARENA section) and resets it on task death, so a spawn-heavy session
+// stops walking the global heap forward monotonically.  The owner window is
+// held open by an `ArenaOwnerGuard`, whose Drop clears it on every spawn exit
+// path; nothing in the engine needs to remember watermarks any more.
+
 /// Instantiate a WASM module into the first free pool slot.
 ///
 /// Returns the pool slot index (the *handle*) on success.  The handle is
@@ -2495,6 +2502,16 @@ pub fn spawn(name: &str, bytes: &'static [u8]) -> Result<usize, RunError> {
     let slot = unsafe {
         (*core::ptr::addr_of!(POOL)).iter().position(|s| !s.active).ok_or(RunError::PoolFull)?
     };
+
+    // Sprint 3 (E1 finding 1.13): route this spawn's allocations — the module
+    // parse, the interpreter and its Vecs — into the slot's bounded arena, so
+    // `destroy` can reclaim the whole span when the task dies.  The guard
+    // clears the owner on *every* exit path below (including the `?`s and the
+    // early returns), so a failed spawn can never leave the arena pointing at
+    // a slot that never existed.  Reset first so a reused slot starts clean
+    // even if a previous spawn failed part-way through.
+    crate::memory::allocator::arena_reset(slot);
+    let _arena_guard = crate::memory::allocator::ArenaOwnerGuard::new(slot);
 
     let module = load(bytes).map_err(RunError::Load)?;
 
@@ -2628,6 +2645,12 @@ pub fn destroy(handle: usize) {
         JIT_CTX[handle] = None;
         s.inst.assume_init_drop();
         s.active = false;
+        // Sprint 3 (E1 finding 1.13): reclaim the slot's spawn-time arena.
+        // The instance is dropped first so nothing live can reference arena
+        // memory afterwards; every byte the task's spawn handed out lives in
+        // that arena (overflowed allocations stay on the global heap and are
+        // not reclaimed — partial reclaim, never a wrong address).
+        crate::memory::allocator::arena_reset(handle);
         SLOT_MEM[handle].fill(0);
         // A killed task may have been frozen mid-flight by the watchdog;
         // drop any stale preempt state for the slot.
