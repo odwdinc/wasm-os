@@ -414,9 +414,10 @@ fn zoom_press_raises_damages_and_close_clears_grab() {
     s.dirty.clear();
     s.press(410, 110); // win1's zoom box (win2 doesn't cover it)
     assert_eq!(s.windows[0].unwrap().z, 3); // raised above win2
-    // Raise damaged the old rect; the toggle added old + maximized rects.
+    // Focus damage (DE Sprint 2) came first, then raise's old rect; the
+    // toggle added old + maximized rects.
     assert_eq!(s.dirty.get(0), Some(Rect::new(100, 100, 320, 200)));
-    assert_eq!(s.dirty.get(2), Some(Rect::new(0, MENUBAR_H, 1280, 696)));
+    assert_eq!(s.dirty.get(3), Some(Rect::new(0, MENUBAR_H, 1280, 696)));
     s.press(1270, 34); // restore — win1 is back at (100, 100, 320, 200)
     // Arm a resize grab, then close the window through its close box.
     s.press(416, 150); // win1 right strip (above win2) → resize armed
@@ -842,4 +843,204 @@ fn fmt_u32_formats_decimals() {
     let mut b = [0u8; 12];
     let n = fmt_u32(&mut b, 4294967295);
     assert_eq!(&b[..n], b"4294967295");
+}
+
+// ── DE epic (Sprint 2): console scrollback, focus, exit banners ────────────────
+
+#[test]
+fn scrollback_splits_lines_on_newline() {
+    let mut c = ConsoleView::new();
+    c.push_bytes(b"ab\ncd\n");
+    assert_eq!(c.count, 2);
+    assert_eq!(c.line_at(0).unwrap().text(), b"ab");
+    assert_eq!(c.line_at(1).unwrap().text(), b"cd");
+    assert_eq!(c.partial_len, 0);
+    // CR is ignored (CRLF terminals).
+    let mut c = ConsoleView::new();
+    c.push_bytes(b"x\r\ny\r\n");
+    assert_eq!(c.count, 2);
+    assert_eq!(c.line_at(1).unwrap().text(), b"y");
+}
+
+#[test]
+fn scrollback_partial_line_flushes() {
+    let mut c = ConsoleView::new();
+    c.push_bytes(b"abc");
+    assert_eq!(c.count, 0); // no newline yet — held as the partial line
+    assert_eq!(&c.partial[..c.partial_len as usize], b"abc");
+    c.flush();
+    assert_eq!(c.count, 1);
+    assert_eq!(c.line_at(0).unwrap().text(), b"abc");
+    assert_eq!(c.partial_len, 0);
+}
+
+#[test]
+fn scrollback_ring_wraps_dropping_oldest() {
+    let mut c = ConsoleView::new();
+    for i in 0..(MAX_LINES as u32 + 5) {
+        let mut b = [0u8; 12];
+        let n = fmt_u32(&mut b, i);
+        b[n] = b'\n';
+        c.push_bytes(&b[..n + 1]);
+    }
+    assert_eq!(c.count, MAX_LINES as u32); // capped — oldest five dropped
+    let mut b = [0u8; 12];
+    let n = fmt_u32(&mut b, 5);
+    assert_eq!(c.line_at(0).unwrap().text(), &b[..n]);
+    let n = fmt_u32(&mut b, MAX_LINES as u32 + 4);
+    assert_eq!(c.line_at(MAX_LINES as u32 - 1).unwrap().text(), &b[..n]);
+}
+
+#[test]
+fn scrollback_truncates_overlong_lines() {
+    let mut c = ConsoleView::new();
+    let long = [b'z'; LINE_MAX + 40];
+    c.push_bytes(&long);
+    c.push_bytes(b"\n");
+    assert_eq!(c.count, 1);
+    assert_eq!(c.line_at(0).unwrap().len, LINE_MAX as u8);
+}
+
+#[test]
+fn mark_exited_appends_banner_once_and_flushes() {
+    let mut c = ConsoleView::new();
+    c.push_bytes(b"out\npar");
+    c.mark_exited(0);
+    assert!(c.exited);
+    assert_eq!(c.count, 3); // "out", "par" (flushed), banner
+    assert_eq!(c.line_at(2).unwrap().text(), b"process exited (code 0)");
+    c.mark_exited(0); // idempotent — no second banner
+    assert_eq!(c.count, 3);
+}
+
+#[test]
+fn exit_banner_formats_the_code() {
+    let mut b = [0u8; LINE_MAX];
+    let n = format_exit_banner(&mut b, 0);
+    assert_eq!(&b[..n], b"process exited (code 0)");
+    let n = format_exit_banner(&mut b, 1);
+    assert_eq!(&b[..n], b"process exited (code 1)");
+    let n = format_exit_banner(&mut b, 127);
+    assert_eq!(&b[..n], b"process exited (code 127)");
+    // Negative codes (traps surfacing a status) keep the sign.
+    let n = format_exit_banner(&mut b, -9);
+    assert_eq!(&b[..n], b"process exited (code -9)");
+    let n = format_exit_banner(&mut b, i32::MIN);
+    assert_eq!(&b[..n], b"process exited (code -2147483648)");
+    // No recorded code — the bare banner.
+    let n = format_exit_banner(&mut b, NO_EXIT_CODE);
+    assert_eq!(&b[..n], b"process exited");
+}
+
+#[test]
+fn scroll_clamps_at_both_ends() {
+    let mut c = ConsoleView::new();
+    c.scroll_up(); // empty → no-op
+    assert_eq!(c.scroll, 0);
+    c.push_bytes(b"a\nb\nc\n");
+    c.scroll_up();
+    c.scroll_up();
+    c.scroll_up(); // clamped at count - 1
+    assert_eq!(c.scroll, 2);
+    c.scroll_down();
+    c.scroll_down();
+    c.scroll_down(); // clamped at 0 (live)
+    assert_eq!(c.scroll, 0);
+}
+
+#[test]
+fn line_at_orders_oldest_first() {
+    let mut c = ConsoleView::new();
+    c.push_bytes(b"a\nb\nc\n");
+    assert_eq!(c.line_at(0).unwrap().text(), b"a");
+    assert_eq!(c.line_at(2).unwrap().text(), b"c");
+    assert!(c.line_at(3).is_none());
+}
+
+#[test]
+fn scroll_buttons_only_hit_bound_windows() {
+    let mut s = WmState::new(1280, 720);
+    s.add_icon(b"app");
+    s.complete_spawn(0, 3); // bound window at (420, 40), 320×200
+    let win = s.windows.iter().flatten().next().unwrap();
+    // Bound: the bottom-right buttons win over the resize corner.
+    assert_eq!(win.hit(718, 232), Some(HitRegion::ScrollUp));
+    assert_eq!(win.hit(732, 232), Some(HitRegion::ScrollDown));
+    // Unbound window at the same geometry keeps the corner for resizing.
+    let mut unbound = *win; // Window is Copy
+    unbound.task = None;
+    assert_eq!(unbound.hit(718, 232), Some(HitRegion::Resize));
+    assert_eq!(unbound.hit(732, 232), Some(HitRegion::Resize));
+    // The strip sits below the text area, inside the window.
+    let ta = win.console_text_area();
+    assert_eq!(ta.bottom(), win.bottom() - SCROLL_STRIP_H);
+    assert!(win.scroll_down_btn().right() <= win.right());
+    assert!(win.scroll_up_btn().x >= ta.x);
+}
+
+#[test]
+fn press_scroll_button_scrolls_the_console() {
+    let mut s = WmState::new(1280, 720);
+    s.add_icon(b"app");
+    s.complete_spawn(0, 3);
+    s.console[0].push_bytes(b"one\ntwo\n");
+    s.press(718, 232); // up button
+    assert_eq!(s.console[0].scroll, 1);
+    s.press(732, 232); // down button
+    assert_eq!(s.console[0].scroll, 0);
+}
+
+#[test]
+fn focus_follows_presses_and_close() {
+    let mut s = WmState::new(1280, 720);
+    s.add_icon(b"app");
+    s.complete_spawn(0, 3);
+    assert_eq!(s.focus_idx, 0); // spawn focuses the new window
+    // Pressing the desktop drops focus (keyboard goes back to the shell).
+    s.press(5, 400);
+    assert_eq!(s.focus_idx, FOCUS_NONE);
+    // Pressing the window refocuses it.
+    s.press(500, 100);
+    assert_eq!(s.focus_idx, 0);
+    // Closing the focused window drops focus.
+    s.close(0);
+    assert_eq!(s.focus_idx, FOCUS_NONE);
+}
+
+#[test]
+fn note_task_gone_marks_only_bound_windows() {
+    let mut s = WmState::new(1280, 720);
+    s.add_icon(b"a");
+    s.add_icon(b"b");
+    s.complete_spawn(0, 5); // window 0 → task 5
+    s.complete_spawn(1, 6); // window 1 → task 6
+    s.note_task_gone(5, 0);
+    assert!(s.console[0].exited);
+    assert!(!s.console[1].exited);
+    assert_eq!(
+        s.console[0].line_at(0).map_or(false, |l| l.text() == b"process exited (code 0)"),
+        true
+    );
+    s.note_task_gone(5, 0); // idempotent
+    assert_eq!(s.console[0].count, 1); // just the banner
+    // A task the kernel recorded no code for still gets the bare banner.
+    s.note_task_gone(6, NO_EXIT_CODE);
+    assert!(s.console[1].exited);
+    assert_eq!(
+        s.console[1].line_at(0).map_or(false, |l| l.text() == b"process exited"),
+        true
+    );
+}
+
+#[test]
+fn console_reset_on_window_reuse() {
+    let mut s = WmState::new(1280, 720);
+    s.add_icon(b"a");
+    s.complete_spawn(0, 5);
+    s.console[0].push_bytes(b"old output\n");
+    s.close(0);
+    // Slot reuse: the new window starts with an empty scrollback.
+    s.complete_spawn(0, 6);
+    assert_eq!(s.console[0].count, 0);
+    assert!(!s.console[0].exited);
 }

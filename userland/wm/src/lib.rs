@@ -19,7 +19,7 @@ mod draw;
 
 use wm_core::{
     Cursor, Layout, MAX_WINDOWS, MENUBAR_H, MENU_NONE, NO_DRAG, Rect, WmState, BTN_LEFT,
-    CURSOR_SCALE, EDGE_RIGHT,
+    CURSOR_SCALE, EDGE_RIGHT, FOCUS_NONE,
 };
 use wm_core::{dropdown_rect, menu_items};
 // DE epic (Sprint 1) — desktop icons + launch/kill.
@@ -42,6 +42,11 @@ extern "C" {
     fn fs_list(dst: i32, cap: i32) -> i32;
     fn task_spawn(name_ptr: i32, name_len: i32, args_ptr: i32, argc: i32, flags: i32) -> i32;
     fn task_kill(handle: i32) -> i32;
+    // DE epic (Sprint 2): console windows + keyboard focus routing.
+    fn task_list(dst: i32, cap: i32) -> i32;
+    fn console_read(handle: i32, dst: i32, cap: i32, clear: i32) -> i32;
+    fn task_exit_code(handle: i32) -> i32;
+    fn input_focus(handle: i32) -> i32;
 }
 
 // ── Colors & layout ────────────────────────────────────────────────────────────
@@ -404,12 +409,16 @@ fn restore_rect(r: Rect, w: i32, h: i32, s: &WmState) {
 
 /// Repaint every window back-to-front (z-order).  Idempotent outside the
 /// damaged region, so calling it wholesale after a damage redraw is safe.
+/// Task-bound windows render their console scrollback (DE epic, Sprint 2);
+/// the focused window's title bar is shaded.
 fn paint_windows(s: &WmState) {
     let order = s.paint_order();
     for i in order {
         if i != usize::MAX {
             if let Some(win) = s.windows[i] {
-                draw::draw_window(&win);
+                let con = if win.task.is_some() { Some(&s.console[i]) } else { None };
+                let focused = s.focus_idx == i as u32;
+                draw::draw_window(&win, con, focused);
             }
         }
     }
@@ -462,6 +471,97 @@ fn discover_icons(s: &mut WmState) {
             continue;
         }
         s.add_icon(base);
+    }
+}
+
+// ── DE epic (Sprint 2): console drain, exit scan, focus routing ────────────────
+
+/// Drain each bound task's console capture ring into its window's scrollback.
+/// Up to 4 × 512 bytes per frame (demo output is well under that); windows
+/// whose task has exited are skipped — their view is frozen at the exit
+/// banner.  New bytes damage the window's text area once per frame.
+fn drain_consoles(s: &mut WmState) {
+    const CAP: i32 = 512;
+    let mut buf = [0u8; 512];
+    for i in 0..MAX_WINDOWS {
+        let handle = match s.windows[i].and_then(|w| w.task) {
+            Some(h) => h,
+            None => continue,
+        };
+        if s.console[i].exited {
+            continue; // frozen at the exit banner
+        }
+        let mut got = false;
+        for _ in 0..4 {
+            let n = unsafe { console_read(handle as i32, buf.as_mut_ptr() as i32, CAP, 0) };
+            if n <= 0 {
+                break;
+            }
+            s.console[i].push_bytes(&buf[..n as usize]);
+            got = true;
+        }
+        if got {
+            if let Some(win) = s.windows[i] {
+                s.dirty.add(win.console_text_area());
+            }
+        }
+    }
+}
+
+/// Scan `task_list` (48-byte records: handle u32, name[32], state, uptime,
+/// flags) for bound handles that dropped out — dead tasks leave the list —
+/// and stamp their exit banner.  Runs *after* [`drain_consoles`], so the last
+/// ring bytes land before the banner.
+fn scan_exits(s: &mut WmState) {
+    const REC: usize = 48;
+    const MAX: usize = MAX_WINDOWS + 2;
+    let mut buf = [0u8; MAX * REC];
+    let n = unsafe { task_list(buf.as_mut_ptr() as i32, MAX as i32) };
+    if n <= 0 {
+        return;
+    }
+    let n = (n as usize).min(MAX);
+    for i in 0..MAX_WINDOWS {
+        let handle = match s.windows[i].and_then(|w| w.task) {
+            Some(h) => h,
+            None => continue,
+        };
+        let mut alive = false;
+        for j in 0..n {
+            let rec = &buf[j * REC..(j + 1) * REC];
+            let h = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]);
+            if h == handle {
+                alive = true;
+                break;
+            }
+        }
+        if !alive {
+            // The exit code survives task death (the kernel clears it only when
+            // `spawn` reuses the slot), so it is still readable here — and a
+            // slot that was already reused reports `NO_EXIT_CODE`.
+            let code = unsafe { task_exit_code(handle as i32) };
+            s.note_task_gone(handle, code);
+        }
+    }
+}
+
+/// Mirror the focused window's task onto the kernel's keyboard router: keys go
+/// to the focused app's input queue; with no focus — or an unbound window — the
+/// shell keeps them (`input_focus(-1)`).  Only fires when focus changes.
+fn sync_focus(s: &WmState) {
+    static mut LAST_ROUTED: i32 = -2; // impossible handle → forces the first sync
+    let handle = if (s.focus_idx as usize) < MAX_WINDOWS {
+        s.windows[s.focus_idx as usize]
+            .and_then(|w| w.task)
+            .map_or(-1, |h| h as i32)
+    } else {
+        -1
+    };
+    unsafe {
+        if handle != LAST_ROUTED {
+            input_focus(handle);
+            LAST_ROUTED = handle;
+        }
     }
 }
 
@@ -735,6 +835,11 @@ fn selftest(w: i32, h: i32) {
 
     // Golden pixels after a full repaint.  Final geometry: win1 at
     // (100, 80, 96, 220) — right 196, bottom 300.
+    //
+    // DE epic (Sprint 2) shades a *focused* window's title bar grey, and the
+    // scripted presses above leave win1 focused, so the unfocused (WM-epic)
+    // bar is asserted first and the focused bar gets its own check after.
+    s.focus_window(FOCUS_NONE);
     paint_all(&mut s);
     unsafe {
         check(fb_pixel(5, 12) == MENUBAR_BG as i32, b"menubar pixel");
@@ -744,6 +849,14 @@ fn selftest(w: i32, h: i32) {
         check(fb_pixel(170, 250) == draw::WIN_BG as i32, b"content pixel");
         check(fb_pixel(250, 250) == DESKTOP_GRAY as i32, b"uncovered pixel");
         check(fb_pixel(150, 500) == DESKTOP_GRAY as i32, b"below-window pixel");
+    }
+    // Focused: the title bar — and the close/zoom box centres, which follow
+    // the bar colour — go grey.  The content area is unchanged.
+    s.focus_window(0);
+    paint_all(&mut s);
+    unsafe {
+        check(fb_pixel(110, 90) == draw::FOCUS_BAR as i32, b"focused title bar pixel");
+        check(fb_pixel(170, 250) == draw::WIN_BG as i32, b"focused content pixel");
 
         if FAIL_LEN == 0 {
             print(b"SELFTEST PASS\n".as_ptr() as i32, 14);
@@ -811,6 +924,59 @@ fn de_selftest(w: i32, h: i32) {
     check(s.pending_kill == 3, b"kill intent recorded");
     check(s.window_count() == 0, b"window closed");
     check(s.take_kill() == Some(3), b"kill intent taken");
+
+    // ── Sprint 2: console window — scrollback, cursor, exit banner ──────────
+    // (fake handle 4; the host half is console_read / task_list)
+    s.complete_spawn(1, 4); // fib window
+    let cidx = s.windows.iter().position(|win| win.is_some()).unwrap();
+    check(s.focus_idx == cidx as u32, b"spawn focuses window");
+    let win = s.windows[cidx].unwrap();
+    let ta = win.console_text_area();
+    s.console[cidx].push_bytes(b"fib(10) = 55\nfib(11) = 89\n");
+    s.console[cidx].push_bytes(b"par"); // in-progress line
+    check(s.console[cidx].count == 2, b"two complete lines");
+    check(
+        s.console[cidx].line_at(0).map_or(false, |l| l.text() == b"fib(10) = 55"),
+        b"scrollback line 0",
+    );
+    paint_all(&mut s);
+    unsafe {
+        // Black terminal background left of the text.
+        check(fb_pixel(ta.x + 1, ta.y + 1) == draw::CON_BG as i32, b"console bg");
+        // 'f' row 0 = 0x1C (0b00011100) inks glyph cols 3–5 under the kernel's
+        // `row_bits >> (7 - col)` mapping.  Text starts at ta.x + 4, so col 3 is
+        // ta.x + 7 and col 2 (ta.x + 6) stays background.
+        check(fb_pixel(ta.x + 7, ta.y) == draw::CON_FG as i32, b"line ink");
+        check(fb_pixel(ta.x + 6, ta.y) == draw::CON_BG as i32, b"line gap pixel");
+        // Block cursor after "par" (3 chars from ta.x+4 → ta.x+28).
+        check(fb_pixel(ta.x + 30, ta.y + 18) == draw::CON_FG as i32, b"cursor block");
+        // Scroll-button strip fill (corner, clear of the glyph).
+        let ub = win.scroll_up_btn();
+        check(fb_pixel(ub.x, ub.y) == draw::BTN_BG as i32, b"scroll button fill");
+    }
+
+    // Task exit: the banner carries the recorded exit code, is rendered
+    // inverted, and the cursor disappears.
+    s.note_task_gone(4, 0);
+    check(s.console[cidx].exited, b"exit marked");
+    check(
+        s.console[cidx].line_at(3).map_or(false, |l| l.text() == b"process exited (code 0)"),
+        b"exit banner line",
+    );
+    paint_all(&mut s);
+    unsafe {
+        // Banner row (j=3, top-aligned): col 7 of every glyph is never inked,
+        // so the banner's white bg shows through at (ta.x+4+7, ta.y+24+3).
+        check(fb_pixel(ta.x + 11, ta.y + 27) == draw::WIN_BG as i32, b"banner bg");
+        // Cursor block gone — the same pixel is now plain terminal black.
+        check(fb_pixel(ta.x + 30, ta.y + 18) == draw::CON_BG as i32, b"cursor gone");
+    }
+
+    // Closing the console window still records the kill intent (Sprint 1 path).
+    s.close(cidx);
+    check(s.pending_kill == 4, b"console close kills");
+    check(s.window_count() == 0, b"console window closed");
+    check(s.take_kill() == Some(4), b"console kill taken");
 
     // Failure path: a negative spawn result opens the single-button Error alert.
     s.complete_spawn(1, -2);
@@ -975,12 +1141,20 @@ pub extern "C" fn main() {
                 nbuf[..n].copy_from_slice(&name[..n]);
                 n
             };
-            let handle = unsafe { task_spawn(nbuf.as_ptr() as i32, nlen as i32, 0, 0, 0) };
+            // flags bit0 = enable console capture (Sprint 2 console windows).
+            let handle = unsafe { task_spawn(nbuf.as_ptr() as i32, nlen as i32, 0, 0, 1) };
             state.complete_spawn(icon, handle);
         }
         if let Some(handle) = state.take_kill() {
             unsafe { task_kill(handle as i32) };
         }
+
+        // DE epic (Sprint 2): drain console rings into scrollbacks, stamp exit
+        // banners for tasks that dropped out of `task_list`, and mirror focus
+        // onto the kernel's keyboard router.
+        drain_consoles(&mut state);
+        scan_exits(&mut state);
+        sync_focus(&state);
 
         if !state.dirty.is_empty() {
             // Damage redraw: restore each dirty rect's underlying desktop /

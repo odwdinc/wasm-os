@@ -181,6 +181,45 @@ struct JitCtx {
 /// Per-pool-slot snapshot of the JIT globals, taken at spawn.
 static mut JIT_CTX: [Option<JitCtx>; MAX_INSTANCES] = [None; MAX_INSTANCES];
 
+// ── DE epic: per-slot exit codes ───────────────────────────────────────────────
+//
+// A task's exit status, recorded when it ends so a launcher (the WM) can read
+// it *after* the task is gone.  Same lifetime rule as the console rings: the
+// record survives [`destroy`] and is cleared when [`spawn`] reuses the slot,
+// which is exactly when the WM's exit scan runs.
+//
+// `None` means "no code": the task trapped, was killed (`task_kill` / Ctrl+C),
+// or the slot has not run yet.  A code is recorded for the two paths that are
+// genuine exits — `env.exit(code)` (which previously discarded its argument)
+// and a normal return from the entry function.
+static mut EXIT_CODES: [Option<i32>; MAX_INSTANCES] = [None; MAX_INSTANCES];
+
+/// Record `code` as the exit status of the task at pool slot `handle`.
+/// Out-of-range handles are ignored (the caller may be mid-teardown).
+pub fn note_exit_code(handle: usize, code: i32) {
+    if handle >= MAX_INSTANCES { return; }
+    unsafe { EXIT_CODES[handle] = Some(code); }
+}
+
+/// The recorded exit code for pool slot `handle`, or `-1` when there is none
+/// (trapped, killed, or never run).  Keyed by pool handle like every other
+/// DE-epic fn, and valid after the task has died.
+pub fn exit_code(handle: usize) -> i32 {
+    if handle >= MAX_INSTANCES { return -1; }
+    unsafe { EXIT_CODES[handle].unwrap_or(-1) }
+}
+
+/// Whether a code has already been recorded for pool slot `handle`.
+///
+/// Distinguishes "the task called `env.exit(code)`, and `host_exit` recorded
+/// it" from "no code yet", which a plain `exit_code() == -1` check cannot: a
+/// task may legitimately exit with `-1`.  `task_step` uses this so a normal
+/// return does not clobber the code `env.exit` recorded.
+pub fn exit_code_set(handle: usize) -> bool {
+    if handle >= MAX_INSTANCES { return false; }
+    unsafe { EXIT_CODES[handle].is_some() }
+}
+
 /// Read back the JIT globals published for the module just compiled.
 ///
 /// SAFETY: caller must hold single-core exclusive access (spawn context).
@@ -749,9 +788,14 @@ fn host_func_call_count(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) ->
 }
 
 /// `exit(code: i32)` — terminate the module cleanly (treated as normal return).
-fn host_exit(_vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
+fn host_exit(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
     if *vsp < 1 { return Err(InterpError::StackUnderflow); }
-    *vsp -= 1; // consume the code; we don't use it
+    let code = vstack[*vsp - 1] as i32;
+    *vsp -= 1;
+    // DE epic: the caller's code is the task's exit status — record it for
+    // `env.task_exit_code` (it used to be consumed and thrown away).
+    // `CURRENT_TASK_SLOT` is this task's pool handle (set before its fiber runs).
+    note_exit_code(unsafe { CURRENT_TASK_SLOT }, code);
     Err(InterpError::Exited)
 }
 
@@ -1892,6 +1936,22 @@ fn host_task_self(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Resul
     push_result(vstack, vsp, cur as i64)
 }
 
+/// `task_exit_code(handle) → i32` — the exit status recorded for the task that
+/// occupied pool slot `handle`: the code passed to `env.exit`, or the entry
+/// function's return value (0 when it returns nothing).  Returns `-1` when
+/// there is no code — the task trapped, was killed, or the slot was reused.
+///
+/// Like [`host_console_read`], the record **survives task death** until the slot
+/// is reused, so a launcher can read the outcome after the task has dropped out
+/// of `task_list` (that is how the WM builds its "process exited (code N)"
+/// banner).  Read-only; no mailbox interaction.
+fn host_task_exit_code(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
+    if *vsp < 1 { return Err(InterpError::StackUnderflow); }
+    let handle = vstack[*vsp - 1] as usize;
+    *vsp -= 1;
+    push_result(vstack, vsp, exit_code(handle) as i64)
+}
+
 /// `input_focus(handle) → i32` — set the keyboard-routing target to pool
 /// handle `handle` (the WM sets this to the frontmost app window).  A
 /// negative handle clears focus (the shell keeps keys again).  The handle
@@ -2007,6 +2067,7 @@ pub fn init_host_fns() {
     register_host("env", "task_kill",    host_task_kill);
     register_host("env", "task_list",    host_task_list);
     register_host("env", "task_self",    host_task_self);
+    register_host("env", "task_exit_code", host_task_exit_code);
     register_host("env", "fs_list",      host_fs_list);
     register_host("env", "console_read", host_console_read);
     register_host("env", "input_focus",  host_input_focus);
@@ -2323,11 +2384,14 @@ pub fn spawn(name: &str, bytes: &'static [u8]) -> Result<usize, RunError> {
         unsafe { restore_jit_ctx(cur); }
     }
 
-    // Reset the DE-epic per-slot input queue and console ring: a reused
-    // slot starts clean (capture disabled until `task_spawn`'s flag bit
-    // re-enables it; focus for this handle was cleared by `destroy`).
+    // Reset the DE-epic per-slot input queue, console ring and exit code: a
+    // reused slot starts clean (capture disabled until `task_spawn`'s flag bit
+    // re-enables it; focus and the previous task's exit code were cleared by
+    // `destroy`).  The exit code is the one record that must be cleared *here*
+    // rather than in `destroy`, because the launcher reads it after death.
     console::reset(slot);
     input::reset_slot(slot);
+    unsafe { EXIT_CODES[slot] = None; }
 
     // Write instance into the pool slot.
     unsafe {

@@ -1,0 +1,27 @@
+[build]
+target = "wasm32-unknown-unknown"
+
+[target.wasm32-unknown-unknown]
+# Linear-memory budget for the shadow stack (rustc's default is 1 MB).
+#
+# The DE epic grew `WmState` from ~2 KB to ~34 KB — the per-window console
+# scrollbacks (`console: [ConsoleView; MAX_WINDOWS]`, 3,980 B each) are stack
+# locals in `main`, in every selftest, and in `perf`.  wasm32-unknown-unknown
+# has **no stack guard**: an overflow does not trap, it silently runs down into
+# the data segment and corrupts rodata/statics (the symptom is a selftest that
+# prints nothing and reads struct fields as zero).  Two live `WmState`s plus
+# call frames peak around 75 KB, so 64 KB was already too small.
+#
+# Headroom is ample: the kernel reserves `MAX_MEM_PAGES` (512) × 64 KiB = 32 MiB
+# per task slot in `SLOT_MEM` *statically*, independent of what a module asks
+# for, and `spawn` only validates `min_pages <= MAX_MEM_PAGES`.  A larger module
+# therefore costs no extra BSS — only a bigger validated page count.
+#
+# bulk-memory (memory.copy / memory.fill / memory.init, 0xFC sub-ops >= 8) stays
+# disabled: the kernel interpreter does not implement it, so LLVM emits plain
+# loops instead.
+rustflags = [
+    "-C", "link-arg=-z",
+    "-C", "link-arg=stack-size=1048576",
+    "-C", "target-feature=-bulk-memory",
+]

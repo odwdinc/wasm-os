@@ -301,37 +301,58 @@ httpd, ipc_cli) render their output in a terminal-style window, and typing
 into the focused console window reaches the app.
 
 **Deliverables:**
-- [ ] WM spawns console apps with `flags` bit0 (capture on); every app
+- [x] WM spawns console apps with `flags` bit0 (capture on); every app
   window gains a console view: black background, `fb_text` scale 1 (or 2
   for readability at 720p — WM decides per window size), monospace lines
-- [ ] Drain loop: each frame, `console_read(focused-or-all bound tasks)` →
+- [x] Drain loop: each frame, `console_read(focused-or-all bound tasks)` →
   append to per-window scrollback (fixed ring in WM memory, no allocator);
   repaint only the damaged text rows (dirty-rect discipline)
-- [ ] Terminal chrome: block cursor on the last line, auto-scroll when the
+- [x] Terminal chrome: block cursor on the last line, auto-scroll when the
   output passes the bottom, manual scroll via title-bar-less wheel-free
   System-1 idiom — Page Up/Down keys when the window is focused (Sprint 4
-  routing) or a small scroll button row
-- [ ] Exit handling: task death (`destroy` funnel) → window shows
+  routing) or a small scroll button row  *(shipped as the ▲/▼ scroll-button
+  row at the bottom of the console view)*
+- [x] Exit handling: task death (`destroy` funnel) → window shows
   "process exited (code N)" via the last `console_read` + task state from
-  `task_list`; window stays until closed (like a classic terminal)
-- [ ] Typed input: with focus set to the console task, `input_next()` on the
+  `task_list`; window stays until closed (like a classic terminal)  *(the
+  code comes from the new `env.task_exit_code` host fn — see `docs/de_work.md`)*
+- [x] Typed input: with focus set to the console task, `input_next()` on the
   app side… **apps poll, the WM doesn't type for them** — console apps that
   read input need a tiny convention: poll `env.input_next()` in their loop.
   For Sprint 2, verify with a new `userland/kbdtest` probe app (polls, echoes
   keys); existing apps are output-only and need no change
-- [ ] `read_char`/`read_line` inside a *task* still block on the shell
+- [x] `read_char`/`read_line` inside a *task* still block on the shell
   queues — per-task blocking keyboard input is explicitly out of scope
   (documented; the poll convention covers what the demo apps need)
-- [ ] Core unit tests: scrollback ring wrap, drain → line split, exit
+- [x] Core unit tests: scrollback ring wrap, drain → line split, exit
   banner state, focus-gated scroll keys
-- [ ] Selftest: scripted console window with canned output lines + golden
+- [x] Selftest: scripted console window with canned output lines + golden
   pixels; exit-banner scenario
 
-**Success:** Clicking `fib`'s icon opens a window that prints the fib series
-line by line; `primes`, `arith`, `greet`, `collatz`, `counter`, `hello` all
+**Success:** Clicking `fib`'s icon opens a window showing its captured output
+(`fib` prints a single `fib(n)`, never a series; the WM launches with `argc=0`
+and entry args are zero-padded, so a desktop click yields `fib(0)` — see the
+args note below); `primes`, `arith`, `greet`, `collatz`, `counter`, `hello` all
 render correctly; `kbdtest` echoes typed keys when its window is focused and
 stops when focus moves away; a finished app shows its exit banner and stays
 readable; serial log keeps the full trail; regressions green.
+
+**Note — launch args (open).** The WM calls `task_spawn` with `argc=0`, and the
+kernel zero-pads entry args, so the three demo apps whose `main` takes `$n`
+(`fib`, `arith`, `collatz`) all receive `n = 0`.  `collatz` guards for it in its
+own source ("if no arg passed, default to 27"); `fib` and `arith` do not, so a
+desktop click shows `fib(0) = 0`.
+
+A `fib`-side default (`if n == 0 → 10`, mirroring `collatz`) was tried and
+**rejected**: entry args are zero-padded, so `n == 0` *is* the "no args" signal
+and the app cannot tell the two apart — that makes `fib(0)` unreachable and
+breaks `fib_base_cases` in `wasm-test/tests/userland.rs`, which asserts
+`fib(0) == 0` and `fib(1) == 1` as the recursion's base cases.
+
+The fix that satisfies both is a **sentinel** the WM passes rather than `argc=0`
+(e.g. `-1`), so `fib` can default on a value no caller would request while
+`fib 0` stays reachable and testable.  That needs the WM to build an args
+buffer — a launcher-convention decision, left for a later sprint.
 
 ---
 

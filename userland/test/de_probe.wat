@@ -13,6 +13,8 @@
   ;;   6. console_read   — drain the captured "Hello from WASM!\n" (17 bytes)
   ;;   7. task death     — list drops to 1; input_push to the dead handle → -1
   ;;   8. input_*        — focus self, push a mouse event, pop it back packed
+  ;;   9. task_exit_code — the code `env.exit` handed the kernel (exitcode.wasm
+  ;;                        exits 3), and -1 for a handle that never ran
   ;;
   ;; Every check bumps a failure counter; the final line is the verdict.
 
@@ -24,6 +26,7 @@
   (import "env" "task_kill"    (func $task_kill   (param i32) (result i32)))
   (import "env" "task_list"    (func $task_list   (param i32 i32) (result i32)))
   (import "env" "task_self"    (func $task_self   (result i32)))
+  (import "env" "task_exit_code" (func $task_exit_code (param i32) (result i32)))
   (import "env" "console_read" (func $console_read (param i32 i32 i32 i32) (result i32)))
   (import "env" "input_next"   (func $input_next  (result i64)))
   (import "env" "input_focus"  (func $input_focus (param i32) (result i32)))
@@ -40,10 +43,12 @@
   ;;  6144        "hello.wasm"       (NUL-terminated)
   ;;  6160        "nope.wasm"        (NUL-terminated)
   ;;  6176..6208  argc scratch       (8 × i32)
+  ;;  6224        "exitcode.wasm"    (NUL-terminated)
   ;;  6400+       NUL-terminated output labels
 
   (data (i32.const 6144) "hello.wasm\00")
   (data (i32.const 6160) "nope.wasm\00")
+  (data (i32.const 6224) "exitcode.wasm\00")
 
   (data (i32.const 6400) "DE_PROBE fs_list = \00")       ;; 19
   (data (i32.const 6432) "DE_PROBE wasm_apps = \00")     ;; 23
@@ -62,9 +67,11 @@
   (data (i32.const 6848) "DE_PROBE push = \00")          ;; 17
   (data (i32.const 6880) "DE_PROBE ev_lo = \00")         ;; 18
   (data (i32.const 6912) "DE_PROBE ev_hi = \00")         ;; 18
-  (data (i32.const 6944) "DE_PROBE PASS\00")             ;; 13
-  (data (i32.const 6976) "DE_PROBE FAIL\00")             ;; 13
-  (data (i32.const 7008) "DE_PROBE fails = \00")         ;; 19
+  (data (i32.const 6944) "DE_PROBE exitcode = \00")      ;; 21
+  (data (i32.const 6976) "DE_PROBE exit_unknown = \00")  ;; 27
+  (data (i32.const 7008) "DE_PROBE PASS\00")             ;; 13
+  (data (i32.const 7040) "DE_PROBE FAIL\00")             ;; 13
+  (data (i32.const 7072) "DE_PROBE fails = \00")         ;; 19
 
   ;; ── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -226,9 +233,36 @@
     (call $emit (i32.const 6880) (i32.wrap_i64 (local.get $ev)))
     (call $emit (i32.const 6912) (i32.wrap_i64 (i64.shr_u (local.get $ev) (i64.const 32))))
 
+    ;; ── 9. exit codes: env.exit(3) is recorded, unknown handles are -1 ────────
+    ;; `exitcode.wasm` exits through `env.exit(3)` and prints nothing, so once
+    ;; it drops out of the list its recorded code must still be readable — the
+    ;; record survives task death exactly like the console ring.
+    (local.set $h2 (call $task_spawn (i32.const 6224) (i32.const 13)
+                                     (i32.const 0) (i32.const 0) (i32.const 0)))
+    (call $emit (i32.const 6592) (local.get $h2))
+    (call $check_ge (local.get $h2) (i32.const 0))
+    ;; Wait for it to finish (it exits immediately) — list back down to self.
+    ;; Refresh *before* testing: `$m` still holds step 7's count (1), so a
+    ;; test-first loop would break instantly and read the code too early.
+    (local.set $tries (i32.const 0))
+    (block $two
+      (loop $lw3
+        (local.set $m (call $task_list (i32.const 5376) (i32.const 16)))
+        (br_if $two (i32.eq (local.get $m) (i32.const 1)))
+        (call $sleep_ms (i32.const 10))
+        (local.set $tries (i32.add (local.get $tries) (i32.const 1)))
+        (br_if $lw3 (i32.lt_s (local.get $tries) (i32.const 50)))))
+    (local.set $p (call $task_exit_code (local.get $h2)))
+    (call $emit (i32.const 6944) (local.get $p))
+    (call $check (local.get $p) (i32.const 3))
+    ;; A handle that never ran a task reports "no code", not a stale 0.
+    (local.set $p (call $task_exit_code (i32.const 7)))
+    (call $emit (i32.const 6976) (local.get $p))
+    (call $check (local.get $p) (i32.const -1))
+
     ;; ── Verdict ───────────────────────────────────────────────────────────────
     (if (i32.eqz (global.get $fails))
-      (then (call $print (i32.const 6944) (i32.const 13)))
+      (then (call $print (i32.const 7008) (i32.const 13)))
       (else
-        (call $print (i32.const 6976) (i32.const 13))
-        (call $emit (i32.const 7008) (global.get $fails))))))
+        (call $print (i32.const 7040) (i32.const 13))
+        (call $emit (i32.const 7072) (global.get $fails))))))

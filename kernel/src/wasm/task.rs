@@ -213,7 +213,19 @@ pub fn task_step(id: usize) -> Option<Result<TaskResult, RunError>> {
     unsafe {
         if let Some(t) = TASK_QUEUE[id].as_mut() {
             match &result {
-                Ok(TaskResult::Completed(_)) => {
+                Ok(TaskResult::Completed(v)) => {
+                    // DE epic: a normal return is the task's exit status —
+                    // the entry function's value when it has one, else 0
+                    // (the Unix convention for "main returned").  Recorded
+                    // before `destroy` so a launcher can read it afterwards.
+                    //
+                    // But if the task called `env.exit(code)`, `host_exit`
+                    // already recorded that code and `InterpError::Exited`
+                    // surfaces here as `Completed(None)` — writing the
+                    // normal-return default would clobber the real status.
+                    if !engine::exit_code_set(t.instance) {
+                        engine::note_exit_code(t.instance, v.map_or(0, |v| v as i32));
+                    }
                     engine::destroy(t.instance);
                     TASK_QUEUE[id] = None;
                 }

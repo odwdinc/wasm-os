@@ -42,6 +42,17 @@ pub const BOX_MARGIN: i32 = 4;
 /// Sentinel meaning "no drag / resize in progress".
 pub const NO_DRAG: u32 = u32::MAX;
 
+// ── DE epic (Sprint 2): console windows ────────────────────────────────────────
+
+/// Sentinel meaning "no window focused" (keyboard stays with the shell).
+pub const FOCUS_NONE: u32 = u32::MAX;
+
+/// Height (px) of the scroll-button strip at the bottom of a console window's
+/// content area (the ▲/▼ buttons live here; text avoids it).
+pub const SCROLL_STRIP_H: i32 = 16;
+/// Side (px) of each scroll button.
+pub const SCROLL_BTN: i32 = 12;
+
 // ── Menu model (Sprint 4) ────────────────────────────────────────────────────
 
 /// Sentinel meaning "no menu open" / "no item hovered".
@@ -370,6 +381,217 @@ pub fn fmt_u32(buf: &mut [u8; 12], n: u32) -> usize {
     out
 }
 
+// ── Console view (DE epic, Sprint 2) ───────────────────────────────────────────
+
+/// Sentinel meaning "the kernel recorded no exit code" for a finished task —
+/// it trapped, was killed, or its pool slot was already reused.  Mirrors the
+/// `-1` returned by `env.task_exit_code`.
+pub const NO_EXIT_CODE: i32 = -1;
+
+/// Prefix shared by both exit-banner forms.
+const EXIT_BANNER: &[u8] = b"process exited";
+
+/// Format the exit banner into `buf`, returning the byte count.
+///
+/// `"process exited (code N)"` when the kernel recorded a status, plain
+/// `"process exited"` when it did not ([`NO_EXIT_CODE`]).  Pure and
+/// allocation-free so the host unit tests can pin both forms.
+pub fn format_exit_banner(buf: &mut [u8; LINE_MAX], code: i32) -> usize {
+    if code == NO_EXIT_CODE {
+        let n = EXIT_BANNER.len().min(buf.len());
+        buf[..n].copy_from_slice(&EXIT_BANNER[..n]);
+        return n;
+    }
+    let mut out = 0;
+    let p = EXIT_BANNER.len().min(buf.len());
+    buf[..p].copy_from_slice(&EXIT_BANNER[..p]);
+    out += p;
+    // " (code "
+    for &b in b" (code " {
+        if out >= buf.len() { return out; }
+        buf[out] = b;
+        out += 1;
+    }
+    // Signed decimal — `i32::MIN` has no positive counterpart, so the
+    // magnitude is built in `i64` and written one digit at a time.
+    let mut v = code as i64;
+    if v < 0 {
+        if out >= buf.len() { return out; }
+        buf[out] = b'-';
+        out += 1;
+        v = -v;
+    }
+    let mut digits = [0u8; 20];
+    let mut n = 0;
+    if v == 0 {
+        digits[n] = b'0';
+        n += 1;
+    }
+    while v > 0 && n < digits.len() {
+        digits[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+        n += 1;
+    }
+    while n > 0 {
+        if out >= buf.len() { return out; }
+        n -= 1;
+        buf[out] = digits[n];
+        out += 1;
+    }
+    if out < buf.len() {
+        buf[out] = b')';
+        out += 1;
+    }
+    out
+}
+
+/// Bytes of text kept per scrollback line (longer lines are truncated).
+pub const LINE_MAX: usize = 60;
+/// Scrollback depth per window (oldest lines drop off the front).
+pub const MAX_LINES: usize = 64;
+
+/// One complete scrollback line (fixed array, no allocation).
+#[derive(Clone, Copy, Debug)]
+pub struct Line {
+    pub text: [u8; LINE_MAX],
+    pub len: u8,
+}
+
+impl Line {
+    pub fn text(&self) -> &[u8] {
+        &self.text[..self.len as usize]
+    }
+}
+
+/// A window's console scrollback: complete lines in a fixed ring plus the
+/// in-progress partial line.  Pure — `lib.rs` feeds it bytes drained from the
+/// task's capture ring and renders it.
+#[derive(Clone, Copy, Debug)]
+pub struct ConsoleView {
+    pub lines: [Line; MAX_LINES],
+    /// Number of complete lines held (<= [`MAX_LINES`]).
+    pub count: u32,
+    /// Ring write index for `lines` (oldest sits at `head` once full).
+    pub head: u32,
+    /// Bytes of the not-yet-terminated last line.
+    pub partial: [u8; LINE_MAX],
+    pub partial_len: u8,
+    /// Lines scrolled up from the newest (0 = live bottom).
+    pub scroll: u32,
+    /// Set once the bound task has exited (banner appended).
+    pub exited: bool,
+}
+
+impl ConsoleView {
+    pub fn new() -> Self {
+        ConsoleView {
+            lines: [Line { text: [0; LINE_MAX], len: 0 }; MAX_LINES],
+            count: 0,
+            head: 0,
+            partial: [0; LINE_MAX],
+            partial_len: 0,
+            scroll: 0,
+            exited: false,
+        }
+    }
+
+    /// Append drained bytes, splitting on `\n` (CR ignored).  A full partial
+    /// line is truncated rather than split.
+    pub fn push_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if b == b'\n' {
+                self.commit();
+            } else if b != b'\r' && (self.partial_len as usize) < LINE_MAX {
+                self.partial[self.partial_len as usize] = b;
+                self.partial_len += 1;
+            }
+        }
+    }
+
+    /// Commit the partial line (if any) as a complete line, dropping the
+    /// oldest when the ring is full.
+    fn commit(&mut self) {
+        if self.partial_len == 0 && self.count == 0 {
+            return; // nothing pending and nothing to push
+        }
+        let l = Line { text: self.partial, len: self.partial_len };
+        self.lines[self.head as usize] = l;
+        self.head = (self.head + 1) % MAX_LINES as u32;
+        if self.count < MAX_LINES as u32 {
+            self.count += 1;
+        }
+        self.partial = [0; LINE_MAX];
+        self.partial_len = 0;
+    }
+
+    /// Commit any trailing partial line (call when the stream ends).
+    pub fn flush(&mut self) {
+        if self.partial_len > 0 {
+            self.commit();
+        }
+    }
+
+    /// Push a complete line directly (used for banners).
+    fn push_line(&mut self, s: &[u8]) {
+        let n = s.len().min(LINE_MAX);
+        let mut t = [0u8; LINE_MAX];
+        t[..n].copy_from_slice(&s[..n]);
+        self.lines[self.head as usize] = Line { text: t, len: n as u8 };
+        self.head = (self.head + 1) % MAX_LINES as u32;
+        if self.count < MAX_LINES as u32 {
+            self.count += 1;
+        }
+    }
+
+    /// Record task exit: flush the partial line and append the banner once.
+    /// `code` is the task's exit status from `env.task_exit_code`, or
+    /// [`NO_EXIT_CODE`] when the kernel recorded none (trapped, killed, or
+    /// the slot was already reused) — the banner then reads "process exited".
+    pub fn mark_exited(&mut self, code: i32) {
+        if self.exited {
+            return;
+        }
+        self.exited = true;
+        self.flush();
+        let mut buf = [0u8; LINE_MAX];
+        let n = format_exit_banner(&mut buf, code);
+        self.push_line(&buf[..n]);
+    }
+
+    /// The `j`-th line, `j = 0` oldest … `count - 1` newest; `None` past the end.
+    pub fn line_at(&self, j: u32) -> Option<&Line> {
+        if j >= self.count {
+            return None;
+        }
+        let oldest = if self.count == MAX_LINES as u32 { self.head } else { 0 };
+        Some(&self.lines[((oldest + j) % MAX_LINES as u32) as usize])
+    }
+
+    /// Scroll one line toward the oldest (clamped so the oldest stays visible).
+    pub fn scroll_up(&mut self) {
+        if self.count > 0 && self.scroll + 1 < self.count {
+            self.scroll += 1;
+        }
+    }
+
+    /// Scroll one line toward the newest (0 = live).
+    pub fn scroll_down(&mut self) {
+        if self.scroll > 0 {
+            self.scroll -= 1;
+        }
+    }
+
+    pub fn clear(&mut self) {
+        *self = ConsoleView::new();
+    }
+}
+
+impl Default for ConsoleView {
+    fn default() -> Self {
+        ConsoleView::new()
+    }
+}
+
 /// Width (px) of the resize hot zone inside each window edge (Sprint 3).
 pub const RESIZE_ZONE: i32 = 8;
 /// Minimum window size (px) — a window can never be resized smaller than this.
@@ -394,6 +616,11 @@ pub enum HitRegion {
     Resize,
     /// Title bar outside the boxes and resize zones — press raises + drags.
     TitleBar,
+    /// Console-window scroll button (task-bound windows only) — press scrolls
+    /// the scrollback one line toward the oldest.
+    ScrollUp,
+    /// Console-window scroll button — press scrolls one line toward the newest.
+    ScrollDown,
     /// Everything else — press raises only.
     Content,
 }
@@ -526,6 +753,30 @@ impl Window {
         Rect::new(self.x + self.w - BOX_MARGIN - BOX, self.y + BOX_MARGIN, BOX, BOX)
     }
 
+    /// Scroll-up button: bottom-right strip of the content area, left of the
+    /// scroll-down button.  Meaningful for task-bound (console) windows —
+    /// [`Window::hit`] only reports it when [`Window::task`] is `Some`.
+    pub fn scroll_up_btn(&self) -> Rect {
+        Rect::new(
+            self.right() - 2 - 2 * SCROLL_BTN - 2,
+            self.bottom() - 2 - SCROLL_BTN,
+            SCROLL_BTN,
+            SCROLL_BTN,
+        )
+    }
+
+    /// Scroll-down button: bottom-right corner of the content area.
+    pub fn scroll_down_btn(&self) -> Rect {
+        Rect::new(self.right() - 2 - SCROLL_BTN, self.bottom() - 2 - SCROLL_BTN, SCROLL_BTN, SCROLL_BTN)
+    }
+
+    /// The console text area: the content rect minus the scroll-button strip.
+    /// Console lines render here; height is a multiple of the 8 px font row.
+    pub fn console_text_area(&self) -> Rect {
+        let c = self.content();
+        Rect::new(c.x, c.y, c.w, (c.h - SCROLL_STRIP_H).max(0))
+    }
+
     /// Bit mask of the resize edges/corners whose [`RESIZE_ZONE`] strip
     /// contains `(x, y)` (0 when the point is in the middle of the window).
     /// Meaningful only for points inside the window rect.
@@ -567,6 +818,17 @@ impl Window {
             Some(HitRegion::CloseBox)
         } else if self.zoom_box().contains(x, y) {
             Some(HitRegion::ZoomBox)
+        } else if self.task.is_some()
+            && self.scroll_up_btn().contains(x, y)
+        {
+            // Console windows only: the scroll buttons sit in the bottom-right
+            // resize corner, so they win over the resize zone here (unbound
+            // windows keep the full corner for resizing).
+            Some(HitRegion::ScrollUp)
+        } else if self.task.is_some()
+            && self.scroll_down_btn().contains(x, y)
+        {
+            Some(HitRegion::ScrollDown)
         } else if self.resize_mask(x, y) != 0 {
             Some(HitRegion::Resize)
         } else if self.title_bar().contains(x, y) {
@@ -696,6 +958,15 @@ pub struct WmState {
     /// Pool handle of a recorded kill intent (executed by `lib.rs` via
     /// `task_kill`), or [`NO_ICON`] (reused as the "none" sentinel).
     pub pending_kill: u32,
+    // ── DE epic (Sprint 2): console windows ──────────────────────────────────
+    /// Per-window-slot console scrollback.  Only meaningful for task-bound
+    /// windows; reset by [`WmState::add_window`] / [`WmState::close`] so a
+    /// reused slot never shows a dead task's output.
+    pub console: [ConsoleView; MAX_WINDOWS],
+    /// Index of the focused window (keyboard routes to its task), or
+    /// [`FOCUS_NONE`].  Set by a window press / spawn; cleared by closing the
+    /// focused window or pressing the desktop.
+    pub focus_idx: u32,
 }
 
 impl WmState {
@@ -727,6 +998,8 @@ impl WmState {
             pressed_icon: NO_ICON,
             pending_spawn: NO_ICON,
             pending_kill: NO_ICON,
+            console: [ConsoleView::new(); MAX_WINDOWS],
+            focus_idx: FOCUS_NONE,
         }
     }
 
@@ -786,6 +1059,8 @@ impl WmState {
                 win.z = self.z_top + 1;
                 self.z_top = win.z;
                 *slot = Some(win);
+                // DE epic (Sprint 2): a fresh window gets a fresh scrollback.
+                self.console[i] = ConsoleView::new();
                 return Some(i);
             }
         }
@@ -819,6 +1094,68 @@ impl WmState {
             if let Some(task) = win.task {
                 self.pending_kill = task;
             }
+            // DE epic (Sprint 2): free the scrollback and drop focus.
+            self.console[idx] = ConsoleView::new();
+            if self.focus_idx == idx as u32 {
+                self.focus_idx = FOCUS_NONE;
+            }
+        }
+    }
+
+    // ── DE epic (Sprint 2): focus, exit banners, console scroll ───────────────
+
+    /// Focus the window at slot `idx` (or [`FOCUS_NONE`]).  Damages the old
+    /// and new window rects so the focus indicator (title-bar shade) repaints.
+    /// No-op when focus is already there.
+    pub fn focus_window(&mut self, idx: u32) {
+        if idx == self.focus_idx {
+            return;
+        }
+        let old = self.focus_idx;
+        self.focus_idx = idx;
+        if (old as usize) < MAX_WINDOWS {
+            if let Some(w) = self.windows[old as usize] {
+                self.dirty.add(w.rect());
+            }
+        }
+        if (idx as usize) < MAX_WINDOWS {
+            if let Some(w) = self.windows[idx as usize] {
+                self.dirty.add(w.rect());
+            }
+        }
+    }
+
+    /// Record that the task at pool handle `handle` is gone (it dropped out of
+    /// `task_list`): every window bound to it gets its exit banner appended to
+    /// the scrollback (once) and is damaged so the banner renders.  `code` is
+    /// the task's exit status from `env.task_exit_code` (or [`NO_EXIT_CODE`]).
+    /// Idempotent.
+    pub fn note_task_gone(&mut self, handle: u32, code: i32) {
+        for i in 0..MAX_WINDOWS {
+            let win = match self.windows[i] {
+                Some(w) => w,
+                None => continue,
+            };
+            if win.task == Some(handle) && !self.console[i].exited {
+                self.console[i].mark_exited(code);
+                self.dirty.add(win.console_text_area());
+            }
+        }
+    }
+
+    /// Scroll a console window's scrollback one line (toward the oldest for
+    /// `up`, toward the newest otherwise); clamped by [`ConsoleView`].  Damages
+    /// the text area so the renderer repaints it.
+    pub fn scroll_console(&mut self, idx: usize, up: bool) {
+        if let Some(con) = self.console.get_mut(idx) {
+            if up {
+                con.scroll_up();
+            } else {
+                con.scroll_down();
+            }
+        }
+        if let Some(win) = self.windows[idx] {
+            self.dirty.add(win.console_text_area());
         }
     }
 
@@ -950,7 +1287,11 @@ impl WmState {
             let y = MENUBAR_H + 16 + n as i32 * 28;
             let mut win = win_at(self.blank_window(self.z_top as u32 + 1), x, y, name);
             win.task = Some(result as u32);
-            self.add_window(win);
+            // DE epic (Sprint 2): a freshly launched app's window takes focus
+            // (keyboard routes to it via `input_focus` in `lib.rs`).
+            if let Some(idx) = self.add_window(win) {
+                self.focus_window(idx as u32);
+            }
         } else {
             self.open_alert(AlertKind::Error);
         }
@@ -1147,11 +1488,16 @@ impl WmState {
                     Some(i) => self.set_pressed_icon(i as u32),
                     None => self.set_pressed_icon(NO_ICON),
                 }
+                // DE epic (Sprint 2): clicking the desktop drops window focus
+                // (the keyboard goes back to the shell).
+                self.focus_window(FOCUS_NONE);
                 return;
             }
         };
         // A window press moves focus off any highlighted icon.
         self.set_pressed_icon(NO_ICON);
+        // DE epic (Sprint 2): the pressed window takes keyboard focus.
+        self.focus_window(idx as u32);
         match region {
             HitRegion::CloseBox => self.close(idx),
             HitRegion::ZoomBox => {
@@ -1173,6 +1519,8 @@ impl WmState {
                     self.grab_dy = y - win.y;
                 }
             }
+            HitRegion::ScrollUp => self.scroll_console(idx, true),
+            HitRegion::ScrollDown => self.scroll_console(idx, false),
             HitRegion::Content => self.raise(idx),
         }
     }

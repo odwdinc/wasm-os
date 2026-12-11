@@ -216,3 +216,86 @@ with a fake handle (deterministic, in-module).
 | Live: close box on bound window | screenshot: window closed (kill intent recorded) |
 
 ### Next — Sprint 2: console windows (capture ring → terminal render)
+
+---
+
+## 2026-12-10 — Sprint 2: console windows
+
+**Delivered:** a task-bound window renders its captured console output as a
+terminal — black background, a fixed scrollback ring (no allocator), a block
+cursor on the live bottom line, auto-scroll once output passes the bottom, and a
+▲/▼ scroll-button strip to page back through history.  Typed input reaches the
+focused app (`input_next` poll convention, verified with `userland/kbdtest`).
+When a task dies its window keeps the output and appends an inverted
+**"process exited (code N)"** banner — the code comes from a new
+`env.task_exit_code` host fn, because `env.exit`'s argument used to be consumed
+and thrown away.  `wm de` golden-pixels the console view + exit banner.
+
+| Piece | Where |
+|---|---|
+| `EXIT_CODES` record + `note_exit_code` / `exit_code` / `exit_code_set` + `host_task_exit_code` | `kernel/src/wasm/engine.rs` |
+| `host_exit` records the `env.exit(code)` argument; `spawn` clears the slot's code on reuse | `engine.rs` |
+| normal return records the entry value — **only when no code is already set** | `kernel/src/wasm/task.rs` |
+| `ConsoleView` scrollback ring, `format_exit_banner` (signed decimal, `i32::MIN`-safe), `mark_exited` / `note_task_gone`, `NO_EXIT_CODE` | `userland/wm/src/core.rs` |
+| terminal render: bottom-aligned scrollback, block cursor, inverted exit banner, ▲/▼ buttons; **text clipped to the window** | `userland/wm/src/draw.rs` |
+| drain loop (`console_read` → scrollback), `scan_exits`, `task_exit_code` import | `userland/wm/src/lib.rs` |
+| `stack-size` 64 KiB → **1 MiB** (see Bug 1) | `userland/wm/.cargo/config.toml` |
+| `exitcode.wasm` (exits 3) + `de_probe` step 9 (spawn → wait → assert code) | `userland/test/` |
+| `kbdtest` probe app (polls `input_next`, echoes keys) | `userland/kbdtest/` |
+| 1 new core unit test (`exit_banner_formats_the_code`) | `wasm-test/tests/wm_core.rs` |
+
+### Bugs found & fixed
+
+1. **WM wasm-memory overflow (the sprint's headline break).**  Adding
+   `console: [ConsoleView; 8]` grew `WmState` 1,968 → **33,808 B**, but the WM's
+   linear memory was pinned at 2 pages (128 KiB) by `stack-size=65536`.
+   `wasm32-unknown-unknown` has **no stack guard**, so the overflow silently
+   corrupted rodata/statics instead of trapping — `wm de` came up with
+   `screen_w=0`, `icon_count=0` and `wm selftest` printed nothing.  Fixed by
+   raising `stack-size` to 1 MiB (2 → 17 pages).  `SLOT_MEM` is sized by
+   `MAX_MEM_PAGES`, so the pages a module requests cost **zero extra BSS**.
+2. **Kernel clobbered the `env.exit` code.**  `host_exit` recorded the code, but
+   `InterpError::Exited` surfaces as `TaskResult::Completed(None)`, and
+   `task_step`'s normal-return path then overwrote it with `v.map_or(0, …)` — so
+   every `env.exit(N)` was recorded as `0`.  Fixed with `engine::exit_code_set`:
+   the normal-return write is skipped when a code is already recorded.  (A plain
+   `exit_code() == -1` check can't be used — a task may legitimately exit `-1`.)
+3. **`de_probe` step-9 wait loop read too early.**  The poll tested `$m` — left
+   at `1` by step 7 — *before* refreshing it, so it broke on the first iteration
+   and read the code before `exitcode.wasm` had run (`-1`).  Fixed by refreshing
+   `task_list` before the test.
+4. **Golden pixels.**  `wm de` "line ink" was off by one — the kernel 'f' glyph
+   (`0x1C`) inks cols **3–5** under `row_bits >> (7 - col)`, not 2–4; the test
+   comment was wrong too.  `wm selftest` "title bar pixel" now checks both focus
+   states (a focused bar renders `FOCUS_BAR` grey).
+5. **Console text overflowed the window.**  `fb_text` clips to the *screen* only,
+   so a line longer than the window painted straight over the desktop.  Now
+   clipped to the text area (`CON_PAD`-aware char budget).
+6. **Untracked build config.**  `userland/wm/.cargo/config.toml` (and
+   `userland/kbdtest/`) were untracked — `.gitignore` is `.*`.  A fresh clone
+   would have built the WM with bulk-memory enabled, which `interp.rs` rejects.
+   Force-added.
+
+### Notes (not deviations)
+
+- **Launch args are still `argc=0`** (zero-padded), so `fib`/`arith` show `x(0)`
+  from a desktop click.  A `fib`-side default was tried and **rejected** — it
+  breaks `fib_base_cases`, which needs `fib(0) == 0` reachable.  The fix is a
+  WM-passed sentinel; left open in the plan (launcher-convention decision).
+- **`read_char`/`read_line` in a task still block on the shell queues** — per-task
+  blocking keyboard input is out of scope; the `input_next` poll convention
+  covers what the demo apps need.
+
+### Verification (all green)
+
+| Check | Result |
+|---|---|
+| `cargo test` (wasm-test): wm_core 60 (1 new) · console 8 · input 12 · keyboard_routing 6 · keyboard 7 · mouse 6 · ipc 24 · i32_ops 9 · userland 10 | **142 passed** |
+| `qemu.rs` E2E (hello·arith·collatz·counter·fib×2·primes·httpd·ipc·mouse_inject) | **10/10 passed** |
+| `de_probe` step 9 (live QEMU): `task_exit_code(exitcode) == 3`, unknown handle `-1` | **DE_PROBE PASS** |
+| `wm de` selftest (live QEMU) | **DE_SELFTEST PASS** |
+| Live: icon click → console window with captured output | screenshot: `primes` output, clipped at the window edge |
+| Live: exit banner | `process exited (code 0)` |
+| Live: focus matrix (kbdtest) | app focused → keys echoed; desktop click → focus cleared → keys to shell; window re-click → focus restored |
+
+### Next — Sprint 3: GUI windows (surface redirection, scaled composite)
