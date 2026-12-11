@@ -3,8 +3,10 @@
 > **Status:** **Sprints 1 and 2 complete** (2026-12-11) — the silent-`return 0`
 > class is closed and f32 is JIT-compiled and bit-exact against the interpreter,
 > both verified under KVM. **Sprint 3 partly done:** `sleep_ms` timing and
-> pacing-under-`run` are fixed (criterion 5 met); memory reclamation remains.
-> Sprint 4 not started. The Sprint-1 "DOOM no longer runs" regression is
+> pacing-under-`run` are fixed (criterion 5 met) and memory reclamation is done
+> (criterion 4 met, `38c3e7c` — per-slot bounded arenas); a **pre-existing shell
+> livelock while DOOM renders** (new finding #7) is open and needs its own
+> investigation. Sprint 4 not started. The Sprint-1 "DOOM no longer runs" regression is
 > **resolved** — it was the JIT's no-op address mask, not a DOOM bug (see *New
 > findings* #5).
 > Derived from a deferred-work audit, 2026-12-11.
@@ -187,6 +189,32 @@ unregressed. All 191 host-side tests pass. Kernel warning count unchanged (49).
    counted imports correctly. **Fixed in Sprint 2.** Any earlier host-side test
    that used a module with imports and passed for the wrong reason should be
    re-checked; `i32_ops.rs` and friends have no imports, so they were unaffected.
+7. **Shell livelocks while DOOM renders — pre-existing at HEAD (found
+   2026-12-11), OPEN.** Repro: `task-run doom.wasm`, let the title render, then
+   type a command (e.g. `task-kill 0`): the shell's echo stops after ~3 chars
+   and the guest livelocks in the shell's own draw path — samples land in
+   `vga::draw_text`/`fill_rect` and in `String::insert` over the shell's
+   stack-allocated line buffer, whose length field is garbage (~2^39), i.e. a
+   livelock over corrupted cursor/line-buffer state rather than one pinned
+   instruction. Not kill-specific in itself (a 3-char `mem` slipped through
+   once, and `mem`+Enter executed fine when sent ~1 s after spawn), but it
+   reproduced with DOOM in 3 of 5 attempts (a 3-char `mem` and a 24-char
+   command both completed cleanly, so it is a race, not a fixed trigger) and
+   the identical sequence kills `nes.wasm` cleanly (`task 0 killed`, golden
+   checksum exact). **Bisected
+   against the Sprint-3 reclamation work and cleared**: it reproduces
+   identically on plain HEAD (`597ce11`, arena work stashed) and with arena
+   routing disabled, which also rules out the arenas' 4 MiB BSS addition as a
+   latent-OOB victim. Root cause unknown. Suspects, in no particular order:
+   (a) the preemptive fiber switch / PIT watchdog interleaving with the
+   shell's draw path (a spinlock held across a switch would deadlock; a
+   corrupted save/restore would livelock); (b) register/state clobber across
+   DOOM's SSE-heavy JIT code and the kernel's fiber switch, which saves GPRs
+   but not xmm; (c) a wild write from DOOM code paths that only became live
+   once the address-mask fix (`5f81cc4`) stopped DOOM silently reading zeros.
+   It blocks `task-kill` on DOOM and any shell input while it runs; needs its
+   own investigation before the DE/DOOM suites can exercise kill paths under
+   load.
 
 ---
 > **Consolidates deferred work from:** the JIT epic (`JIT_Agile_plan.md`,
@@ -247,7 +275,7 @@ sit behind it.
 | 1.10 | Shadow-mode cross-check skipped for the entry function | `jit_work.md:526` | The `jit_shadow` dual-run (JIT vs interpreter) is not applied to the entry path | "It is the hot path now" — running it would defeat the gain |
 | 1.11 | `sleep_ms(100)` returns after ~0–1 ms — **fixed 2026-12-11** | `jit_work.md:211` | Same root cause as 1.12: under `run` the sleep was never waited out. `run.rs` now waits it on the PIT counter and the guest's `debug_assert!`s pass unmodified (`Sleep elapsed: ~101ms`) | Misread as a JIT/timer bug; it is the synchronous run loop ignoring `sleep_ms` |
 | 1.12 | Frame pacing inert under synchronous `run` — **fixed 2026-12-11** | `AGENTS.md:137`, `jit_work.md:686` | `commands/run.rs` treated a yield as a no-op and never consulted the pending sleep. It now consumes `take_pending_sleep_ms()` and waits it out (Ctrl+C polled inside), so `run counter.wasm` paces ~1 s instead of ~0 | Chose "honor `Sleeping`" over "document as unpaced", per criterion 5 |
-| 1.13 | Bump heap never frees | `de_work.md:742`, `architecture.md:392` | `dealloc` is a no-op; module bytes, wasm linear memory, and task `Vec`s are reclaimed only at guest reboot | Known limitation; fixes enumerated ("per-slot free list, or raise `HEAP_SIZE`") but not implemented |
+| 1.13 | Bump heap never frees | `de_work.md:742`, `architecture.md:392` | `dealloc` is a no-op; module bytes, wasm linear memory, and task `Vec`s are reclaimed only at guest reboot | **Fixed 2026-12-11 (`38c3e7c`)** — per-slot bounded arenas (8 × 512 KiB BSS); spawn-time allocations carve from the owner slot's arena and `destroy` resets it wholesale; overflow falls through to the global heap. See *Sprint 3* |
 | 1.14 | JIT code buffer never rewound | `de_work.md:692`, `architecture.md:392` | The 8 MiB JIT buffer only grows; already reached 84% in one spawn-heavy session | Monitored via the `mem` command rather than fixed |
 | 1.15 | JIT opcode coverage + regression tests open | `CONTRIBUTING.md:91`, `:94`, `:251` | The reject list is non-empty and unknown-at-write-time; "teach the JIT one more opcode" is framed as open contributor work; JIT regression tests listed as a starting point | Staged work left for contributors |
 
@@ -286,9 +314,19 @@ silently forgotten.
   assert bit-exact agreement with the interpreter via the shadow-mode cross-check.
 
 ### Sprint 3 — Runtime stability
-- **Memory reclamation:** add a per-slot free list (or a bounded arena reset) so
-  module bytes and wasm linear memory are reclaimed on task death; revisit
-  `HEAP_SIZE` and the JIT buffer ceiling. Keep the `mem` readout as the guard.
+- **Memory reclamation:** **DONE 2026-12-11 (`38c3e7c`)** — per-slot bounded
+  arenas, not a free list: while an `ArenaOwnerGuard` names a slot, `alloc`
+  carves from that slot's fixed 512 KiB BSS arena and `destroy` resets it
+  wholesale, so a task's whole spawn span (module parse + interpreter Vecs) is
+  reclaimed on death. Overflow falls through to the global bump heap (partial
+  reclaim, never a wrong address); only *spawn-time* allocations are routed — a
+  running task's allocations stay on the global heap. The obvious alternative, a
+  global bump-pointer rewind gated on "was I the last allocator", was prototyped
+  and dropped: measured, a task's own completion path allocates ~272 B after
+  `spawn` returns, so the equality gate never fires. Verified under KVM: boot
+  heap 6995 KiB, two spawn/destroy cycles end at 6998 KiB with the arena at 0
+  (each spawn used to cost a permanent ~137 KiB); `mem` gained an arena line.
+  The JIT buffer (1.14) still never rewinds — monitored, not fixed.
 - **`sleep_ms` timing:** **DONE 2026-12-11.** The root cause was not a JIT or
   timer bug: the synchronous `run` loop never waited out a sleep (see 1.12).
   `run.rs` now consumes the pending duration and waits it on the PIT counter;
@@ -316,7 +354,10 @@ silently forgotten.
 3. f32/f64 arithmetic and `trunc_sat` are JIT-compiled and bit-exact vs the
    interpreter on a float fixture.
 4. A spawn-heavy session reclaims memory (heap/JIT usage does not monotonically
-   climb to the ceiling); `mem` shows reclamation.
+   climb to the ceiling); `mem` shows reclamation. **Met 2026-12-11 (`38c3e7c`)**:
+   two spawn/destroy cycles end at boot heap +3 KiB with the arena back to 0;
+   the `mem` arena line goes up on spawn and down on death. (The JIT buffer —
+   1.14 — still only grows; it is monitored, not reclaimed.)
 5. `sleep_ms(100)` sleeps ~100 ms under both `run` and `task-run`. **Met
    2026-12-11**: `run` measured ~101 ms from the guest's own `test.wasm`
    asserts; `task-run` via the scheduler's `Sleeping` state.
