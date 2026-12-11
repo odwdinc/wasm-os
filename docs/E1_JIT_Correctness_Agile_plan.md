@@ -2,9 +2,11 @@
 
 > **Status:** **Sprints 1 and 2 complete** (2026-12-11) — the silent-`return 0`
 > class is closed and f32 is JIT-compiled and bit-exact against the interpreter,
-> both verified under KVM. Sprints 3–4 not started. The Sprint-1 "DOOM no longer
-> runs" regression is **resolved** — it was the JIT's no-op address mask, not a
-> DOOM bug (see *New findings* #5).
+> both verified under KVM. **Sprint 3 partly done:** `sleep_ms` timing and
+> pacing-under-`run` are fixed (criterion 5 met); memory reclamation remains.
+> Sprint 4 not started. The Sprint-1 "DOOM no longer runs" regression is
+> **resolved** — it was the JIT's no-op address mask, not a DOOM bug (see *New
+> findings* #5).
 > Derived from a deferred-work audit, 2026-12-11.
 > **Priority:** **P0 — correctness foundation. Do this first.**
 >
@@ -226,8 +228,8 @@ sit behind it.
 | 1.8 | Module rejection leaves a hole instead of failing | `jit_work.md:675`, `AGENTS.md:135` | A module with any rejected function should either trap on call or refuse to publish — not run with a silent-0 hole | Two candidate fixes named, neither implemented |
 | 1.9 | Operand-size hardening left "deliberately" incomplete | `jit_work.md:455` | `OP_I64_EQZ`, the four `OP_I64_{DIV,REM}_{S,U}` guards, the `JIT_YIELDED` check, and the null-slot check were not converted to 32-bit-safe encodings | Judged already-safe; the null-slot one is the same defect as 1.3 |
 | 1.10 | Shadow-mode cross-check skipped for the entry function | `jit_work.md:526` | The `jit_shadow` dual-run (JIT vs interpreter) is not applied to the entry path | "It is the hot path now" — running it would defeat the gain |
-| 1.11 | `sleep_ms(100)` returns after ~0–1 ms | `jit_work.md:211` | Pre-existing timing bug; panics test modules via `debug_assert!` | "Pre-existing and unrelated to the JIT" — sidestepped by reordering the test suite, root cause never fixed |
-| 1.12 | Frame pacing inert under synchronous `run` | `AGENTS.md:137`, `jit_work.md:686` | `commands/run.rs` treats a yield as a no-op and never consults `TaskState::Sleeping`, so emulators run at natural speed under `run` | Pre-existing shell behavior; workaround is to spawn as a task |
+| 1.11 | `sleep_ms(100)` returns after ~0–1 ms — **fixed 2026-12-11** | `jit_work.md:211` | Same root cause as 1.12: under `run` the sleep was never waited out. `run.rs` now waits it on the PIT counter and the guest's `debug_assert!`s pass unmodified (`Sleep elapsed: ~101ms`) | Misread as a JIT/timer bug; it is the synchronous run loop ignoring `sleep_ms` |
+| 1.12 | Frame pacing inert under synchronous `run` — **fixed 2026-12-11** | `AGENTS.md:137`, `jit_work.md:686` | `commands/run.rs` treated a yield as a no-op and never consulted the pending sleep. It now consumes `take_pending_sleep_ms()` and waits it out (Ctrl+C polled inside), so `run counter.wasm` paces ~1 s instead of ~0 | Chose "honor `Sleeping`" over "document as unpaced", per criterion 5 |
 | 1.13 | Bump heap never frees | `de_work.md:742`, `architecture.md:392` | `dealloc` is a no-op; module bytes, wasm linear memory, and task `Vec`s are reclaimed only at guest reboot | Known limitation; fixes enumerated ("per-slot free list, or raise `HEAP_SIZE`") but not implemented |
 | 1.14 | JIT code buffer never rewound | `de_work.md:692`, `architecture.md:392` | The 8 MiB JIT buffer only grows; already reached 84% in one spawn-heavy session | Monitored via the `mem` command rather than fixed |
 | 1.15 | JIT opcode coverage + regression tests open | `CONTRIBUTING.md:91`, `:94`, `:251` | The reject list is non-empty and unknown-at-write-time; "teach the JIT one more opcode" is framed as open contributor work; JIT regression tests listed as a starting point | Staged work left for contributors |
@@ -270,11 +272,13 @@ silently forgotten.
 - **Memory reclamation:** add a per-slot free list (or a bounded arena reset) so
   module bytes and wasm linear memory are reclaimed on task death; revisit
   `HEAP_SIZE` and the JIT buffer ceiling. Keep the `mem` readout as the guard.
-- **`sleep_ms` timing:** root-cause the ~0–1 ms early return (do not just reorder
-  tests); make `debug_assert!`-gated tests pass without reordering.
-- **Pacing under `run`:** decide whether `run` should honor `TaskState::Sleeping`
-  (so pacing works synchronously) or document `run` as inherently unpaced; either
-  way, remove the surprise.
+- **`sleep_ms` timing:** **DONE 2026-12-11.** The root cause was not a JIT or
+  timer bug: the synchronous `run` loop never waited out a sleep (see 1.12).
+  `run.rs` now consumes the pending duration and waits it on the PIT counter;
+  the guest's `debug_assert!`-gated scheduler tests pass unmodified
+  (`Sleep elapsed: ~101ms`, sleep variants `25`/`55`/`16`).
+- **Pacing under `run`:** **DONE 2026-12-11** — chose "honor `Sleeping`" over
+  "document as unpaced". `run` paces; `task-run` remains for interleaving.
 
 ### Sprint 4 — Coverage & hygiene
 - Close the **operand-size hardening** items (1.9) or document why each is safe.
@@ -296,7 +300,9 @@ silently forgotten.
    interpreter on a float fixture.
 4. A spawn-heavy session reclaims memory (heap/JIT usage does not monotonically
    climb to the ceiling); `mem` shows reclamation.
-5. `sleep_ms(100)` sleeps ~100 ms under both `run` and `task-run`.
+5. `sleep_ms(100)` sleeps ~100 ms under both `run` and `task-run`. **Met
+   2026-12-11**: `run` measured ~101 ms from the guest's own `test.wasm`
+   asserts; `task-run` via the scheduler's `Sleeping` state.
 6. Regression sweep green (NES golden checksum, fib/primes/collatz, httpd,
    `qemu_test_de`).
 
