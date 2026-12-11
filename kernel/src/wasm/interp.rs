@@ -722,6 +722,11 @@ impl<'a> Interpreter<'a> {
                 crate::jit::compile::JIT_WASM_TABLE[..tsz].copy_from_slice(&self.table[..tsz]);
                 crate::jit::compile::JIT_WASM_TABLE_SIZE = tsz as u32;
                 crate::jit::compile::JIT_MISS_COUNT = 0;
+                // Per-module reject counters.  `print_jit_reject_stats` runs
+                // right after this call, so without a reset the stats line for
+                // module N also reports every reject from modules 0..N-1 (E1
+                // finding #3) — misleading while diagnosing a new module.
+                crate::jit::compile::JIT_REJECT_OPS.fill(0);
 
                 // Publish signature tables so the call_indirect trampoline can
                 // run the same runtime type check the interpreter does.
@@ -749,12 +754,21 @@ impl<'a> Interpreter<'a> {
             // Multi-pass: loop until no new functions compile.  Each pass lets
             // functions that call forward-referenced callees retry once those
             // callees compiled in a previous pass.
+            //
+            // A function rejected in one pass is rejected in every later pass —
+            // rejection is a property of its body and the static limits, not of
+            // the pass count — so it is remembered in `rejected` and skipped.
+            // Without this the loop recompiled it on every pass, printing its
+            // `REJECTED` line once per pass and inflating `JIT_REJECT_OPS`
+            // (E1 finding #4).
+            let mut rejected = [false; MAX_FUNCS];
             let mut changed = true;
             while changed {
                 changed = false;
                 for bi in 0..self.body_count {
                     let abs_idx = self.import_count + bi;
                     if self.jit_fns[abs_idx].is_some() { continue; } // already compiled
+                    if rejected[abs_idx] { continue; }               // rejected earlier
 
                     let body      = self.bodies[bi];
                     let n_params  = targets[abs_idx].n_params;
@@ -789,6 +803,7 @@ impl<'a> Interpreter<'a> {
                         &mut buf,
                     );
                     if !ok {
+                        rejected[abs_idx] = true;
                         // Diagnostic: `jit_compile_body` records the last opcode
                         // it decoded, so a rejection names the construct rather
                         // than just saying "compile_failed".

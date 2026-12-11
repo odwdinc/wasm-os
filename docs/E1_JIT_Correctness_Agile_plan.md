@@ -118,29 +118,39 @@ unregressed. All 191 host-side tests pass. Kernel warning count unchanged (49).
 
 ## New findings (not in the audit)
 
-1. **JIT `#UD` on `i32.popcnt` — pre-existing, guest crash.** Minimal repro:
-   `(func (export "main") (drop (i32.popcnt (i32.const 7))))` →
-   `[EXCEPTION] vec=6 … rip=<inside the JIT code buffer>`,
-   `last interp->jit: fn=0`. Confirmed pre-existing by re-running against a
-   stashed (unmodified) kernel — identical `vec=6` and identical `rip_offset`.
-   The interpreter supports `i32.popcnt`, so this is a JIT/interpreter
-   divergence; nes/gb/doom do not reach it, which is why it survived. The
-   emitted encoding (`F3 0F B8 C0`) looks correct on paper, so the fault is
-   probably elsewhere in the emitted sequence. **Suggests a new Sprint 4 item.**
+1. **JIT `#UD` on `i32.popcnt` — NOT REPRODUCIBLE on the current kernel
+   (re-checked 2026-12-11).** The recorded repro (`main` =
+   `(drop (i32.popcnt (i32.const 7)))`) faulted with `vec=6`, rip inside the
+   JIT buffer. Three fixtures added as regression proof all run clean under
+   the JIT on KVM: `userland/test/popcnt.wat` (prints 3) and `popcnt2.wat`
+   (the exact `drop` shape as a called function, an `i32.popcnt` amid locals
+   and an add, and the REX.W `i64.popcnt` form; prints 1/11/8). The encodings
+   are correct (`F3 0F B8 C0`; REX after the legacy `F3`), so a #UD on a
+   correctly-encoded `popcnt` means the **CPU** lacks SSE4.2 — the kernel
+   enables SSE via CR4 but never CPUID-checks SSE4.1/4.2. KVM on this host
+   has it (the f32 `roundss` arms work); TCG's base CPU does not. Recorded as
+   an unchecked CPU-capability assumption, not a JIT bug; the CPUID check +
+   fallback (or a loud reject) is left open. See `AGENTS.md` § JIT notes.
 2. **Host-call errors return 0 silently.** `emit_host_call_check` maps
    `JIT_HOST_STATUS == 2` — which covers *both* `InterpError::Exited` and any
    other host error — to "set `JIT_YIELDED`, return 0". So a failing host call
    is indistinguishable from a 0 result, the same bug class. Not fixed in
    Sprint 1 because it touches the yield/exit protocol that every working module
    depends on; it deserves its own change with its own verification.
-3. **`JIT_REJECT_OPS` is never reset between modules**, so the `[jit] reject
-   stats:` line after a later compile reports *stale* counts from earlier ones
-   (observed: NES and gb both reporting `0xFC(2)` left over from a trap test).
-   Misleading during diagnosis.
-4. **Rejected functions are re-compiled on every pass** of `compile_jit`'s
-   multi-pass loop, so each rejection prints its `REJECTED` line once per pass
-   (observed twice for a single function). Cosmetic, but it inflates the reject
-   counters too.
+3. **`JIT_REJECT_OPS` is never reset between modules — fixed 2026-12-11.** The
+   `[jit] reject stats:` line after a later compile used to report *stale*
+   counts from earlier ones (observed: NES and gb both reporting `0xFC(2)` left
+   over from a trap test). `compile_jit` now zeroes the array in its fresh-
+   publish block, so each module's stats line is its own.
+4. **Rejected functions are re-compiled on every pass — fixed 2026-12-11.**
+   `compile_jit`'s multi-pass loop retried a rejected function on every pass,
+   printing its `REJECTED` line once per pass (observed twice for a single
+   function) and inflating the reject counters. A rejection is a property of
+   the body and the static limits, not of the pass count, so the loop now
+   remembers rejects in a local `rejected[]` and skips them. Safe with respect
+   to the loop's forward-reference retry: `emit_jit_call` loads the callee
+   pointer from `JIT_FN_TABLE` at *runtime*, so a forward caller compiles in
+   pass 1 and never fails for that reason.
 5. **DOOM no longer runs — RESOLVED 2026-12-11; the bug was in the JIT, not DOOM.**
    DOOM still compiles 448/448 with zero rejects, but on the Sprint-1 kernel the
    task died at startup with
