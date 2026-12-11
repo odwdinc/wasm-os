@@ -81,6 +81,16 @@ pub static mut JIT_REJECT_MULTIRET: u32 = 0;
 /// would let the prologue's zero-init loop scribble over the caller's
 /// saved-regs / return-address slots.
 pub static mut JIT_REJECT_TOO_MANY_LOCALS: u32 = 0;
+/// Functions rejected because the CPU lacks a feature the emitted instruction
+/// needs (E1 finding #1): `roundss`/`roundsd` need SSE4.1, `popcnt` needs
+/// SSE4.2.  Without the gate these faulted `#UD` (vec 6) — a guest crash, not a
+/// trap — on a CPU without the feature.  Rejecting leaves an empty
+/// `JIT_FN_TABLE` slot, so the function traps loudly on a JIT→JIT call
+/// (`JIT_TRAP_UNCOMPILED`) or falls back to the interpreter's software path
+/// when interpreter-dispatched.  Counted separately from `JIT_REJECT_OPS`
+/// (the reason is a missing CPU feature, not an unsupported opcode); printed
+/// in `compile_jit`'s reject summary.
+pub static mut JIT_REJECT_NO_CPU_FEATURE: u32 = 0;
 
 /// Active WASM linear memory byte length — updated by compile_jit and jit_memory_grow.
 pub static mut JIT_MEM_LEN: usize = 0;
@@ -375,6 +385,22 @@ pub fn print_jit_reject_stats() {
             }
         }
     }
+}
+
+/// Reject the function being compiled because the CPU lacks a feature the next
+/// instruction would need (E1 finding #1).  Bumps [`JIT_REJECT_NO_CPU_FEATURE`],
+/// names the reason on serial (mirroring the `too_many_locals` reject), and
+/// returns `false` so `jit_compile_body` leaves an empty `JIT_FN_TABLE` slot —
+/// the function then traps loudly on a JIT→JIT call (`JIT_TRAP_UNCOMPILED`) or
+/// falls back to the interpreter's software path when interpreter-dispatched,
+/// instead of faulting `#UD` on a CPU without the feature.
+fn reject_no_cpu_feature(reason: &str, op: u8, func_abs_idx: usize) -> bool {
+    unsafe { JIT_REJECT_NO_CPU_FEATURE += 1; }
+    crate::println!(
+        "[jit] fn abs={} REJECT no_cpu_feature: {} (op=0x{:02X})",
+        func_abs_idx, reason, op,
+    );
+    false
 }
 
 // ── Control-flow compilation structures ──────────────────────────────────────
@@ -1591,6 +1617,10 @@ pub fn jit_compile_body(
                 buf.emit_push(Reg::Rax);
             }
             opcode::OP_I32_POPCNT => {
+                // E1 finding #1: popcnt is SSE4.2; reject (not #UD) if absent.
+                if !unsafe { crate::jit::CPU_SSE42 } {
+                    return reject_no_cpu_feature("popcnt needs SSE4.2", op, func_abs_idx);
+                }
                 buf.emit_pop(Reg::Rax);
                 // popcnt eax, eax  (F3 0F B8 /r)
                 buf.emit_u8(0xF3); buf.emit_u8(0x0F); buf.emit_u8(0xB8);
@@ -1667,6 +1697,10 @@ pub fn jit_compile_body(
                 buf.emit_push(Reg::Rax);
             }
             opcode::OP_I64_POPCNT => {
+                // E1 finding #1: popcnt is SSE4.2; reject (not #UD) if absent.
+                if !unsafe { crate::jit::CPU_SSE42 } {
+                    return reject_no_cpu_feature("popcnt needs SSE4.2", op, func_abs_idx);
+                }
                 buf.emit_pop(Reg::Rax);
                 buf.emit_u8(0xF3); buf.emit_u8(0x48); buf.emit_u8(0x0F); buf.emit_u8(0xB8);
                 buf.emit_modrm_rr(Reg::Rax, Reg::Rax); // popcnt rax, rax
@@ -1766,6 +1800,10 @@ pub fn jit_compile_body(
 
             opcode::OP_F32_CEIL | opcode::OP_F32_FLOOR
             | opcode::OP_F32_TRUNC | opcode::OP_F32_NEAREST => {
+                // E1 finding #1: roundss is SSE4.1; reject (not #UD) if absent.
+                if !unsafe { crate::jit::CPU_SSE41 } {
+                    return reject_no_cpu_feature("roundss needs SSE4.1", op, func_abs_idx);
+                }
                 // roundss xmm0, xmm0, imm  (SSE4.1: 66 0F 3A 0A C0 imm)
                 // imm: 0 = nearest (uses MXCSR, which is left at its reset
                 // round-to-nearest-even), 1 = floor, 2 = ceil, 3 = trunc.
@@ -1841,6 +1879,10 @@ pub fn jit_compile_body(
 
             opcode::OP_F64_CEIL | opcode::OP_F64_FLOOR
             | opcode::OP_F64_TRUNC | opcode::OP_F64_NEAREST => {
+                // E1 finding #1: roundsd is SSE4.1; reject (not #UD) if absent.
+                if !unsafe { crate::jit::CPU_SSE41 } {
+                    return reject_no_cpu_feature("roundsd needs SSE4.1", op, func_abs_idx);
+                }
                 // roundsd xmm0, xmm0, imm  (SSE4.1: 66 0F 3A 0B C0 imm)
                 let imm: u8 = match op {
                     opcode::OP_F64_NEAREST => 0,

@@ -129,6 +129,10 @@ unsafe fn enable_sse() {
 fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // Must precede any code path that could reach JIT-compiled float ops.
     unsafe { enable_sse() };
+    // E1 finding #1: CPUID-probe SSE4.1/4.2 so the JIT can reject (not #UD)
+    // the rounding/popcnt arms on a CPU that lacks them.  No CR4 dependency,
+    // but must precede any compile_jit — this runs first, ahead of engine init.
+    unsafe { crate::jit::check_cpu_features() };
 
     fs::init();
     drivers::serial::init();

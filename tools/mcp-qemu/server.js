@@ -431,6 +431,14 @@ async function startQemu(waitForHalt, haltOnly) {
     '-d', 'guest_errors',
     '-s', '-S',
   ];
+  // CPU model.  The kernel's JIT gates SSE4.1/4.2 emission (roundss/roundsd/
+  // popcnt) on a CPUID check (E1 finding #1), so the guest's CPUID must reflect
+  // real capabilities.  QEMU's default x86 model under-reports them — it says
+  // no SSE4.1 even though KVM executes SSE4.1 on the host — which made the gate
+  // falsely reject f32.wasm's rounding ops.  `-cpu host` (KVM) passes the host
+  // CPU through so CPUID is accurate; TCG has no host to pass through, so it
+  // gets `-cpu max` (every emulated feature), matching tools/shadow_check.sh.
+  qemuArgs.push('-cpu', accel === 'kvm' ? 'host' : 'max');
   if (fs.existsSync(FS_IMG)) {
     qemuArgs.push(
       '-drive', `format=raw,file=${FS_IMG},id=fs0,if=none`,

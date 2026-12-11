@@ -2547,6 +2547,17 @@ pub fn spawn(name: &str, bytes: &'static [u8]) -> Result<usize, RunError> {
     crate::memory::allocator::arena_reset(slot);
     let _arena_guard = crate::memory::allocator::ArenaOwnerGuard::new(slot);
 
+    // E1 1.14: route this spawn's JIT code into the slot's code region so
+    // `destroy` reclaims it when the task dies (the buffer's small-module churn
+    // no longer walks forward forever).  Keyed on the local `slot` — *not*
+    // CURRENT_TASK_SLOT, which at `compile_jit` below is the caller's slot (the
+    // mid-task-spawn trap the restore at the end of this fn exists for).  The
+    // guard sets the region owner for the duration of the spawn and clears it on
+    // every exit path, so a failed spawn can never leave the owner pointing at a
+    // slot that never ran.  Reset first so a reused slot starts clean.
+    crate::jit::jit_region_reset(slot);
+    let _jit_guard = crate::jit::JitRegionGuard::new(slot);
+
     let module = load(bytes).map_err(RunError::Load)?;
 
     let min_pages = module.memory_section
@@ -2685,6 +2696,13 @@ pub fn destroy(handle: usize) {
         // that arena (overflowed allocations stay on the global heap and are
         // not reclaimed — partial reclaim, never a wrong address).
         crate::memory::allocator::arena_reset(handle);
+        // E1 1.14: reclaim the slot's JIT code region.  Same ordering rule as
+        // the arena above — the instance is dropped first and its JIT_CTX
+        // snapshot cleared (above), so nothing live references the region
+        // afterwards.  Code that spilled into the shared tail is *not*
+        // reclaimed (partial reclaim — the accepted graceful-fallback
+        // trade-off, exactly like an overflowed arena allocation).
+        crate::jit::jit_region_reset(handle);
         SLOT_MEM[handle].fill(0);
         // A killed task may have been frozen mid-flight by the watchdog;
         // drop any stale preempt state for the slot.

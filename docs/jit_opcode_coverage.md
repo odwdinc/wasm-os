@@ -19,7 +19,7 @@ since E1 Sprint 2) names any opcode that did reject.
 | Reference | `0xD0`..`0xD2` (`ref.null/is_func`..)` | minimal: null funcref handling |
 | i32 / i64 arithmetic | `0x6A`–`0x7F`, `0x8C`–`0x9F` | div/rem guarded: zero traps, `MIN / -1` wraps per spec (`emit_div_rem`) |
 | i32 / i64 comparisons | `0x45`–`0x5F` | 32-bit-safe encodings for i32 (`emit_test32`/`emit_icmp32`) |
-| Bitwise / bitwise-rot | `0x71`–`0x74`, `0x75`–`0x7E` | 32/64-bit encodings; `popcnt` needs SSE4.2 (unchecked CPU capability — see below) |
+| Bitwise / bitwise-rot | `0x71`–`0x74`, `0x75`–`0x7E` | 32/64-bit encodings; `popcnt` needs SSE4.2 — CPUID-gated since E1 Sprint 5, rejects when absent (see below) |
 | Conversions | `0xA7`–`0xC7` | see "compiled with a divergence" for `trunc_f*` |
 | f32 / f64 arithmetic | `0x92`–`0x95`, `0x98`–`0xA3`, `0xA6`, `0x8B`–`0x91`, `0x99`–`0xA0` comparisons, `0xB7`/`0xB8` conversions, `0xBC`–`0xBF` reinterprets | E1 Sprint 2 |
 | Saturating trunc | `0xFC` sub `0`–`7` | `emit_trunc_sat` |
@@ -42,10 +42,31 @@ since E1 Sprint 2) names any opcode that did reject.
   trap on NaN/out-of-range like the interpreter; it returns the indefinite
   `0x8000_0000`.  Same class as the `i64.trunc_*` deferral above; recorded
   rather than silently ignored.
-- `i32.popcnt` / `i64.popcnt`: emitted as correct SSE4.2 encodings, but the
-  kernel enables SSE via CR4 and never CPUID-checks SSE4.1/4.2 — on a CPU
-  without it these fault `#UD`.  Recorded as an unchecked CPU-capability
-  assumption (E1 finding #1), not reproduced on this host.
+
+## CPU-capability gated (E1 Sprint 5, finding #1)
+
+Some emitted instructions are above the SSE2 baseline the kernel's CR4
+enablement covers, so a boot-time CPUID leaf-1 probe
+(`jit::check_cpu_features` → `CPU_SSE41`/`CPU_SSE42`, `kernel/src/jit/mod.rs`)
+gates them; when the bit is absent the affected function **rejects** (loud trap
+on a JIT→JIT call, interpreter fallback when interpreter-dispatched) instead of
+faulting `#UD`.  The interpreter is unaffected — it uses `libm` software float
+and its own popcnt/clz/ctz paths — so it stays the oracle.
+
+| Instruction(s) | CPUID bit | Gate |
+|---|---|---|
+| `popcnt` (`i32.popcnt`/`i64.popcnt`) | SSE4.2 (`ECX[20]`) | reject when `!CPU_SSE42` |
+| `roundss`/`roundsd` (f32/f64 `ceil`/`floor`/`trunc`/`nearest`) | SSE4.1 (`ECX[19]`) | reject when `!CPU_SSE41` |
+
+Rejects are counted (`JIT_REJECT_NO_CPU_FEATURE`) and named by
+`[jit] reject stats:`.  No change on a CPU that has the bits (this host under
+KVM: `sse4.1=yes sse4.2=yes`).
+
+**Known limitation, deliberately not gated:** `lzcnt`/`tzcnt`
+(`i32/i64.clz`/`ctz`) are the same `#UD` class on a CPU without them, but their
+CPUID feature bit (ABM) could not be confirmed against the Intel SDM with
+confidence, so E1 Sprint 5 documented rather than guessed.  A base-CPU guest
+running a module that uses clz/ctz would fault; no current fixture does.
 
 ## Ground truth
 
@@ -53,7 +74,9 @@ Observed full-compile counts (zero rejects): `hello` 1/1, `fib` 2/2,
 `nes` 156/156, `gb` 249/249, `doom` 448/448, `f32` 47/47 (46 cases + `main`;
 the two `env` imports are not counted).  The coverage test
 pins `n == m` for `hello/fib/f32/div_edge/counter` and absolute counts for
-`hello`/`fib`.
+`hello`/`fib`.  These counts assume a CPU with SSE4.1/4.2 (the MCP QEMU now
+passes `-cpu host`); on a CPU without them the gate above rejects the
+affected functions instead, so e.g. `f32` would compile fewer than 47/47.
 
 ## Extending
 

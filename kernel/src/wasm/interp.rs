@@ -641,8 +641,13 @@ impl<'a> Interpreter<'a> {
     /// compile (unsupported opcodes, control flow, etc.) are left as `None`
     /// so the interpreter handles them as a fallback.
     ///
-    /// Allocates code from the global [`crate::jit::JIT_BUF`].  Safe to call
-    /// multiple times but will exhaust the JIT buffer on repeated calls.
+    /// Allocates code from the per-slot JIT code regions in
+    /// [`crate::jit::JIT_BUF`] (E1 1.14): the spawn sets the region owner so
+    /// this task's code carves from its own slot's region, which `destroy`
+    /// reclaims on task death.  A module bigger than its region spills into the
+    /// shared monotonic tail.  A `None` from `jit_alloc` (the whole buffer —
+    /// region *and* tail — full) leaves the remaining functions on the
+    /// interpreter fallback.
     pub fn compile_jit(&mut self) {
          #[cfg(feature = "kernel_jit")]
          {
@@ -832,6 +837,9 @@ impl<'a> Interpreter<'a> {
                     }
 
                     let Some(dst) = crate::jit::jit_alloc(code_size) else {
+                        // Whole buffer full: this slot's region *and* the
+                        // shared tail are exhausted (E1 1.14 — a region-full
+                        // alone spills to the tail, it does not fail here).
                         crate::println!("[jit] buffer exhausted at func {}", abs_idx);
                         break;
                     };
@@ -872,7 +880,7 @@ impl<'a> Interpreter<'a> {
             let compiled = self.jit_fns[self.import_count..]
                 .iter().filter(|f| f.is_some()).count();
             crate::println!("[jit] compiled {}/{} functions ({} bytes used), table_size={}",
-                compiled, self.body_count, crate::jit::jit_used(),
+                compiled, self.body_count, crate::jit::jit_used_total(),
                 unsafe { crate::jit::compile::JIT_WASM_TABLE_SIZE });
             // Diagnostic: list which defined functions are NOT JIT-compiled and why.
             // Helps spot the silent-no-op call target.
@@ -902,6 +910,9 @@ impl<'a> Interpreter<'a> {
                 // }
                 if JIT_REJECT_TOO_MANY_LOCALS > 0 {
                     crate::println!("[jit] reject too_many_locals={}", JIT_REJECT_TOO_MANY_LOCALS);
+                }
+                if JIT_REJECT_NO_CPU_FEATURE > 0 {
+                    crate::println!("[jit] reject no_cpu_feature={}", JIT_REJECT_NO_CPU_FEATURE);
                 }
                 let ops = &JIT_REJECT_OPS;
                 if ops.iter().any(|&c| c > 0) {
