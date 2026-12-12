@@ -645,13 +645,6 @@ void WI_Drawer(void) {
     // Draw intermission
 }
 
-// ========== Player think (should be in p_user.c) ==========
-void P_PlayerThink(player_t* player) {
-    // This should be implemented in DOOM code, not here
-    // But we need to provide a stub to satisfy linker
-    (void)player;
-}
-
 // ========== Sound Implementation (Stub) ==========
 void I_InitSound(void) {
     // No sound in initial port

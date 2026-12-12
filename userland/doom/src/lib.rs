@@ -8,6 +8,8 @@ extern "C" {
     fn print(ptr: *const u8, len: i32);
     fn exit(code: i32);
     fn args_get(ptr: *mut u8, cap: i32) -> i32;
+    fn task_self() -> i32;
+    fn input_focus(handle: i32) -> i32;
 
     // DOOM C functions
     fn D_DoomMain();
@@ -46,70 +48,59 @@ static ALLOC: wee_alloc::WeeAlloc = wee_alloc::WeeAlloc::INIT;
 #[no_mangle]
 pub extern "C" fn main() {
     unsafe {
-        // Get command-line arguments using args_get
-        // First call to get size
-        let arg_size = args_get(core::ptr::null_mut(), 0);
-        
-        // Default: no arguments (IdentifyVersion auto-detects the IWAD);
-        // a `.wad` token in the task's args overrides via `-file`.
-        let mut default_used = true;
-        
-        if arg_size > 0 {
-            // Allocate buffer on stack (max 256 bytes for args)
-            const MAX_ARGS_SIZE: usize = 256;
-            let mut buffer = [0u8; MAX_ARGS_SIZE];
-            let cap = if arg_size > MAX_ARGS_SIZE as i32 { 
-                MAX_ARGS_SIZE as i32 
-            } else { 
-                arg_size 
-            };
-            
-            let actual_size = args_get(buffer.as_mut_ptr(), cap);
-            if actual_size > 0 {
-                // Simple parser: look for a .wad token
-                let mut i = 0;
-                while i < actual_size as usize && i < MAX_ARGS_SIZE {
-                    // Skip whitespace
-                    while i < actual_size as usize && buffer[i].is_ascii_whitespace() {
-                        i += 1;
-                    }
-                    
-                    if i >= actual_size as usize {
-                        break;
-                    }
-                    
-                    let start = i;
-                    // Find end of token
-                    while i < actual_size as usize && !buffer[i].is_ascii_whitespace() {
-                        i += 1;
-                    }
-                    
-                    let token = &buffer[start..i];
-                    if !token.is_empty() {
-                        // Check if it's a WAD file
-                        if token.len() >= 4 && &token[token.len()-4..] == b".wad" {
-                            // We can't change args array elements, so we'll create new array
-                            let custom_args: [&[u8]; 4] = [b"doom", b"-file", token, b""];
-                            set_doom_args(&custom_args, 3);
-                            default_used = false;
-                            break;
-                        }
-                    }
-                }
-                
+        // Launch args are stored null-separated by the kernel's `set_args`,
+        // so split on NUL (the same convention nes-wasm reads).
+        const MAX_ARGS_SIZE: usize = 256;
+        let mut buffer = [0u8; MAX_ARGS_SIZE];
+        let arg_size = args_get(buffer.as_mut_ptr(), MAX_ARGS_SIZE as i32);
+        // `host_args_get` returns the stored length without copying when the
+        // caller's buffer is too small, so a length beyond the buffer means
+        // "no usable args" rather than a truncated copy.
+        let raw: &[u8] = if arg_size > 0 && (arg_size as usize) <= MAX_ARGS_SIZE {
+            &buffer[..arg_size as usize]
+        } else {
+            &[]
+        };
+        // Build DOOM's argv.  `doom` is argv[0] and every launch token follows,
+        // so DOOM's own `M_CheckParm` can read them (`-warp`, `-nomonsters`,
+        // `-skill`, ...).  A `.wad` token becomes `-file <token>` — DOOM's
+        // documented way to add a PWAD; with no token at all DOOM's
+        // IdentifyVersion auto-detects the IWAD from the FAT root (shareware
+        // refuses `-file` outright, which is why this is opt-in).
+        let mut argv: [&[u8]; 8] = [b"doom"; 8];
+        let mut count = 1usize;
+        let mut keyboard_mode = false;
+        for token in raw.split(|&b| b == 0) {
+            if token.is_empty() {
+                continue;
+            }
+            if token == b"keyboard" {
+                keyboard_mode = true;
+            }
+            if count + 2 >= argv.len() {
+                break;
+            }
+            if token.len() >= 4 && &token[token.len() - 4..] == b".wad" {
+                argv[count] = b"-file";
+                count += 1;
+            }
+            argv[count] = token;
+            count += 1;
+        }
+        set_doom_args(&argv, count);
+
+        // `task-run doom.wasm keyboard` — focus this task so the kernel's
+        // keyboard router drives the gamepad API without the window manager
+        // (standalone play; the same convention nes-wasm uses).  Under the WM
+        // the window manager owns focus instead.  No-op in the synchronous
+        // `run` context, where `task_self` returns -10.
+        if keyboard_mode {
+            let self_handle = task_self();
+            if self_handle >= 0 {
+                input_focus(self_handle);
             }
         }
 
-        if default_used {
-            // No `-file`: DOOM's IdentifyVersion auto-detects the IWAD from
-            // the FAT root (shareware -> doom1.wad), and shareware refuses
-            // `-file` outright ("You cannot -file with the shareware
-            // version").  A custom `.wad` token above passes `-file`, which
-            // is DOOM's documented way to add a PWAD to registered/commercial.
-            let args: [&[u8]; 1] = [b"doom"];
-            set_doom_args(&args, 1);
-        }
-        
         // Run DOOM (never returns)
         D_DoomMain();
     }
