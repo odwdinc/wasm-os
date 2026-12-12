@@ -57,6 +57,9 @@ extern "C" {
     fn gamepad_state() -> i32;
     fn uptime_ms() -> i32;
     fn wasm_opcount() -> i64;
+    fn args_get(ptr: i32, cap: i32) -> i32;
+    fn task_self() -> i32;
+    fn input_focus(handle: i32) -> i32;
 }
 
 // ── Global allocator ──────────────────────────────────────────────────────────
@@ -397,10 +400,39 @@ fn print_title(rom: &[u8]) {
     }
 }
 
+/// `task-run gb.wasm keyboard` — focus the Game Boy task itself so the kernel's
+/// keyboard router drives the gamepad API even without the window manager
+/// (standalone play; the same convention `nes-wasm` and `doom` use).  Without
+/// the arg the WM manages focus (click the gb window).  Ctrl+C still kills the
+/// task (the router never routes it), and focus auto-clears when the task dies.
+/// A no-op under the synchronous `run` context (`task_self` returns -10 there
+/// — no routing exists anyway).
+fn enable_keyboard_mode() {
+    let mut buf = [0u8; 128];
+    let n = unsafe { args_get(buf.as_mut_ptr() as i32, buf.len() as i32) };
+    // `host_args_get` returns the stored length without copying when the
+    // caller's buffer is too small, so a length beyond the buffer means "no
+    // usable args" rather than a truncated copy (the doom convention).
+    if n <= 0 || n as usize > buf.len() {
+        return;
+    }
+    let args = &buf[..n as usize];
+    // args are null-separated (kernel `set_args`); look for the mode token.
+    if !args.split(|&b| b == 0).any(|a| a == b"keyboard") {
+        return;
+    }
+    let self_handle = unsafe { task_self() };
+    if self_handle >= 0 {
+        unsafe { input_focus(self_handle) };
+    }
+}
+
 // ── Entry point ───────────────────────────────────────────────────────────────
 #[no_mangle]
 pub extern "C" fn main() {
     dbg_printf!("[gb] starting\n");
+
+    enable_keyboard_mode();
 
     const NAME: &[u8] = b"game.gb";
     let rom = match load_rom(NAME) {
