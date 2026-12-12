@@ -298,11 +298,17 @@ loop, so the ctx snapshot `spawn` takes right after always reflects this module.
       in `userland/wm/src/core.rs`, derived from the *same* `hit()` /
       `resize_mask()` the press path uses (NS top/bottom, EW left/right,
       diagonal corners, I-beam over console text only); the WM's draw half
-      picks the 8×11 bitmap per shape.  Two host tests
-      (`wasm-test/tests/wm_core.rs`, 94/94) cover edges/corners/content and
-      the console-vs-GUI I-beam rule; live under KVM the NS arrow renders over
-      a window's top edge, and both golden selftests (`SELFTEST PASS`,
-      `DE_SELFTEST PASS`) stay green.
+      picks the 8×11 bitmap per shape.  Host tests
+      (`wasm-test/tests/wm_core.rs`) cover edges/corners/content, the
+      console-vs-GUI I-beam rule, and the border geometry (`dilate8_grow`);
+      live under KVM the NS arrow renders over a window's top edge, and both
+      golden selftests (`SELFTEST PASS`, `DE_SELFTEST PASS`) stay green.
+      **Follow-up (same day): a one-pixel border.**  A white shape on white
+      window content was invisible, so every shape is now drawn with a black
+      outline: the pure `dilate8_grow` (one-pixel dilation, grown by a ring so
+      the border survives where the shape touches the sprite's edge) paints
+      first, the fill over it.  The bitmaps moved into the WM core so shapes
+      and border geometry stay one host-tested source.
 - [ ] **Gamepad source expansion (2.9, optional):** with the API in place, a
       real USB/Bluetooth gamepad driver becomes a *source* that feeds the same
       state layer; otherwise keyboard mapping is sufficient for the emulators.

@@ -19,7 +19,7 @@ mod draw;
 
 use wm_core::{
     Cursor, CursorShape, Layout, MAX_WINDOWS, MENUBAR_H, MENU_NONE, NO_DRAG, Rect, WmState,
-    BTN_LEFT, CURSOR_SCALE, EDGE_RIGHT, FOCUS_NONE,
+    BTN_LEFT, CURSOR_H, CURSOR_SCALE, EDGE_RIGHT, FOCUS_NONE,
 };
 use wm_core::{dropdown_rect, menu_items};
 // DE epic (Sprint 1) — desktop icons + launch/kill.
@@ -73,6 +73,10 @@ const MENUBAR_BG: u32 = 0x00_00_00;
 const MENUBAR_FG: u32 = 0xFF_FF_FF;
 /// Cursor arrow color (white reads on both the gray desktop and the dark bar).
 const CURSOR_COLOR: u32 = 0xFF_FF_FF;
+/// Cursor border color (E2 Sprint 4 follow-up): a one-pixel black outline
+/// drawn under the fill, so the pointer stays legible on *white* window
+/// content too — a white shape alone vanished there.
+const CURSOR_OUTLINE: u32 = 0x00_00_00;
 /// Menu-text scale (16 px glyphs, readable at 720p in a 24 px bar).
 const MENU_SCALE: i32 = 2;
 
@@ -86,12 +90,6 @@ const MONO_SCALE: i32 = 6;
 /// Max characters of an icon name the label may show (cell width / 8 px).
 /// Longer basenames are truncated for display; the spawn name stays whole.
 const ICON_LABEL_MAX: usize = (ICON_CELL_W / 8) as usize;
-
-/// Cursor arrow: 8 wide × 11 tall, bit 7 = leftmost pixel.  A wedge pointing
-/// up-left (the classic pointer head); rows 8–10 are headroom for a tail.
-const CURSOR_ARROW: [u8; 11] = [
-    0x80, 0xC0, 0xE0, 0xF0, 0xF8, 0xFC, 0xFE, 0xFF, 0x00, 0x00, 0x00,
-];
 
 /// Apple-menu glyph placeholder — an 8×8 blob (Sprint 4 replaces it with a
 /// real, working menu).
@@ -231,34 +229,24 @@ fn draw_menubar(w: i32) {
     }
 }
 
-/// Cursor shapes (E2 epic, Sprint 4, item 2.6): 8 wide × 11 tall bitmaps at
-/// [`CURSOR_SCALE`], same drawing path as [`CURSOR_ARROW`].  The shape itself
-/// is the WM core's pure decision ([`WmState::cursor_shape_at`]); these are
-/// only its pixels — a minimal set (arrow, I-beam, NS/EW/diagonal resize),
-/// full theming stays in E6.
-const CURSOR_IBAR: [u8; 11] = [
-    0x3C, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x3C, 0x00,
-];
-const CURSOR_RESIZE_NS: [u8; 11] = [
-    0x18, 0x3C, 0x7E, 0x18, 0x18, 0x18, 0x18, 0x7E, 0x3C, 0x18, 0x00,
-];
-const CURSOR_RESIZE_EW: [u8; 11] = [
-    0x00, 0x00, 0x66, 0x7E, 0xFF, 0x7E, 0x66, 0x00, 0x00, 0x00, 0x00,
-];
-const CURSOR_RESIZE_DIAG: [u8; 11] = [
-    0xC0, 0x80, 0x20, 0x10, 0x10, 0x08, 0x08, 0x04, 0x02, 0x03, 0x01,
-];
-
 /// The cursor at the given position, drawn in the shape the core derived for
-/// that position (E2 Sprint 4, item 2.6).
+/// that position (E2 Sprint 4, item 2.6) with a one-pixel border under the
+/// fill so it reads on light *and* dark backgrounds (Sprint 4 follow-up).
+/// The bitmaps live in the WM core (`CURSOR_ARROW`, `CURSOR_IBAR`, …) so the
+/// shapes and the border geometry stay one host-tested source.
 fn draw_cursor(c: &Cursor, shape: CursorShape) {
     let bits = match shape {
-        CursorShape::Arrow      => &CURSOR_ARROW,
-        CursorShape::IBeam      => &CURSOR_IBAR,
-        CursorShape::ResizeNS   => &CURSOR_RESIZE_NS,
-        CursorShape::ResizeEW   => &CURSOR_RESIZE_EW,
-        CursorShape::ResizeDiag => &CURSOR_RESIZE_DIAG,
+        CursorShape::Arrow      => &wm_core::CURSOR_ARROW,
+        CursorShape::IBeam      => &wm_core::CURSOR_IBAR,
+        CursorShape::ResizeNS   => &wm_core::CURSOR_RESIZE_NS,
+        CursorShape::ResizeEW   => &wm_core::CURSOR_RESIZE_EW,
+        CursorShape::ResizeDiag => &wm_core::CURSOR_RESIZE_DIAG,
     };
+    // Border pass: the shape dilated by one pixel (grown ring), drawn at
+    // (x - scale, y - scale) so the ring lands around the fill below.
+    let mut outline = [0u8; (CURSOR_H + 2) as usize];
+    wm_core::dilate8_grow(bits, &mut outline);
+    draw_bitmap(c.x - CURSOR_SCALE, c.y - CURSOR_SCALE, &outline, CURSOR_SCALE, CURSOR_OUTLINE);
     draw_bitmap(c.x, c.y, bits, CURSOR_SCALE, CURSOR_COLOR);
 }
 

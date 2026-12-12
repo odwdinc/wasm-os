@@ -1861,3 +1861,61 @@ fn cursor_shape_is_an_ibeam_over_console_text_only() {
     s.mark_gui(idx, 0, 160, 144);
     assert_eq!(s.cursor_shape_at(cx, cy), CursorShape::Arrow);
 }
+
+#[test]
+fn dilate8_grow_preserves_the_shape_and_adds_a_full_border() {
+    // E2 Sprint 4 follow-up: the cursor's one-pixel border geometry.
+    let mut out = [0u8; (CURSOR_H + 2) as usize];
+
+    // An empty shape dilates to empty.
+    let empty = [0u8; CURSOR_H as usize];
+    dilate8_grow(&empty, &mut out);
+    assert!(out.iter().all(|&b| b == 0));
+
+    // The arrow: every input pixel survives at (row + 1, col), and every
+    // output pixel has a set neighbour-or-self in the input — i.e. the ring
+    // is exactly the shape dilated, nothing invented.
+    dilate8_grow(&CURSOR_ARROW, &mut out);
+    for (row, &bits) in CURSOR_ARROW.iter().enumerate() {
+        assert_eq!(out[row + 1] & bits, bits, "row {row} lost pixels");
+    }
+    // The shape touches the sprite's top edge (row 0 = 0x80), so the grown
+    // ring must still carry a border above it.
+    assert_ne!(out[0], 0, "the top border must exist despite the edge touch");
+    for row in 0..out.len() {
+        let m = out[row];
+        if m == 0 { continue; }
+        let r = row as i32 - 1;
+        let mut supported = false;
+        for col in 0..8 {
+            if (m >> (7 - col)) & 1 == 0 { continue; }
+            let c = col as i32 - 1;
+            for dr in -1..=1 {
+                for dc in -1..=1 {
+                    let (rr, cc) = (r + dr, c + dc);
+                    if rr < 0 || rr >= CURSOR_H as i32 || cc < 0 || cc > 7 { continue; }
+                    if (CURSOR_ARROW[rr as usize] >> (7 - cc as u32)) & 1 == 1 {
+                        supported = true;
+                    }
+                }
+            }
+        }
+        assert!(supported, "row {row} of the border has a pixel with no source");
+    }
+}
+
+#[test]
+fn dilate8_grow_of_a_single_pixel_covers_its_neighbourhood() {
+    // One pixel at (row 0, col 0) → a 3×3 block in the grown ring, and the
+    // block's own corner pixels exist because the ring grows by one side.
+    let bits = [0x80u8, 0x00, 0x00];
+    let mut out = [0u8; 5];
+    dilate8_grow(&bits, &mut out);
+    // A single pixel dilates to its 3×3 neighbourhood: in the grown ring that
+    // is sprite rows -1..1 → ring rows 0..2, sprite cols -1..1 → ring cols 0..2.
+    assert_eq!(out[0], 0xE0);
+    assert_eq!(out[1], 0xE0);
+    assert_eq!(out[2], 0xE0);
+    assert_eq!(out[3], 0x00);
+    assert_eq!(out[4], 0x00);
+}

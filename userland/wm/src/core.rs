@@ -21,6 +21,34 @@ pub const CURSOR_W: i32 = 8;
 pub const CURSOR_H: i32 = 11;
 pub const CURSOR_SCALE: i32 = 2;
 
+/// Cursor bitmaps (E2 epic, Sprint 4): 8 wide × [`CURSOR_H`] tall, bit 7 =
+/// leftmost pixel — the same "raw pixel rows drawn as `fb_rect` blocks" trick
+/// as the 5×7 monogram font.  They live here (not in the draw half) so the
+/// border geometry ([`dilate8_grow`]) and the shapes are one host-tested
+/// source; the WM's draw half only paints them.
+///
+/// A wedge pointing up-left (the classic pointer head); rows 8–10 are
+/// headroom for a tail.
+pub const CURSOR_ARROW: [u8; 11] = [
+    0x80, 0xC0, 0xE0, 0xF0, 0xF8, 0xFC, 0xFE, 0xFF, 0x00, 0x00, 0x00,
+];
+/// I-beam — over a console window's text content.
+pub const CURSOR_IBAR: [u8; 11] = [
+    0x3C, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x3C, 0x00,
+];
+/// Vertical double arrow — top/bottom resize edges.
+pub const CURSOR_RESIZE_NS: [u8; 11] = [
+    0x18, 0x3C, 0x7E, 0x18, 0x18, 0x18, 0x18, 0x7E, 0x3C, 0x18, 0x00,
+];
+/// Horizontal double arrow — left/right resize edges.
+pub const CURSOR_RESIZE_EW: [u8; 11] = [
+    0x00, 0x00, 0x66, 0x7E, 0xFF, 0x7E, 0x66, 0x00, 0x00, 0x00, 0x00,
+];
+/// Diagonal double arrow — resize corners.
+pub const CURSOR_RESIZE_DIAG: [u8; 11] = [
+    0xC0, 0x80, 0x20, 0x10, 0x10, 0x08, 0x08, 0x04, 0x02, 0x03, 0x01,
+];
+
 /// Button-mask bits, matching the `env.mouse_state` packing.
 pub const BTN_LEFT: u32 = 1;
 pub const BTN_RIGHT: u32 = 2;
@@ -686,6 +714,44 @@ pub enum CursorShape {
     ResizeDiag,
     /// I-beam — over a console window's text content.
     IBeam,
+}
+
+/// One-pixel dilation, grown by one row/column on every side (E2 Sprint 4
+/// follow-up): a pixel is set in the result if it or any of its eight
+/// neighbours is set in `bits`.  This is the cursor's border geometry — the
+/// WM paints the dilated shape in black *under* the shape's fill, so the
+/// pointer stays legible on both the gray desktop and white window content
+/// (a white shape on a white window was invisible).  Growing the box means
+/// the border survives where the shape touches the sprite's edge.
+///
+/// Pure and host-tested (`wasm-test/tests/wm_core.rs`); width fixed at
+/// [`CURSOR_W`] = 8, height is `bits.len()`, and `out` must be
+/// `bits.len() + 2` bytes.  The caller draws `out` at `(x - scale, y - scale)`
+/// so its extra ring lands around `bits` at `(x, y)`.
+pub fn dilate8_grow(bits: &[u8], out: &mut [u8]) {
+    let h = bits.len() as i32;
+    for row in 0..out.len() {
+        let r = row as i32 - 1; // `out`'s row 0 is the sprite's row -1
+        let mut m = 0u8;
+        for col in 0..8 {
+            let c = col as i32 - 1;
+            let mut set = false;
+            for dr in -1..=1 {
+                for dc in -1..=1 {
+                    let rr = r + dr;
+                    let cc = c + dc;
+                    if rr < 0 || rr >= h || cc < 0 || cc > 7 { continue; }
+                    if (bits[rr as usize] >> (7 - cc as u32)) & 1 == 1 {
+                        set = true;
+                        break;
+                    }
+                }
+                if set { break; }
+            }
+            if set { m |= 1u8 << (7 - col as u32); }
+        }
+        out[row] = m;
+    }
 }
 
 /// What a press landed on inside a window.
