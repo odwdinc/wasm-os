@@ -1825,3 +1825,39 @@ fn focused_window_of_a_dead_task_is_not_an_input_target() {
     s.close(0);
     assert_eq!(s.input_target(), None);
 }
+
+#[test]
+fn cursor_shape_tracks_resize_edges_and_corners() {
+    // E2 Sprint 4 (2.6): the pointer's shape is derived from the same
+    // hit-testing the press path uses.
+    let mut s = WmState::new(1280, 720);
+    s.layout(Layout::Selftest); // win1 (100,100,320,200) z=1; win2 (200,180,320,200) z=2
+    // win2 rect (200,180)-(520,380); resize zone is 8 px inside each edge.
+    assert_eq!(s.cursor_shape_at(300, 182), CursorShape::ResizeNS);
+    assert_eq!(s.cursor_shape_at(300, 376), CursorShape::ResizeNS);
+    assert_eq!(s.cursor_shape_at(202, 300), CursorShape::ResizeEW);
+    assert_eq!(s.cursor_shape_at(516, 300), CursorShape::ResizeEW);
+    // A corner sets two edge bits → diagonal.
+    assert_eq!(s.cursor_shape_at(202, 182), CursorShape::ResizeDiag);
+    assert_eq!(s.cursor_shape_at(516, 376), CursorShape::ResizeDiag);
+    // Inside content (unbound window) and off every window: arrow.
+    assert_eq!(s.cursor_shape_at(300, 300), CursorShape::Arrow);
+    assert_eq!(s.cursor_shape_at(900, 600), CursorShape::Arrow);
+    // The title bar is not a resize edge.
+    assert_eq!(s.cursor_shape_at(300, 190), CursorShape::Arrow);
+}
+
+#[test]
+fn cursor_shape_is_an_ibeam_over_console_text_only() {
+    let mut s = WmState::new(1280, 720);
+    s.add_icon(b"hello");
+    s.complete_spawn(0, 3); // console window bound to task 3
+    let idx = s.windows.iter().position(|w| w.is_some()).unwrap();
+    let r = s.windows[idx].unwrap().rect();
+    let cx = r.x + r.w / 2;
+    let cy = r.y + TITLEBAR_H + 5; // inside the console text area
+    assert_eq!(s.cursor_shape_at(cx, cy), CursorShape::IBeam);
+    // Once the window is a GUI window its content is app pixels, not text.
+    s.mark_gui(idx, 0, 160, 144);
+    assert_eq!(s.cursor_shape_at(cx, cy), CursorShape::Arrow);
+}

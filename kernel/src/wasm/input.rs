@@ -135,6 +135,27 @@ impl EventQueue {
             len:  0,
         }
     }
+
+    /// Offset (counted from `head`) of the oldest queued mouse **move**, or
+    /// `None` when the queue holds none.  Used by the queue-fairness rule in
+    /// [`InputState::push`]: a move is the only event type a full queue may
+    /// sacrifice to let a key in.
+    fn first_move(&self) -> Option<usize> {
+        (0..self.len).find(|k| {
+            self.evs[(self.head + k) % INPUT_QUEUE_CAP].kind == EV_MOUSE_MOVE
+        })
+    }
+
+    /// Remove the element `offset` places behind `head`, shifting everything
+    /// after it one slot down so FIFO order survives.  O(cap) = 32 per
+    /// evicted event — the queue is tiny and this runs on the input path.
+    fn remove_at(&mut self, offset: usize) {
+        for k in offset..self.len - 1 {
+            self.evs[(self.head + k) % INPUT_QUEUE_CAP] =
+                self.evs[(self.head + k + 1) % INPUT_QUEUE_CAP];
+        }
+        self.len -= 1;
+    }
 }
 
 // ── State ─────────────────────────────────────────────────────────────────────
@@ -185,10 +206,24 @@ impl InputState {
 
     /// Push one event into `handle`'s queue.  Returns `false` for an
     /// out-of-range slot or a full queue (the incoming event is dropped).
+    ///
+    /// E2 epic (Sprint 4, item 2.7) — **queue fairness**: a *key* is never
+    /// dropped while a mouse **move** is still queued.  A move is the one
+    /// event type whose loss is harmless — the pointer's position is a
+    /// latest-wins sample and the next move supersedes it — so a full queue
+    /// evicts its oldest move to make room for the key.  Buttons, keys and
+    /// gamepad events keep plain FIFO semantics, and a key push into a queue
+    /// with no move to evict still drops, as before.  This is what keeps a
+    /// mouse-move flood from starving the keyboard in a polling app.
     pub fn push(&mut self, handle: usize, ev: Event) -> bool {
         if handle >= INPUT_SLOTS { return false; }
         let q = &mut self.queues[handle];
-        if q.len == INPUT_QUEUE_CAP { return false; }
+        if q.len == INPUT_QUEUE_CAP {
+            match q.first_move() {
+                Some(offset) => q.remove_at(offset),
+                None         => return false,
+            }
+        }
         q.evs[(q.head + q.len) % INPUT_QUEUE_CAP] = ev;
         q.len += 1;
         true
@@ -230,9 +265,11 @@ impl InputState {
     ///
     /// Returns `true` when the event was *consumed* — i.e. a focus is set
     /// (so the shell queues must not also see the key).  A full focused
-    /// queue still consumes: the key is dropped, exactly like the shell
-    /// queues drop overflow.  With no focus set, returns `false` and the
-    /// caller enqueues to the shell as before.
+    /// queue still consumes: under the Sprint-4 fairness rule the key
+    /// evicts the queue's oldest mouse move, and is dropped only when the
+    /// queue holds no move (as the shell queues drop overflow).  With no
+    /// focus set, returns `false` and the caller enqueues to the shell as
+    /// before.
     ///
     /// A *release* event (`MOD_RELEASE` in `b`, E2 epic Sprint 0) is never
     /// queued — it returns `true` (consumed) and the gamepad layer clears

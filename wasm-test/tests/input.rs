@@ -11,7 +11,8 @@
 mod input;
 
 use input::{Event, InputState, INPUT_QUEUE_CAP,
-            INPUT_SLOTS, EV_KEY, EV_MOUSE_MOVE, KEY_UP, KEY_ENTER, MOD_SHIFT, MOD_CTRL};
+            INPUT_SLOTS, EV_KEY, EV_MOUSE_MOVE, EV_MOUSE_BUTTON,
+            KEY_UP, KEY_ENTER, MOD_SHIFT, MOD_CTRL};
 
 const FOCUSED: usize = 1;
 const OTHER: usize = 2;
@@ -45,6 +46,70 @@ fn queue_full_drops_incoming_keeps_existing() {
     assert_eq!(first.a, 0); // the dropped 999 never got in
     // After a pop there's room again.
     assert!(s.push(OTHER, Event { kind: EV_KEY, a: 999, b: 0 }));
+}
+
+#[test]
+fn mouse_move_flood_cannot_starve_keys() {
+    // E2 Sprint 4 (2.7): a queue saturated with mouse moves must still
+    // accept keys — each key evicts the oldest move instead of being dropped.
+    let mut s = InputState::new();
+    for i in 0..INPUT_QUEUE_CAP {
+        assert!(s.push(OTHER, Event { kind: EV_MOUSE_MOVE, a: i as u16, b: 0 }), "slot {i}");
+    }
+    assert!(s.push(OTHER, Event { kind: EV_KEY, a: b'x' as u16, b: 0 }));
+    assert_eq!(s.queued(OTHER), INPUT_QUEUE_CAP);
+    // The evicted one is the *oldest* move; FIFO order otherwise intact.
+    let first = s.pop(OTHER).unwrap();
+    assert_eq!(first, Event { kind: EV_MOUSE_MOVE, a: 1, b: 0 });
+    // Drain the rest: the key is still queued, at the tail.
+    let mut seen_key = false;
+    for _ in 0..INPUT_QUEUE_CAP - 1 {
+        match s.pop(OTHER).unwrap() {
+            Event { kind: EV_KEY, .. } => seen_key = true,
+            _ => {}
+        }
+    }
+    assert!(seen_key, "the key must survive a full move queue");
+    assert!(s.pop(OTHER).is_none());
+}
+
+#[test]
+fn key_push_into_full_queue_with_no_move_still_drops() {
+    // Fairness only sacrifices moves: a queue full of keys/buttons drops the
+    // incoming key exactly as before.
+    let mut s = InputState::new();
+    for i in 0..INPUT_QUEUE_CAP {
+        let kind = if i % 2 == 0 { EV_KEY } else { EV_MOUSE_BUTTON };
+        assert!(s.push(OTHER, Event { kind, a: i as u16, b: 0 }), "slot {i}");
+    }
+    assert!(!s.push(OTHER, Event { kind: EV_KEY, a: 999, b: 0 }));
+    assert_eq!(s.queued(OTHER), INPUT_QUEUE_CAP);
+    let first = s.pop(OTHER).unwrap();
+    assert_eq!(first.a, 0); // the dropped 999 never got in
+}
+
+#[test]
+fn fairness_eviction_preserves_order_and_wraps() {
+    // Wrap the ring head first, then evict from the middle: order must stay
+    // FIFO across the wrap.
+    let mut s = InputState::new();
+    for i in 0..8 {
+        s.push(OTHER, Event { kind: EV_KEY, a: i as u16, b: 0 });
+        s.pop(OTHER).unwrap(); // advance head without filling
+    }
+    for i in 100..100 + INPUT_QUEUE_CAP {
+        let kind = if i % 3 == 0 { EV_MOUSE_MOVE } else { EV_KEY };
+        assert!(s.push(OTHER, Event { kind, a: (i % 100) as u16, b: 0 }));
+    }
+    // Full now; a key evicts the oldest move (i=102 → a=2).
+    assert!(s.push(OTHER, Event { kind: EV_KEY, a: 999, b: 0 }));
+    let mut seen = Vec::new();
+    while let Some(e) = s.pop(OTHER) { seen.push(e.a); }
+    assert!(seen.contains(&0), "the oldest key (a=0) survives the eviction");
+    assert!(seen.contains(&999), "the fair key is queued");
+    // The evicted move (a=2) is gone, every other event present exactly once.
+    assert!(!seen.contains(&2));
+    assert_eq!(seen.len(), INPUT_QUEUE_CAP);
 }
 
 #[test]

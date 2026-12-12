@@ -670,6 +670,24 @@ pub const EDGE_RIGHT: u32 = 2;
 pub const EDGE_TOP: u32 = 4;
 pub const EDGE_BOTTOM: u32 = 8;
 
+/// Cursor shape (E2 epic, Sprint 4, item 2.6): the pointer's appearance is
+/// derived from the same hit-testing the press path uses, so a shape can never
+/// disagree with what pressing there would do.  Rendering lives in the WM's
+/// draw half; this is the pure decision.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CursorShape {
+    /// Default arrow.
+    Arrow,
+    /// Vertical double arrow — top/bottom resize edges.
+    ResizeNS,
+    /// Horizontal double arrow — left/right resize edges.
+    ResizeEW,
+    /// Diagonal double arrow — resize corners (both edge bits set).
+    ResizeDiag,
+    /// I-beam — over a console window's text content.
+    IBeam,
+}
+
 /// What a press landed on inside a window.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum HitRegion {
@@ -2272,6 +2290,46 @@ impl WmState {
             }
         }
         best.map(|(i, r, _)| (i, r))
+    }
+
+    /// The cursor shape at `(x, y)` (E2 epic, Sprint 4, item 2.6).
+    ///
+    /// Pure, and driven by the *same* hit-testing the press path uses —
+    /// [`WmState::hit`] plus [`Window::resize_mask`] — so the shape a press
+    /// would act on is the shape the user sees.  Inside a window's resize
+    /// zone: NS on the top/bottom edges, EW on left/right, diagonal on
+    /// corners (both edge bits set).  Over a console window's content (a
+    /// task-bound, non-GUI window) an I-beam; arrow everywhere else.
+    pub fn cursor_shape_at(&self, x: i32, y: i32) -> CursorShape {
+        let (idx, region) = match self.hit(x, y) {
+            Some(v) => v,
+            None => return CursorShape::Arrow,
+        };
+        match region {
+            HitRegion::Resize => {
+                let m = match self.windows[idx].as_ref() {
+                    Some(w) => w.resize_mask(x, y),
+                    None    => 0,
+                };
+                let horiz = m & (EDGE_LEFT | EDGE_RIGHT);
+                let vert = m & (EDGE_TOP | EDGE_BOTTOM);
+                if horiz != 0 && vert != 0 {
+                    CursorShape::ResizeDiag
+                } else if vert != 0 {
+                    CursorShape::ResizeNS
+                } else {
+                    CursorShape::ResizeEW
+                }
+            }
+            HitRegion::Content => {
+                let console = match self.windows[idx].as_ref() {
+                    Some(w) => w.task.is_some() && !self.gui[idx].is_gui(),
+                    None    => false,
+                };
+                if console { CursorShape::IBeam } else { CursorShape::Arrow }
+            }
+            _ => CursorShape::Arrow,
+        }
     }
 
     /// Menu-bar item whose hit rect contains `(x, y)`, if any.

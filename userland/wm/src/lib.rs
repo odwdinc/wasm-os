@@ -18,8 +18,8 @@ mod wm_core;
 mod draw;
 
 use wm_core::{
-    Cursor, Layout, MAX_WINDOWS, MENUBAR_H, MENU_NONE, NO_DRAG, Rect, WmState, BTN_LEFT,
-    CURSOR_SCALE, EDGE_RIGHT, FOCUS_NONE,
+    Cursor, CursorShape, Layout, MAX_WINDOWS, MENUBAR_H, MENU_NONE, NO_DRAG, Rect, WmState,
+    BTN_LEFT, CURSOR_SCALE, EDGE_RIGHT, FOCUS_NONE,
 };
 use wm_core::{dropdown_rect, menu_items};
 // DE epic (Sprint 1) — desktop icons + launch/kill.
@@ -231,9 +231,35 @@ fn draw_menubar(w: i32) {
     }
 }
 
-/// Cursor arrow at the given position.
-fn draw_cursor(c: &Cursor) {
-    draw_bitmap(c.x, c.y, &CURSOR_ARROW, CURSOR_SCALE, CURSOR_COLOR);
+/// Cursor shapes (E2 epic, Sprint 4, item 2.6): 8 wide × 11 tall bitmaps at
+/// [`CURSOR_SCALE`], same drawing path as [`CURSOR_ARROW`].  The shape itself
+/// is the WM core's pure decision ([`WmState::cursor_shape_at`]); these are
+/// only its pixels — a minimal set (arrow, I-beam, NS/EW/diagonal resize),
+/// full theming stays in E6.
+const CURSOR_IBAR: [u8; 11] = [
+    0x3C, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x3C, 0x00,
+];
+const CURSOR_RESIZE_NS: [u8; 11] = [
+    0x18, 0x3C, 0x7E, 0x18, 0x18, 0x18, 0x18, 0x7E, 0x3C, 0x18, 0x00,
+];
+const CURSOR_RESIZE_EW: [u8; 11] = [
+    0x00, 0x00, 0x66, 0x7E, 0xFF, 0x7E, 0x66, 0x00, 0x00, 0x00, 0x00,
+];
+const CURSOR_RESIZE_DIAG: [u8; 11] = [
+    0xC0, 0x80, 0x20, 0x10, 0x10, 0x08, 0x08, 0x04, 0x02, 0x03, 0x01,
+];
+
+/// The cursor at the given position, drawn in the shape the core derived for
+/// that position (E2 Sprint 4, item 2.6).
+fn draw_cursor(c: &Cursor, shape: CursorShape) {
+    let bits = match shape {
+        CursorShape::Arrow      => &CURSOR_ARROW,
+        CursorShape::IBeam      => &CURSOR_IBAR,
+        CursorShape::ResizeNS   => &CURSOR_RESIZE_NS,
+        CursorShape::ResizeEW   => &CURSOR_RESIZE_EW,
+        CursorShape::ResizeDiag => &CURSOR_RESIZE_DIAG,
+    };
+    draw_bitmap(c.x, c.y, bits, CURSOR_SCALE, CURSOR_COLOR);
 }
 
 /// Draw one desktop icon: a coloured monogram tile (inverted to black while
@@ -526,7 +552,7 @@ fn paint_all(s: &WmState) {
     paint_windows(s);
     draw_menu(s);
     draw_alert(s);
-    draw_cursor(&s.cursor);
+    draw_cursor(&s.cursor, s.cursor_shape_at(s.cursor.x, s.cursor.y));
 }
 
 // ── Desktop icon discovery (DE epic, Sprint 1) ─────────────────────────────────
@@ -1388,7 +1414,7 @@ fn perf(w: i32, h: i32) {
         paint_windows(&s);
         draw_menu(&s);
         draw_alert(&s);
-        draw_cursor(&s.cursor);
+        draw_cursor(&s.cursor, s.cursor_shape_at(s.cursor.x, s.cursor.y));
         unsafe { sleep_ms(0) };
     }
     let t3 = unsafe { uptime_ms() };
@@ -1419,7 +1445,7 @@ fn perf(w: i32, h: i32) {
         paint_windows(&s);
         draw_menu(&s);
         draw_alert(&s);
-        draw_cursor(&s.cursor);
+        draw_cursor(&s.cursor, s.cursor_shape_at(s.cursor.x, s.cursor.y));
         unsafe { sleep_ms(0) };
     }
     let t5 = unsafe { uptime_ms() };
@@ -1453,7 +1479,7 @@ fn perf(w: i32, h: i32) {
         }
         s.dirty.clear();
         paint_windows(&s);
-        draw_cursor(&s.cursor);
+        draw_cursor(&s.cursor, s.cursor_shape_at(s.cursor.x, s.cursor.y));
         unsafe { sleep_ms(0) };
     }
     let t7 = unsafe { uptime_ms() };
@@ -1725,7 +1751,7 @@ pub extern "C" fn main() {
             paint_windows(&state);
             draw_menu(&state);
             draw_alert(&state);
-            draw_cursor(&state.cursor);
+            draw_cursor(&state.cursor, state.cursor_shape_at(state.cursor.x, state.cursor.y));
             // Present the changed region only.  The kernel double buffers the
             // display for the GUI owner, so this is a back->front copy of the
             // bbox and the scanout only ever sees whole frames — no partial-

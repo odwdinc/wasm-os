@@ -279,13 +279,30 @@ loop, so the ctx snapshot `spawn` takes right after always reflects this module.
 
 ### Sprint 4 — Input ergonomics
 
-- [ ] **Queue fairness (2.7):** add backpressure or priority so a mouse-move
+- [x] **Queue fairness (2.7):** add backpressure or priority so a mouse-move
       flood cannot starve keys (e.g. coalesce mouse moves, or reserve queue
       capacity for key events). The gamepad API is a second reason to care: a
       flood must not eat the state the API publishes.
-- [ ] **Cursor shapes (2.6):** a minimal set — resize arrows at window edges,
+      **Done (2026-12-11):** `InputState::push` gained the fairness rule — a
+      key is never dropped while a mouse **move** is still queued (a move is
+      the one event whose loss is harmless: latest-wins sample), so a full
+      queue evicts its oldest move; buttons/keys keep plain FIFO and a key
+      into a move-less full queue still drops.  Three host tests
+      (`wasm-test/tests/input.rs`, 15/15): flood-then-key survives, key-into-
+      key/button-full still drops, and eviction preserves FIFO order across a
+      wrapped ring head.
+- [x] **Cursor shapes (2.6):** a minimal set — resize arrows at window edges,
       I-beam over text — driven by the WM's existing hit-testing. (Full theming
       stays in E6.)
+      **Done (2026-12-11):** pure `CursorShape` + `WmState::cursor_shape_at`
+      in `userland/wm/src/core.rs`, derived from the *same* `hit()` /
+      `resize_mask()` the press path uses (NS top/bottom, EW left/right,
+      diagonal corners, I-beam over console text only); the WM's draw half
+      picks the 8×11 bitmap per shape.  Two host tests
+      (`wasm-test/tests/wm_core.rs`, 94/94) cover edges/corners/content and
+      the console-vs-GUI I-beam rule; live under KVM the NS arrow renders over
+      a window's top edge, and both golden selftests (`SELFTEST PASS`,
+      `DE_SELFTEST PASS`) stay green.
 - [ ] **Gamepad source expansion (2.9, optional):** with the API in place, a
       real USB/Bluetooth gamepad driver becomes a *source* that feeds the same
       state layer; otherwise keyboard mapping is sufficient for the emulators.
