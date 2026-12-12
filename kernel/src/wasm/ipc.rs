@@ -49,10 +49,12 @@ pub const ERR_DEAD: i32 = -4;
 /// callee in v1; the request stays until the callee responds to it or dies).
 pub const ERR_BUSY: i32 = -5;
 /// A `(ptr, len)` argument fell outside the caller's linear memory.
+#[allow(dead_code)] // unused in host-test builds
 pub const ERR_BAD_PTR: i32 = -6;
 /// `argc` was negative or exceeded [`MAX_IPC_ARGS`].
 pub const ERR_ARGC: i32 = -7;
 /// The requested function is not exported by the callee module.
+#[allow(dead_code)] // unused in host-test builds
 pub const ERR_NO_EXPORT: i32 = -8;
 /// Call cycle (A→B→A): blocking `caller` on `callee` would complete a wait
 /// chain — nobody can respond, so [`IpcState::submit`] rejects it at block
@@ -63,6 +65,7 @@ pub const ERR_CYCLE: i32 = -9;
 /// registered in the task queue, and only they can be blocked/unblocked by
 /// the scheduler (a foreground module's RPC could never be answered — the
 /// scheduler doesn't run while the shell is inside `engine::run`).
+#[allow(dead_code)] // unused in host-test builds
 pub const ERR_FOREGROUND: i32 = -10;
 
 /// Sentinel deadline meaning "block forever".
@@ -454,88 +457,93 @@ pub struct SlotDump {
 // `pump` runs in scheduler context, `cancel_waiters` runs inside `destroy`
 // (scheduler/task_step context).  No ISR touches this state.
 
+//
+// NOTE: the wrappers below access STATE through `(*&raw mut STATE)` — a
+// plain reference to a `static mut` trips the warn-by-default
+// `static_mut_refs` lint; the single-core invariant above is what makes
+// the raw-pointer form sound.
 static mut STATE: IpcState = IpcState::new();
 
 /// See [`IpcState::submit`].
 #[allow(dead_code)] // unused in host-test builds
 pub fn submit(caller: usize, callee: usize, func_name: &[u8], args: &[i32], deadline: u64) -> i32 {
-    unsafe { STATE.submit(caller, callee, func_name, args, deadline) }
+    unsafe { (*&raw mut STATE).submit(caller, callee, func_name, args, deadline) }
 }
 
 /// See [`IpcState::note_error`].
 #[allow(dead_code)] // unused in host-test builds
 pub fn note_error(caller: usize, status: i32) {
-    unsafe { STATE.note_error(caller, status); }
+    unsafe { (*&raw mut STATE).note_error(caller, status); }
 }
 
 /// See [`IpcState::last_status`].
 #[allow(dead_code)] // unused in host-test builds
 pub fn last_status(caller: usize) -> i32 {
-    unsafe { STATE.last_status(caller) }
+    unsafe { (*&raw mut STATE).last_status(caller) }
 }
 
 /// See [`IpcState::take_response`].
 #[allow(dead_code)] // unused in host-test builds
 pub fn take_response(caller: usize) -> (i32, i64) {
-    unsafe { STATE.take_response(caller) }
+    unsafe { (*&raw mut STATE).take_response(caller) }
 }
 
 /// See [`IpcState::is_blocked`].
 #[allow(dead_code)] // unused in host-test builds
 pub fn is_blocked(slot: usize) -> bool {
-    unsafe { STATE.is_blocked(slot) }
+    unsafe { (*&raw mut STATE).is_blocked(slot) }
 }
 
 /// See [`IpcState::recv_pending`].
 #[allow(dead_code)] // unused in host-test builds
 pub fn recv_pending(slot: usize) -> bool {
-    unsafe { STATE.recv_pending(slot) }
+    unsafe { (*&raw mut STATE).recv_pending(slot) }
 }
 
 /// See [`IpcState::argc`].
 #[allow(dead_code)] // unused in host-test builds
 pub fn argc(slot: usize) -> usize {
-    unsafe { STATE.argc(slot) }
+    unsafe { (*&raw mut STATE).argc(slot) }
 }
 
 /// See [`IpcState::arg`].
 #[allow(dead_code)] // unused in host-test builds
 pub fn arg(slot: usize, i: usize) -> i32 {
-    unsafe { STATE.arg(slot, i) }
+    unsafe { (*&raw mut STATE).arg(slot, i) }
 }
 
 /// See [`IpcState::copy_func_name`].
 #[allow(dead_code)] // unused in host-test builds
 pub fn copy_func_name(slot: usize, dst: &mut [u8]) -> i32 {
-    unsafe { STATE.copy_func_name(slot, dst) }
+    unsafe { (*&raw mut STATE).copy_func_name(slot, dst) }
 }
 
 /// See [`IpcState::respond`].
 #[allow(dead_code)] // unused in host-test builds
 pub fn respond(slot: usize, result: i64) -> i32 {
-    unsafe { STATE.respond(slot, result) }
+    unsafe { (*&raw mut STATE).respond(slot, result) }
 }
 
 /// Scheduler hook: expire IPC deadlines (see [`IpcState::expire`]).
 #[allow(dead_code)] // unused in host-test builds
 pub fn pump(now: u64) {
-    unsafe { STATE.expire(now); }
+    unsafe { (*&raw mut STATE).expire(now); }
 }
 
 /// See [`IpcState::would_cycle`].
 #[allow(dead_code)] // unused in host-test builds
 pub fn would_cycle(caller: usize, callee: usize) -> bool {
-    unsafe { STATE.would_cycle(caller, callee) }
+    unsafe { (*&raw mut STATE).would_cycle(caller, callee) }
 }
 
 /// See [`IpcState::dump`] — snapshot for the `ipc` shell command.
 #[allow(dead_code)] // unused in host-test builds
 pub fn dump(slot: usize) -> SlotDump {
-    unsafe { STATE.dump(slot) }
+    unsafe { (*&raw mut STATE).dump(slot) }
 }
 
 /// Death hook: unblock waiters on a dead slot (see [`IpcState::cancel_waiters`]).
 #[allow(dead_code)] // unused in host-test builds
 pub fn cancel_waiters_for(dead: usize) {
-    unsafe { STATE.cancel_waiters(dead); }
+    unsafe { (*&raw mut STATE).cancel_waiters(dead); }
 }

@@ -1,5 +1,4 @@
 #![no_std]
-#![feature(never_type)]
 
 use core::panic::PanicInfo;
 use ufmt::uWrite;
@@ -54,9 +53,7 @@ macro_rules! dbg_printf {
 
 // Test basic output functions
 fn test_basic_output() {
-    unsafe {
-        dbg_printf!("\n=== BASIC OUTPUT TESTS ===\n");
-    }
+    dbg_printf!("\n=== BASIC OUTPUT TESTS ===\n");
     
     unsafe {
         dbg_printf!("Testing print_int:");
@@ -211,7 +208,9 @@ fn test_call_indirect_mem_read() {
         ROM_BUF[0xAB] = 0xCD;
         ROM_BUF[0xEF] = 0x12;
         
-        let ptr = ROM_BUF.as_ptr() as i32;
+        // `(*&raw const ROM_BUF)`: a plain `.as_ptr()` auto-refs the
+        // `static mut` and trips the `static_mut_refs` lint.
+        let ptr = (*&raw const ROM_BUF).as_ptr() as i32;
         
         // Byte reads via call_indirect
         let f: fn(i32, i32) -> i32 = read_rom_byte;
@@ -275,25 +274,23 @@ fn ci_mul3(a: i32, b: i32, c: i32) -> i32 {
 }
 
 fn test_call_indirect_nested() {
-    unsafe {
-        dbg_printf!("\n=== CALL_INDIRECT NESTED (R10 clobber) TESTS ===\n");
-        
-        // Outer call_indirect → inner call_indirect.
-        // expect: (10 - 3) * 2 = 14
-        let f: fn(i32, i32) -> i32 = ci_nested_sub_double;
-        let r = f(10, 3);
-        dbg_printf!("nested_sub_double(10,3)={}\n",r);
-        debug_assert!(r == 14);
-        
-        // Three-param outer + inner call_indirect.
-        // expect: 4 * 5 + 6 = 26
-        let g: fn(i32, i32, i32) -> i32 = ci_mul3;
-        let r2 = g(4, 5, 6);
-        dbg_printf!("ci_mul3(4,5,6)={}\n",r2);
-        debug_assert!(r2 == 26);
-        
-        dbg_printf!("\n=== END NESTED TESTS ===\n");
-    }
+    dbg_printf!("\n=== CALL_INDIRECT NESTED (R10 clobber) TESTS ===\n");
+    
+    // Outer call_indirect → inner call_indirect.
+    // expect: (10 - 3) * 2 = 14
+    let f: fn(i32, i32) -> i32 = ci_nested_sub_double;
+    let r = f(10, 3);
+    dbg_printf!("nested_sub_double(10,3)={}\n",r);
+    debug_assert!(r == 14);
+    
+    // Three-param outer + inner call_indirect.
+    // expect: 4 * 5 + 6 = 26
+    let g: fn(i32, i32, i32) -> i32 = ci_mul3;
+    let r2 = g(4, 5, 6);
+    dbg_printf!("ci_mul3(4,5,6)={}\n",r2);
+    debug_assert!(r2 == 26);
+    
+    dbg_printf!("\n=== END NESTED TESTS ===\n");
 }
 
 // ── call_indirect param-order tests ──────────────────────────────────────────
@@ -313,54 +310,52 @@ fn print_test(){
     );
 }
 fn test_call_indirect() {
-    unsafe {
-        dbg_printf!("\n=== CALL_INDIRECT PARAM-ORDER TESTS ===\n");
-        
-        // 1. Two-param subtraction: expect 10 - 3 = 7 (reversed → -7)
-        let f2: fn(i32, i32) -> i32 = ci_sub;
-        let r2 = f2(10, 3);
-        dbg_printf!("ci_sub(10,3)={}\n",r2);
-        debug_assert!(r2 == 7);
-        
-        // 2. Three-param: expect ci_first(99, 5, 2) = 5-2 = 3
-        let f3: fn(i32, i32, i32) -> i32 = ci_first;
-        let r3 = f3(99, 5, 2);
-        dbg_printf!("ci_first(99,5,2)={}\n",r3);
-        debug_assert!(r3 == 3);
-        
-        // 3. Three-param positional encoding: expect 1*100 + 2*10 + 3 = 123
-        let f3b: fn(i32, i32, i32) -> i32 = ci_sum3;
-        let r3b = f3b(1, 2, 3);
-        dbg_printf!("ci_sum3(1,2,3)={}\n",r3b);
-        debug_assert!(r3b == 123);
-        
-        // 4. i64 two-param subtraction: expect 1000 - 1 = 999
-        let f64: fn(i64, i64) -> i64 = ci_sub_i64;
-        let r64 = f64(1000, 1);
-        dbg_printf!("ci_sub_i64(1000,1)={}\n",r64);
-        debug_assert!(r64 == 999);
-        
-        // 5. Dynamic dispatch through a slice of fn ptrs
-        let table: [fn(i32, i32) -> i32; 3] = [ci_sub, ci_sub, ci_sub];
-        let mut all_ok = true;
-        for (i, f) in table.iter().enumerate() {
-            let res = f(20, 5);
-            if res != 15 {
-                dbg_printf!("table[{}] FAIL got {}\n",i as i32, res);
-                all_ok = false;
-            }
-            debug_assert!(res == 15);
+    dbg_printf!("\n=== CALL_INDIRECT PARAM-ORDER TESTS ===\n");
+    
+    // 1. Two-param subtraction: expect 10 - 3 = 7 (reversed → -7)
+    let f2: fn(i32, i32) -> i32 = ci_sub;
+    let r2 = f2(10, 3);
+    dbg_printf!("ci_sub(10,3)={}\n",r2);
+    debug_assert!(r2 == 7);
+    
+    // 2. Three-param: expect ci_first(99, 5, 2) = 5-2 = 3
+    let f3: fn(i32, i32, i32) -> i32 = ci_first;
+    let r3 = f3(99, 5, 2);
+    dbg_printf!("ci_first(99,5,2)={}\n",r3);
+    debug_assert!(r3 == 3);
+    
+    // 3. Three-param positional encoding: expect 1*100 + 2*10 + 3 = 123
+    let f3b: fn(i32, i32, i32) -> i32 = ci_sum3;
+    let r3b = f3b(1, 2, 3);
+    dbg_printf!("ci_sum3(1,2,3)={}\n",r3b);
+    debug_assert!(r3b == 123);
+    
+    // 4. i64 two-param subtraction: expect 1000 - 1 = 999
+    let f64: fn(i64, i64) -> i64 = ci_sub_i64;
+    let r64 = f64(1000, 1);
+    dbg_printf!("ci_sub_i64(1000,1)={}\n",r64);
+    debug_assert!(r64 == 999);
+    
+    // 5. Dynamic dispatch through a slice of fn ptrs
+    let table: [fn(i32, i32) -> i32; 3] = [ci_sub, ci_sub, ci_sub];
+    let mut all_ok = true;
+    for (i, f) in table.iter().enumerate() {
+        let res = f(20, 5);
+        if res != 15 {
+            dbg_printf!("table[{}] FAIL got {}\n",i as i32, res);
+            all_ok = false;
         }
-        
-        let fn44: fn() = print_test;
-        
-        fn44();
-        if all_ok {
-            dbg_printf!("fn-ptr table PASS\n");
-        }
-        
-        dbg_printf!("\n=== END CALL_INDIRECT TESTS ===\n");
+        debug_assert!(res == 15);
     }
+    
+    let fn44: fn() = print_test;
+    
+    fn44();
+    if all_ok {
+        dbg_printf!("fn-ptr table PASS\n");
+    }
+    
+    dbg_printf!("\n=== END CALL_INDIRECT TESTS ===\n");
 }
 
 // ── Read-modify-write tests ───────────────────────────────────────────────────
@@ -421,68 +416,66 @@ fn loop_accumulate(ptr: i32, count: i32) -> i32 {
 }
 
 fn test_read_modify_write() {
-    unsafe {
-        dbg_printf!("\n=== READ-MODIFY-WRITE TESTS ===\n");
-        
-        // 1. set_flag: set N flag, clear Z flag, check result
-        let mut cpu = FakeCpu { pc: 0, sp: 0xFF, a: 0xAA, x: 0, y: 0, p: 0x00, _pad: 0, cycle: 0, opr: 0 };
-        let cpu_ptr = &mut cpu as *mut FakeCpu as i32;
-        
-        let f: fn(i32, i32, i32) = set_flag;
-        f(cpu_ptr, 0x80, 1);   // set N
-        f(cpu_ptr, 0x40, 1);   // set V
-        f(cpu_ptr, 0x02, 0);   // clear Z
-        dbg_printf!("flags after set N,V clear Z: p=0x");
-        unsafe { print_hex(cpu.p as i32); }
-        debug_assert!(cpu.p == 0xC0);
-        
-        // 2. bit_op: val=0x80 → N=1 V=0 Z=(0xAA & 0x80 != 0 → 0)
-        cpu.p = 0x00;
-        cpu.a = 0xAA;
-        let g: fn(i32, i32) = bit_op;
-        g(cpu_ptr, 0x80);
-        dbg_printf!("bit_op(a=0xAA, val=0x80): p=0x");
-        unsafe { print_hex(cpu.p as i32); }
-        // N=1(0x80), V=0, Z=0 → p=0x80
-        debug_assert!(cpu.p == 0x80);
-        
-        // 3. bit_op: val=0x40, a=0x00 → N=0 V=1 Z=1
-        cpu.p = 0x00;
-        cpu.a = 0x00;
-        g(cpu_ptr, 0x40);
-        dbg_printf!("bit_op(a=0x00, val=0x40): p=0x");
-        unsafe { print_hex(cpu.p as i32); }
-        // N=0, V=1(0x40), Z=1(0x02) → p=0x42
-        debug_assert!(cpu.p == 0x42);
-        
-        // 4. bit_op: val=0xC0 (both N and V set), a=0x3F (Z=1 since 0x3F & 0xC0 == 0)
-        cpu.p = 0x00;
-        cpu.a = 0x3F;
-        g(cpu_ptr, 0xC0);
-        dbg_printf!("bit_op(a=0x3F, val=0xC0): p=0x");
-        unsafe { print_hex(cpu.p as i32); }
-        // N=1(0x80), V=1(0x40), Z=1(0x02) → p=0xC2
-        debug_assert!(cpu.p == 0xC2);
-        
-        // 5. loop_accumulate: loop 10x over an i32
-        let mut counter: i32 = 5;
-        let h: fn(i32, i32) -> i32 = loop_accumulate;
-        let result = h(&mut counter as *mut i32 as i32, 10);
-        dbg_printf!("loop_accumulate(5, 10)={}",result);
-        debug_assert!(result == 15);
-        dbg_printf!("\n");
-        
-        // 6. bit_op: val=0xC0 (both N and V set), a=0x3F (Z=1 since 0x3F & 0xC0 == 0)
-        cpu.p = 0x00;
-        cpu.a = 0x3F;
-        g(cpu_ptr, 0xC0);
-        dbg_printf!("bit_op(a=0x3F, val=0xC0): p=0x");
-        unsafe { print_hex(cpu.p as i32); }
-        // N=1(0x80), V=1(0x40), Z=1(0x02) → p=0xC2
-        debug_assert!(cpu.p == 0xC2);
-        
-        dbg_printf!("\n=== END READ-MODIFY-WRITE TESTS ===\n");
-    }
+    dbg_printf!("\n=== READ-MODIFY-WRITE TESTS ===\n");
+    
+    // 1. set_flag: set N flag, clear Z flag, check result
+    let mut cpu = FakeCpu { pc: 0, sp: 0xFF, a: 0xAA, x: 0, y: 0, p: 0x00, _pad: 0, cycle: 0, opr: 0 };
+    let cpu_ptr = &mut cpu as *mut FakeCpu as i32;
+    
+    let f: fn(i32, i32, i32) = set_flag;
+    f(cpu_ptr, 0x80, 1);   // set N
+    f(cpu_ptr, 0x40, 1);   // set V
+    f(cpu_ptr, 0x02, 0);   // clear Z
+    dbg_printf!("flags after set N,V clear Z: p=0x");
+    unsafe { print_hex(cpu.p as i32); }
+    debug_assert!(cpu.p == 0xC0);
+    
+    // 2. bit_op: val=0x80 → N=1 V=0 Z=(0xAA & 0x80 != 0 → 0)
+    cpu.p = 0x00;
+    cpu.a = 0xAA;
+    let g: fn(i32, i32) = bit_op;
+    g(cpu_ptr, 0x80);
+    dbg_printf!("bit_op(a=0xAA, val=0x80): p=0x");
+    unsafe { print_hex(cpu.p as i32); }
+    // N=1(0x80), V=0, Z=0 → p=0x80
+    debug_assert!(cpu.p == 0x80);
+    
+    // 3. bit_op: val=0x40, a=0x00 → N=0 V=1 Z=1
+    cpu.p = 0x00;
+    cpu.a = 0x00;
+    g(cpu_ptr, 0x40);
+    dbg_printf!("bit_op(a=0x00, val=0x40): p=0x");
+    unsafe { print_hex(cpu.p as i32); }
+    // N=0, V=1(0x40), Z=1(0x02) → p=0x42
+    debug_assert!(cpu.p == 0x42);
+    
+    // 4. bit_op: val=0xC0 (both N and V set), a=0x3F (Z=1 since 0x3F & 0xC0 == 0)
+    cpu.p = 0x00;
+    cpu.a = 0x3F;
+    g(cpu_ptr, 0xC0);
+    dbg_printf!("bit_op(a=0x3F, val=0xC0): p=0x");
+    unsafe { print_hex(cpu.p as i32); }
+    // N=1(0x80), V=1(0x40), Z=1(0x02) → p=0xC2
+    debug_assert!(cpu.p == 0xC2);
+    
+    // 5. loop_accumulate: loop 10x over an i32
+    let mut counter: i32 = 5;
+    let h: fn(i32, i32) -> i32 = loop_accumulate;
+    let result = h(&mut counter as *mut i32 as i32, 10);
+    dbg_printf!("loop_accumulate(5, 10)={}",result);
+    debug_assert!(result == 15);
+    dbg_printf!("\n");
+    
+    // 6. bit_op: val=0xC0 (both N and V set), a=0x3F (Z=1 since 0x3F & 0xC0 == 0)
+    cpu.p = 0x00;
+    cpu.a = 0x3F;
+    g(cpu_ptr, 0xC0);
+    dbg_printf!("bit_op(a=0x3F, val=0xC0): p=0x");
+    unsafe { print_hex(cpu.p as i32); }
+    // N=1(0x80), V=1(0x40), Z=1(0x02) → p=0xC2
+    debug_assert!(cpu.p == 0xC2);
+    
+    dbg_printf!("\n=== END READ-MODIFY-WRITE TESTS ===\n");
 }
 
 // ── Extended call_indirect tests for JIT compiler ──────────────────────────────
@@ -701,157 +694,147 @@ fn test_call_indirect_return_types() {
 
 // Test deep nesting
 fn test_call_indirect_deep_nesting() {
-    unsafe {
-        dbg_printf!("\n=== CALL_INDIRECT DEEP NESTING TESTS ===\n");
-        
-        // Test depth 3
-        let f3: fn(i32) -> i32 = ci_depth_3;
-        let r3 = f3(10);
-        // ((10 + 100 + 1) * 2 - 3) = ((111) * 2 - 3) = 222 - 3 = 219
-        dbg_printf!("depth 3: {} ", r3);
-        debug_assert!(r3 == 219, "depth 3: expected 219, got {}", r3);
-        dbg_printf!("PASS\n");
-        
-        // Test chain of indirect calls
-        let mut result = 5;
-        for _i in 0..5 {
-            let f: fn(i32) -> i32 = ci_one_param;
-            result = f(result);
-        }
-        dbg_printf!("chain 5x: {} ", result);
-        debug_assert!(result == 505, "chain 5x: expected 505, got {}", result);
-        dbg_printf!("PASS\n");
-        
-        dbg_printf!("\n=== END DEEP NESTING TESTS ===\n");
+    dbg_printf!("\n=== CALL_INDIRECT DEEP NESTING TESTS ===\n");
+    
+    // Test depth 3
+    let f3: fn(i32) -> i32 = ci_depth_3;
+    let r3 = f3(10);
+    // ((10 + 100 + 1) * 2 - 3) = ((111) * 2 - 3) = 222 - 3 = 219
+    dbg_printf!("depth 3: {} ", r3);
+    debug_assert!(r3 == 219, "depth 3: expected 219, got {}", r3);
+    dbg_printf!("PASS\n");
+    
+    // Test chain of indirect calls
+    let mut result = 5;
+    for _i in 0..5 {
+        let f: fn(i32) -> i32 = ci_one_param;
+        result = f(result);
     }
+    dbg_printf!("chain 5x: {} ", result);
+    debug_assert!(result == 505, "chain 5x: expected 505, got {}", result);
+    dbg_printf!("PASS\n");
+    
+    dbg_printf!("\n=== END DEEP NESTING TESTS ===\n");
 }
 
 // Test memory operations within indirect calls
 fn test_call_indirect_memory_ops() {
-    unsafe {
-        dbg_printf!("\n=== CALL_INDIRECT MEMORY OPERATION TESTS ===\n");
-        
-        let mut data: i32 = 0x12345678;
-        let ptr = &mut data as *mut i32 as i32;
-        
-        // Test memory read/write
-        let f_mem: fn(i32, i32) -> i32 = ci_mem_read_write;
-        let old = f_mem(ptr, 0x12345678);
-        dbg_printf!("mem r/w old=0x{:08X} new=0x{:08X} ", old, data);
-        debug_assert!(old == 0x12345678 && data == 0x12345678, 
-                     "mem r/w: expected old=0x12345678, got old=0x{:08X}; expected data=0x12345678, got data=0x{:08X}", 
-                     old, data);
-        dbg_printf!("PASS\n");
-        
-        // Test complex memory operation
-        let f_complex: fn(i32, i32) -> i32 = ci_mem_complex;
-        let mut array: [i32; 16] = [0; 16];
-        let array_ptr = array.as_mut_ptr() as i32;
-        
-        for idx in 0..16 {
-            let result = f_complex(array_ptr, idx);
-            dbg_printf!("array[{}]=0x{:08X} ", idx, array[idx as usize]);
-            debug_assert!(array[idx as usize] == 0x12345678 && result == 0x12345678,
-                         "array[{}]: expected value=0x12345678, got 0x{:08X}; expected result=0x12345678, got 0x{:08X}",
-                         idx, array[idx as usize], result);
-            dbg_printf!("OK \n");
-        }
-        dbg_printf!("PASS\n");
-        
-        dbg_printf!("\n=== END MEMORY OPERATION TESTS ===\n");
+    dbg_printf!("\n=== CALL_INDIRECT MEMORY OPERATION TESTS ===\n");
+    
+    let mut data: i32 = 0x12345678;
+    let ptr = &mut data as *mut i32 as i32;
+    
+    // Test memory read/write
+    let f_mem: fn(i32, i32) -> i32 = ci_mem_read_write;
+    let old = f_mem(ptr, 0x12345678);
+    dbg_printf!("mem r/w old=0x{:08X} new=0x{:08X} ", old, data);
+    debug_assert!(old == 0x12345678 && data == 0x12345678, 
+                 "mem r/w: expected old=0x12345678, got old=0x{:08X}; expected data=0x12345678, got data=0x{:08X}", 
+                 old, data);
+    dbg_printf!("PASS\n");
+    
+    // Test complex memory operation
+    let f_complex: fn(i32, i32) -> i32 = ci_mem_complex;
+    let mut array: [i32; 16] = [0; 16];
+    let array_ptr = array.as_mut_ptr() as i32;
+    
+    for idx in 0..16 {
+        let result = f_complex(array_ptr, idx);
+        dbg_printf!("array[{}]=0x{:08X} ", idx, array[idx as usize]);
+        debug_assert!(array[idx as usize] == 0x12345678 && result == 0x12345678,
+                     "array[{}]: expected value=0x12345678, got 0x{:08X}; expected result=0x12345678, got 0x{:08X}",
+                     idx, array[idx as usize], result);
+        dbg_printf!("OK \n");
     }
+    dbg_printf!("PASS\n");
+    
+    dbg_printf!("\n=== END MEMORY OPERATION TESTS ===\n");
 }
 
 // Test mixed direct and indirect calls
 fn test_call_indirect_mixed() {
-    unsafe {
-        dbg_printf!("\n=== CALL_INDIRECT MIXED CALL TESTS ===\n");
-        
-        // Direct call to function that does indirect call
-        let result = ci_caller(20);
-        // ci_caller(20) = ci_one_param(20) + ci_two_params_i32_wrapper(20)
-        // = (20 + 100) + ci_two_params(20, 40) = 120 + (20*2 + 40*3) = 120 + (40 + 120) = 280
-        dbg_printf!("mixed caller: {} ", result);
-        debug_assert!(result == 280, "mixed caller: expected 280, got {}", result);
-        dbg_printf!("PASS\n");
-        
-        // Indirect call that calls another indirect function
-        let table: [fn(i32) -> i32; 2] = [ci_caller, ci_depth_1];
-        let mut total = 0;
-        for f in &table {
-            total += f(5);
-        }
-        dbg_printf!("table sum: {} ", total);
-        // ci_caller(5) = (5+100) + ci_two_params(5,10) = 105 + (10+30) = 145
-        // ci_depth_1(5) = ci_one_param(5) + 1 = 106
-        // total = 145 + 106 = 251
-        debug_assert!(total == 251, "table sum: expected 251, got {}", total);
-        dbg_printf!("PASS\n");
-        
-        dbg_printf!("\n=== END MIXED CALL TESTS ===\n");
+    dbg_printf!("\n=== CALL_INDIRECT MIXED CALL TESTS ===\n");
+    
+    // Direct call to function that does indirect call
+    let result = ci_caller(20);
+    // ci_caller(20) = ci_one_param(20) + ci_two_params_i32_wrapper(20)
+    // = (20 + 100) + ci_two_params(20, 40) = 120 + (20*2 + 40*3) = 120 + (40 + 120) = 280
+    dbg_printf!("mixed caller: {} ", result);
+    debug_assert!(result == 280, "mixed caller: expected 280, got {}", result);
+    dbg_printf!("PASS\n");
+    
+    // Indirect call that calls another indirect function
+    let table: [fn(i32) -> i32; 2] = [ci_caller, ci_depth_1];
+    let mut total = 0;
+    for f in &table {
+        total += f(5);
     }
+    dbg_printf!("table sum: {} ", total);
+    // ci_caller(5) = (5+100) + ci_two_params(5,10) = 105 + (10+30) = 145
+    // ci_depth_1(5) = ci_one_param(5) + 1 = 106
+    // total = 145 + 106 = 251
+    debug_assert!(total == 251, "table sum: expected 251, got {}", total);
+    dbg_printf!("PASS\n");
+    
+    dbg_printf!("\n=== END MIXED CALL TESTS ===\n");
 }
 
 // Test function pointer table with runtime index
 fn test_call_indirect_runtime_dispatch() {
-    unsafe {
-        dbg_printf!("\n=== CALL_INDIRECT RUNTIME DISPATCH TESTS ===\n");
+    dbg_printf!("\n=== CALL_INDIRECT RUNTIME DISPATCH TESTS ===\n");
+    
+    // Create a dispatch table
+    let dispatchers: [fn(i32) -> i32; 4] = [
+        ci_one_param,
+        ci_two_params_i32_wrapper,
+        ci_depth_1,
+        ci_caller,
+    ];
+    
+    // Test with runtime computed index
+    for i in 0..4 {
+        let idx = i % dispatchers.len();
+        let f = dispatchers[idx];
+        let result = f(i as i32 * 10);
+        dbg_printf!("dispatch[{}]({})={} ", idx, i*10, result);
         
-        // Create a dispatch table
-        let dispatchers: [fn(i32) -> i32; 4] = [
-            ci_one_param,
-            ci_two_params_i32_wrapper,
-            ci_depth_1,
-            ci_caller,
-        ];
-        
-        // Test with runtime computed index
-        for i in 0..4 {
-            let idx = i % dispatchers.len();
-            let f = dispatchers[idx];
-            let result = f(i as i32 * 10);
-            dbg_printf!("dispatch[{}]({})={} ", idx, i*10, result);
-            
-            // Just verify no crash and reasonable results
-            if result > 0 || result <= 0 { // Always true, just to use result
-                dbg_printf!("OK\n");
-            }
+        // Just verify no crash and reasonable results
+        if result > 0 || result <= 0 { // Always true, just to use result
+            dbg_printf!("OK\n");
         }
-        
-        // Test with variable in register
-        let mut index = 0;
-        let mut results = [0i32; 4];
-        while index < 4 {
-            let f = dispatchers[index];
-            results[index] = f((index * 5) as i32);
-            index += 1;
-        }
-        
-        dbg_printf!("results: [{},{},{},{}] ", 
-                   results[0], results[1], results[2], results[3]);
-        dbg_printf!("PASS\n");
-        
-        dbg_printf!("\n=== END RUNTIME DISPATCH TESTS ===\n");
     }
+    
+    // Test with variable in register
+    let mut index = 0;
+    let mut results = [0i32; 4];
+    while index < 4 {
+        let f = dispatchers[index];
+        results[index] = f((index * 5) as i32);
+        index += 1;
+    }
+    
+    dbg_printf!("results: [{},{},{},{}] ", 
+               results[0], results[1], results[2], results[3]);
+    dbg_printf!("PASS\n");
+    
+    dbg_printf!("\n=== END RUNTIME DISPATCH TESTS ===\n");
 }
 
 // Comprehensive JIT call_indirect test suite
 fn test_jit_call_indirect_comprehensive() {
-    unsafe {
-        dbg_printf!("\n==== COMPREHENSIVE JIT CALL_INDIRECT TESTS ====\n");
-        
-        // Run all extended tests
-        test_call_indirect_bounds();
-        test_call_indirect_null_entries();
-        test_call_indirect_param_counts();
-        test_call_indirect_return_types();
-        test_call_indirect_deep_nesting();
-        test_call_indirect_memory_ops();
-        test_call_indirect_mixed();
-        test_call_indirect_runtime_dispatch();
-        
-        dbg_printf!("\n==== END COMPREHENSIVE TESTS ====\n");
-    }
+    dbg_printf!("\n==== COMPREHENSIVE JIT CALL_INDIRECT TESTS ====\n");
+    
+    // Run all extended tests
+    test_call_indirect_bounds();
+    test_call_indirect_null_entries();
+    test_call_indirect_param_counts();
+    test_call_indirect_return_types();
+    test_call_indirect_deep_nesting();
+    test_call_indirect_memory_ops();
+    test_call_indirect_mixed();
+    test_call_indirect_runtime_dispatch();
+    
+    dbg_printf!("\n==== END COMPREHENSIVE TESTS ====\n");
 }
 
 // ── Yield/sleep stress tests ─────────────────────────────────────────────────

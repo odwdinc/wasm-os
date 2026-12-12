@@ -59,6 +59,7 @@ pub const EV_MOUSE_BUTTON: u16 = 3;
 /// ABI is uniform) but the state is not per-task: this is the source a
 /// test — and later a USB/Bluetooth gamepad driver — injects controller
 /// input through.  Gamepad events are state, never queued.
+#[allow(dead_code)] // unused in host-test builds
 pub const EV_GAMEPAD: u16 = 4;
 
 /// Printable characters use their ASCII code in the key event's `a` field.
@@ -113,6 +114,7 @@ pub struct Event {
 impl Event {
     /// Pack into the `env.input_next` i64: `(kind << 32) | (a << 16) | b`.
     /// 0 is never produced (kind ≥ 1), so "0 = queue empty" is unambiguous.
+    #[allow(dead_code)] // unused in host-test builds
     pub const fn pack(&self) -> i64 {
         ((self.kind as i64) << 32) | ((self.a as i64) << 16) | (self.b as i64)
     }
@@ -296,24 +298,29 @@ impl InputState {
 
 // SAFETY: single-core cooperative kernel; no ISR touches this state directly
 // (keyboard bytes are demuxed in scheduler context by `mouse::pump`).
+//
+// NOTE: the wrappers below access STATE through `(*&raw mut STATE)` — a
+// plain reference to a `static mut` trips the warn-by-default
+// `static_mut_refs` lint; the single-core invariant above is what makes
+// the raw-pointer form sound.
 static mut STATE: InputState = InputState::new();
 
 /// See [`InputState::set_focus`].
 #[allow(dead_code)] // unused in host-test builds
 pub fn set_focus(handle: usize) -> bool {
-    unsafe { STATE.set_focus(handle) }
+    unsafe { (*&raw mut STATE).set_focus(handle) }
 }
 
 /// See [`InputState::clear_focus`].
 #[allow(dead_code)]
 pub fn clear_focus(handle: usize) {
-    unsafe { STATE.clear_focus(handle); }
+    unsafe { (*&raw mut STATE).clear_focus(handle); }
 }
 
 /// See [`InputState::clear_focus_any`].
 #[allow(dead_code)]
 pub fn clear_focus_any() {
-    unsafe { STATE.clear_focus_any(); }
+    unsafe { (*&raw mut STATE).clear_focus_any(); }
 }
 
 /// See [`InputState::focus`].
@@ -325,35 +332,35 @@ pub fn focus() -> usize {
 /// See [`InputState::push`].
 #[allow(dead_code)]
 pub fn push(handle: usize, ev: Event) -> bool {
-    unsafe { STATE.push(handle, ev) }
+    unsafe { (*&raw mut STATE).push(handle, ev) }
 }
 
 /// See [`InputState::pop`].
 #[allow(dead_code)]
 pub fn pop(handle: usize) -> Option<Event> {
-    unsafe { STATE.pop(handle) }
+    unsafe { (*&raw mut STATE).pop(handle) }
 }
 
 /// See [`InputState::queued`].
 #[allow(dead_code)]
 pub fn queued(handle: usize) -> usize {
-    unsafe { STATE.queued(handle) }
+    unsafe { (*&raw mut STATE).queued(handle) }
 }
 
 /// See [`InputState::reset_slot`].
 #[allow(dead_code)]
 pub fn reset_slot(handle: usize) {
-    unsafe { STATE.reset_slot(handle); }
+    unsafe { (*&raw mut STATE).reset_slot(handle); }
 }
 
 /// See [`InputState::slot_died`].
 #[allow(dead_code)]
 pub fn slot_died(handle: usize) {
-    unsafe { STATE.slot_died(handle); }
+    unsafe { (*&raw mut STATE).slot_died(handle); }
 }
 
 /// See [`InputState::route_key`].
 #[allow(dead_code)]
 pub fn route_key(a: u16, b: u16) -> bool {
-    unsafe { STATE.route_key(a, b) }
+    unsafe { (*&raw mut STATE).route_key(a, b) }
 }

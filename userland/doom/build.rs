@@ -35,6 +35,12 @@ fn main() {
         .flag("-Wno-pointer-sign")        // Suppress pointer sign warnings
         .flag("-Wno-logical-not-parentheses")  // Suppress the ! & warning
         .flag("-Wno-unused-but-set-parameter")
+        // i_wasm.c (our shim, not upstream DOOM) uses C99 for-loop initialisers,
+        // which clang flags under -std=gnu89 via -Wgcc-compat even though it
+        // accepts them; `force_fs_functions` is an unused keep-alive helper
+        // (wasm_fs_read is called directly, so the helper is dead weight).
+        .flag("-Wno-gcc-compat")
+        .flag("-Wno-unused-function")
         // Force include stdlib.h to ensure malloc is declared
         .flag("-include")
         .flag("stdlib.h")

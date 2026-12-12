@@ -208,6 +208,11 @@ pub fn write_frame(buf: &mut [u8], stride: usize, src: &[u8], w: usize, h: usize
 // `SurfaceState` / `write_frame` directly and never touch these.
 
 // SAFETY: single-core cooperative kernel; no ISR touches this state.
+//
+// NOTE: the wrappers below access STATE through `(*&raw mut STATE)` — a
+// plain reference to a `static mut` trips the warn-by-default
+// `static_mut_refs` lint; the single-core invariant above is what makes
+// the raw-pointer form sound.
 static mut STATE: SurfaceState = SurfaceState::new();
 
 /// One buffer per slot.  ~3.9 MiB of BSS — the kernel already reserves hundreds
@@ -223,7 +228,7 @@ static mut SURF_BUF: [SurfBuf; MAX_SURFACES] = {
 /// See [`SurfaceState::attach`].  Returns the surface index or `-1`.
 #[allow(dead_code)]
 pub fn attach(task: usize, w: usize, h: usize) -> i32 {
-    match unsafe { STATE.attach(task, w, h) } {
+    match unsafe { (*&raw mut STATE).attach(task, w, h) } {
         Some(idx) => idx as i32,
         None => -1,
     }
@@ -232,25 +237,25 @@ pub fn attach(task: usize, w: usize, h: usize) -> i32 {
 /// See [`SurfaceState::slot_of_task`].
 #[allow(dead_code)]
 pub fn surface_of_task(task: usize) -> Option<usize> {
-    unsafe { STATE.slot_of_task(task) }
+    unsafe { (*&raw mut STATE).slot_of_task(task) }
 }
 
 /// See [`SurfaceState::detach_task`].
 #[allow(dead_code)]
 pub fn detach_task(task: usize) {
-    unsafe { STATE.detach_task(task); }
+    unsafe { (*&raw mut STATE).detach_task(task); }
 }
 
 /// See [`SurfaceState::version`].
 #[allow(dead_code)]
 pub fn version(idx: usize) -> u32 {
-    unsafe { STATE.version(idx) }
+    unsafe { (*&raw mut STATE).version(idx) }
 }
 
 /// See [`SurfaceState::dims`].
 #[allow(dead_code)]
 pub fn dims(idx: usize) -> (usize, usize) {
-    unsafe { STATE.dims(idx) }
+    unsafe { (*&raw mut STATE).dims(idx) }
 }
 
 /// Redirect one `fb_blit` into surface `idx`: copy `src` (`w × h` pixels) into
@@ -261,14 +266,14 @@ pub fn dims(idx: usize) -> (usize, usize) {
 /// is a silent no-op (the caller has already checked).
 #[allow(dead_code)]
 pub fn blit_frame(idx: usize, src: &[u8], w: usize, h: usize) {
-    let (sw, sh) = unsafe { STATE.dims(idx) };
+    let (sw, sh) = unsafe { (*&raw mut STATE).dims(idx) };
     // Clamp to the attached logical size, then to the physical buffer.
     let w = w.min(sw.max(1)).min(SURF_MAX_W);
     let h = h.min(sh.max(1)).min(SURF_MAX_H);
     unsafe {
         let stride = SURF_MAX_W * SURF_BPP;
         write_frame(&mut SURF_BUF[idx].0, stride, src, w, h);
-        STATE.bump(idx);
+        (*&raw mut STATE).bump(idx);
     }
 }
 

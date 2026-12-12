@@ -717,8 +717,10 @@ impl<'a> Interpreter<'a> {
                 // With per-slot ctx save/restore (IPC epic, Sprint 1) several
                 // JIT modules can be live at once; each must see only its own
                 // dispatch tables while its fiber runs.
-                crate::jit::JIT_FN_TABLE.fill(0);
-                crate::jit::JIT_HOST_FN_TABLE.fill(0);
+                // `(*&raw mut …)` wraps: a plain reference to a `static mut`
+                // trips the `static_mut_refs` lint; single-core kernel.
+                (*&raw mut crate::jit::JIT_FN_TABLE).fill(0);
+                (*&raw mut crate::jit::JIT_HOST_FN_TABLE).fill(0);
                 crate::jit::compile::JIT_MEM_LEN       = mem_len;
                 crate::jit::compile::JIT_CURRENT_PAGES = self.current_pages as u64;
                 crate::jit::compile::JIT_MAX_PAGES     = self.max_pages as u64;
@@ -731,7 +733,7 @@ impl<'a> Interpreter<'a> {
                 // right after this call, so without a reset the stats line for
                 // module N also reports every reject from modules 0..N-1 (E1
                 // finding #3) — misleading while diagnosing a new module.
-                crate::jit::compile::JIT_REJECT_OPS.fill(0);
+                (*&raw mut crate::jit::compile::JIT_REJECT_OPS).fill(0);
 
                 // Publish signature tables so the call_indirect trampoline can
                 // run the same runtime type check the interpreter does.
@@ -813,11 +815,17 @@ impl<'a> Interpreter<'a> {
                         // it decoded, so a rejection names the construct rather
                         // than just saying "compile_failed".
                         unsafe {
+                            // Copy into locals first: a format argument captures a
+                            // *reference* to the static, which trips the
+                            // `static_mut_refs` lint (single-core kernel — see the
+                            // wrapper SAFETY notes; a value copy is unambiguous).
+                            let last_ip = crate::jit::compile::JIT_LAST_IP;
+                            let last_op = crate::jit::compile::JIT_LAST_OP;
                             crate::println!(
                                 "[jit] fn abs={} REJECTED at ip={} op=0x{:02X} (body_len={})",
                                 abs_idx,
-                                crate::jit::compile::JIT_LAST_IP,
-                                crate::jit::compile::JIT_LAST_OP,
+                                last_ip,
+                                last_op,
                                 body.len(),
                             );
                         }
@@ -1108,10 +1116,13 @@ impl<'a> Interpreter<'a> {
 
         macro_rules! oob_trap {
             ($ea:expr, $size:expr) => {{
-                let fi = self.fdepth.saturating_sub(1);
+                // `fdepth` is read inline in the format args: the test harness's
+                // `crate::println!` stub (wasm-test/src/lib.rs) drops its
+                // arguments outside `cfg(test)`, so a local used *only* there
+                // (a `let fi = …` binding) warns as unused in that build.
                 crate::println!("[interp] OOB: fn={} pc={} ea=0x{:x} size={} active=0x{:x}",
-                    self.frames[fi].body_idx,
-                    self.frames[fi].pc,
+                    self.frames[self.fdepth.saturating_sub(1)].body_idx,
+                    self.frames[self.fdepth.saturating_sub(1)].pc,
                     $ea, $size, active_mem);
                 return Err(InterpError::MemOutOfBounds);
             }};
@@ -1938,8 +1949,9 @@ impl<'a> Interpreter<'a> {
                             let src = self.v_pop()? as usize;
                             let dst = self.v_pop()? as usize;
                             if src.saturating_add(n) > active_mem || dst.saturating_add(n) > active_mem {
-                                let fi = self.fdepth.saturating_sub(1);
-                                crate::println!("[interp] OOB memcpy: fn={} src=0x{:x} dst=0x{:x} n={} active=0x{:x}", self.frames[fi].body_idx, src, dst, n, active_mem);
+                                // `fdepth` read inline: see the `oob_trap!` note —
+                                // the test stub drops println args outside cfg(test).
+                                crate::println!("[interp] OOB memcpy: fn={} src=0x{:x} dst=0x{:x} n={} active=0x{:x}", self.frames[self.fdepth.saturating_sub(1)].body_idx, src, dst, n, active_mem);
                                 return Err(InterpError::MemOutOfBounds);
                             }
                             self.mem.copy_within(src..src + n, dst);
@@ -1950,8 +1962,8 @@ impl<'a> Interpreter<'a> {
                             let val = self.v_pop()? as u8;
                             let dst = self.v_pop()? as usize;
                             if dst.saturating_add(n) > active_mem {
-                                let fi = self.fdepth.saturating_sub(1);
-                                crate::println!("[interp] OOB memfill: fn={} dst=0x{:x} n={} active=0x{:x}", self.frames[fi].body_idx, dst, n, active_mem);
+                                // `fdepth` read inline: see the `oob_trap!` note.
+                                crate::println!("[interp] OOB memfill: fn={} dst=0x{:x} n={} active=0x{:x}", self.frames[self.fdepth.saturating_sub(1)].body_idx, dst, n, active_mem);
                                 return Err(InterpError::MemOutOfBounds);
                             }
                             self.mem[dst..dst + n].fill(val);

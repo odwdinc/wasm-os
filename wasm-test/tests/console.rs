@@ -74,7 +74,7 @@ fn overflow_drops_oldest_and_sets_flag() {
     let mut s = ConsoleState::new();
     s.enable(SLOT);
     // Fill exactly, then one more: the 'A' byte must be gone, 'B' present.
-    let mut big = [b'A'; CONSOLE_RING_SIZE];
+    let big = [b'A'; CONSOLE_RING_SIZE];
     s.push(SLOT, &big);
     assert_eq!(s.len(SLOT), CONSOLE_RING_SIZE);
     assert!(!s.overflow(SLOT));

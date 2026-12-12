@@ -28,6 +28,7 @@ pub static mut ROUTE_KEY_HOOK: Option<fn(u16, u16) -> bool> = None;
 
 /// Install (or clear, with `None`) the focus-routing hook.  Called once at
 /// boot from `engine::init_host_fns`.
+#[allow(dead_code)] // unused in host-test builds
 pub fn set_route_hook(hook: Option<fn(u16, u16) -> bool>) {
     // SAFETY: single-core kernel; boot-time wiring only.
     unsafe { ROUTE_KEY_HOOK = hook; }
@@ -221,6 +222,7 @@ fn key_to_event(key: Key, mods: u16) -> Option<(u16, u16)> {
 
 /// Non-blocking: pop the next decoded key event.  Returns `None` if the queue
 /// is empty.  Key-release and modifier events are dropped by [`feed`].
+#[allow(dead_code)] // unused in host-test builds
 pub fn try_next_key() -> Option<Key> {
     unsafe {
         if KEY_QLEN == 0 { return None; }
@@ -239,6 +241,7 @@ pub fn try_next_key() -> Option<Key> {
 /// (`0x1D` Ctrl) are state-only and never surface as raw bytes — the old
 /// `try_next_key`/`try_sc` pair disagreed about `0x1D`; `feed` unifies on the
 /// `try_next_key` semantics (state update, no event).
+#[allow(dead_code)] // unused in host-test builds
 pub fn try_sc() -> Option<u8> {
     unsafe {
         if RAW_QLEN == 0 { return None; }

@@ -189,42 +189,47 @@ impl GamepadState {
 
 // SAFETY: single-core cooperative kernel; no ISR touches this state directly
 // (keyboard bytes are demuxed in scheduler context by `mouse::pump`).
+//
+// NOTE: the wrappers below access STATE through `(*&raw mut STATE)` — a
+// plain reference to a `static mut` trips the warn-by-default
+// `static_mut_refs` lint; the single-core invariant above is what makes
+// the raw-pointer form sound.
 static mut STATE: GamepadState = GamepadState::new();
 
 /// See [`GamepadState::apply_key`] against the global state.
 #[allow(dead_code)] // unused in host-test builds
 pub fn apply_key(code: u16, mods: u16, focused: bool) {
-    unsafe { STATE.apply_key(code, mods, focused); }
+    unsafe { (*&raw mut STATE).apply_key(code, mods, focused); }
 }
 
 /// Press the button a raw set-1 make scancode maps to (`read_char` path).
 #[allow(dead_code)]
 pub fn press_scancode(sc: u8) {
     if let Some(bit) = button_from_scancode(sc) {
-        unsafe { STATE.press(bit); }
+        unsafe { (*&raw mut STATE).press(bit); }
     }
 }
 
 /// Inject one press/release (the `EV_GAMEPAD` source).
 #[allow(dead_code)]
 pub fn inject(bit: u8, down: bool) {
-    unsafe { STATE.inject(bit, down); }
+    unsafe { (*&raw mut STATE).inject(bit, down); }
 }
 
 /// The held bitmask (`env.gamepad_state`).
 #[allow(dead_code)]
 pub fn state() -> u8 {
-    unsafe { STATE.state() }
+    unsafe { (*&raw mut STATE).state() }
 }
 
 /// Is `bit` held (`env.gamepad_held`)?
 #[allow(dead_code)]
 pub fn held(bit: u8) -> bool {
-    unsafe { STATE.held(bit) }
+    unsafe { (*&raw mut STATE).held(bit) }
 }
 
 /// The connected-button mask (`env.gamepad_present`).
 #[allow(dead_code)]
 pub fn present() -> u8 {
-    unsafe { STATE.present() }
+    unsafe { (*&raw mut STATE).present() }
 }

@@ -337,7 +337,10 @@ pub unsafe extern "C" fn jit_memory_grow(delta: u64, mem_ptr: *mut u8) -> i64 {
         crate::wasm::engine::note_jit_mem_grow(JIT_MEM_LEN, JIT_CURRENT_PAGES);
         old as i64
     } else {
-        crate::println!("[jit_memory_grow] FAIL: {} + {} > max {}", old, delta, JIT_MAX_PAGES);
+        // Value copy: a format argument would capture a *reference* to the
+        // `static mut` and trip the `static_mut_refs` lint.
+        let max_pages = JIT_MAX_PAGES;
+        crate::println!("[jit_memory_grow] FAIL: {} + {} > max {}", old, delta, max_pages);
         -1
     }
 }

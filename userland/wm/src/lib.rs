@@ -789,7 +789,7 @@ fn check(cond: bool, msg: &[u8]) {
     if !cond {
         unsafe {
             if FAIL_LEN == 0 {
-                let n = msg.len().min(FAIL_MSG.len());
+                let n = msg.len().min((*&raw const FAIL_MSG).len());
                 FAIL_MSG[..n].copy_from_slice(&msg[..n]);
                 FAIL_LEN = n as u32;
             }
@@ -1032,7 +1032,7 @@ fn selftest(w: i32, h: i32) {
             print(b"SELFTEST PASS\n".as_ptr() as i32, 14);
         } else {
             print(b"SELFTEST FAIL: ".as_ptr() as i32, 16);
-            print(FAIL_MSG.as_ptr() as i32, FAIL_LEN as i32);
+            print((*&raw const FAIL_MSG).as_ptr() as i32, FAIL_LEN as i32);
             print(b"\n".as_ptr() as i32, 1);
         }
     }
@@ -1323,7 +1323,7 @@ fn de_selftest(w: i32, h: i32) {
             print(b"DE_SELFTEST PASS\n".as_ptr() as i32, 17);
         } else {
             print(b"DE_SELFTEST FAIL: ".as_ptr() as i32, 19);
-            print(FAIL_MSG.as_ptr() as i32, FAIL_LEN as i32);
+            print((*&raw const FAIL_MSG).as_ptr() as i32, FAIL_LEN as i32);
             print(b"\n".as_ptr() as i32, 1);
         }
     }

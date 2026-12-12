@@ -114,11 +114,11 @@ unsafe fn set_doom_args(args: &[&[u8]], count: usize) {
     let mut offset = 0usize;
     for i in 0..count {
         let arg = args[i];
-        core::ptr::copy_nonoverlapping(arg.as_ptr(), ARGS_BUF.as_mut_ptr().add(offset), arg.len());
+        core::ptr::copy_nonoverlapping(arg.as_ptr(), (*&raw mut ARGS_BUF).as_mut_ptr().add(offset), arg.len());
         ARGS_BUF[offset + arg.len()] = 0;
-        ARGV_PTRS[i] = ARGS_BUF.as_ptr().add(offset);
+        ARGV_PTRS[i] = (*&raw const ARGS_BUF).as_ptr().add(offset);
         offset += arg.len() + 1;
     }
     ARGV_PTRS[count] = core::ptr::null();
-    wasm_set_args(count as i32, ARGV_PTRS.as_ptr());
+    wasm_set_args(count as i32, (*&raw const ARGV_PTRS).as_ptr());
 }

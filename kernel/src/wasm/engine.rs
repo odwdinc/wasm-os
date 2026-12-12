@@ -276,17 +276,20 @@ unsafe fn snapshot_jit_ctx() -> JitCtx {
 /// switch-in so the running task's JIT code sees its own module.  A slot
 /// without a snapshot (should not happen for a live instance) is left alone.
 unsafe fn restore_jit_ctx(slot: usize) {
+    // `(*&raw mut …)` wraps: a plain reference to a `static mut` global
+    // trips the `static_mut_refs` lint; single-core cooperative kernel
+    // (see the SAFETY notes in `wasm/*`).
     if let Some(ctx) = &JIT_CTX[slot] {
-        crate::jit::JIT_FN_TABLE.copy_from_slice(&ctx.fn_table);
-        crate::jit::JIT_HOST_FN_TABLE.copy_from_slice(&ctx.host_fn_table);
+        (*&raw mut crate::jit::JIT_FN_TABLE).copy_from_slice(&ctx.fn_table);
+        (*&raw mut crate::jit::JIT_HOST_FN_TABLE).copy_from_slice(&ctx.host_fn_table);
         crate::jit::compile::JIT_MEM_LEN          = ctx.mem_len;
         crate::jit::compile::JIT_CURRENT_PAGES    = ctx.current_pages;
         crate::jit::compile::JIT_MAX_PAGES        = ctx.max_pages;
-        crate::jit::compile::JIT_WASM_TABLE.copy_from_slice(&ctx.wasm_table);
+        (*&raw mut crate::jit::compile::JIT_WASM_TABLE).copy_from_slice(&ctx.wasm_table);
         crate::jit::compile::JIT_WASM_TABLE_SIZE  = ctx.wasm_table_size;
-        crate::jit::compile::JIT_ALL_FUNC_TYPES.copy_from_slice(&ctx.all_func_types);
-        crate::jit::compile::JIT_TYPE_PARAM_COUNTS.copy_from_slice(&ctx.type_param_counts);
-        crate::jit::compile::JIT_TYPE_RESULT_COUNTS.copy_from_slice(&ctx.type_result_counts);
+        (*&raw mut crate::jit::compile::JIT_ALL_FUNC_TYPES).copy_from_slice(&ctx.all_func_types);
+        (*&raw mut crate::jit::compile::JIT_TYPE_PARAM_COUNTS).copy_from_slice(&ctx.type_param_counts);
+        (*&raw mut crate::jit::compile::JIT_TYPE_RESULT_COUNTS).copy_from_slice(&ctx.type_result_counts);
     }
 }
 

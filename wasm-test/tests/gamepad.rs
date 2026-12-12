@@ -191,7 +191,9 @@ static mut SEEN_N: usize = 0;
 /// queues keep the key) — mirrors what the real hook signature offers.
 fn record_hook(a: u16, b: u16) -> bool {
     unsafe {
-        if SEEN_N < SEEN.len() { SEEN[SEEN_N] = (a, b); }
+        // `(*&raw const SEEN).len()`: a plain `SEEN.len()` auto-refs the
+        // `static mut` and trips the `static_mut_refs` lint.
+        if SEEN_N < (*&raw const SEEN).len() { SEEN[SEEN_N] = (a, b); }
         SEEN_N += 1;
     }
     false

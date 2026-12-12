@@ -144,52 +144,57 @@ impl ConsoleState {
 // Host tests drive `ConsoleState` directly and never touch these.
 
 // SAFETY: single-core cooperative kernel; no ISR touches this state.
+//
+// NOTE: the wrappers below access STATE through `(*&raw mut STATE)` — a
+// plain reference to a `static mut` trips the warn-by-default
+// `static_mut_refs` lint; the single-core invariant above is what makes
+// the raw-pointer form sound.
 static mut STATE: ConsoleState = ConsoleState::new();
 
 /// See [`ConsoleState::enable`].
 #[allow(dead_code)] // unused in host-test builds
 pub fn enable(slot: usize) {
-    unsafe { STATE.enable(slot); }
+    unsafe { (*&raw mut STATE).enable(slot); }
 }
 
 /// See [`ConsoleState::disable`].
 #[allow(dead_code)]
 pub fn disable(slot: usize) {
-    unsafe { STATE.disable(slot); }
+    unsafe { (*&raw mut STATE).disable(slot); }
 }
 
 /// See [`ConsoleState::is_enabled`].
 #[allow(dead_code)]
 pub fn is_enabled(slot: usize) -> bool {
-    unsafe { STATE.is_enabled(slot) }
+    unsafe { (*&raw mut STATE).is_enabled(slot) }
 }
 
 /// See [`ConsoleState::reset`].
 #[allow(dead_code)]
 pub fn reset(slot: usize) {
-    unsafe { STATE.reset(slot); }
+    unsafe { (*&raw mut STATE).reset(slot); }
 }
 
 /// See [`ConsoleState::len`].
 #[allow(dead_code)]
 pub fn len(slot: usize) -> usize {
-    unsafe { STATE.len(slot) }
+    unsafe { (*&raw mut STATE).len(slot) }
 }
 
 /// See [`ConsoleState::overflow`].
 #[allow(dead_code)]
 pub fn overflow(slot: usize) -> bool {
-    unsafe { STATE.overflow(slot) }
+    unsafe { (*&raw mut STATE).overflow(slot) }
 }
 
 /// See [`ConsoleState::push`].
 #[allow(dead_code)]
 pub fn push(slot: usize, bytes: &[u8]) {
-    unsafe { STATE.push(slot, bytes); }
+    unsafe { (*&raw mut STATE).push(slot, bytes); }
 }
 
 /// See [`ConsoleState::read`].
 #[allow(dead_code)]
 pub fn read(slot: usize, dst: &mut [u8], clear: bool) -> usize {
-    unsafe { STATE.read(slot, dst, clear) }
+    unsafe { (*&raw mut STATE).read(slot, dst, clear) }
 }
