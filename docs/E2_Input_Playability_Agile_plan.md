@@ -308,7 +308,10 @@ loop, so the ctx snapshot `spawn` takes right after always reflects this module.
       outline: the pure `dilate8_grow` (one-pixel dilation, grown by a ring so
       the border survives where the shape touches the sprite's edge) paints
       first, the fill over it.  The bitmaps moved into the WM core so shapes
-      and border geometry stay one host-tested source.
+      and border geometry stay one host-tested source.  **Second follow-up:
+      the damage rect follows the border** — `Cursor::rect()` covered the fill
+      only, so the ring's overhang ghosted on a cursor move; it now covers the
+      ring too.
 - [ ] **Gamepad source expansion (2.9, optional):** with the API in place, a
       real USB/Bluetooth gamepad driver becomes a *source* that feeds the same
       state layer; otherwise keyboard mapping is sufficient for the emulators.

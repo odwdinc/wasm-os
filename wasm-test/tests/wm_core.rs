@@ -49,11 +49,22 @@ fn rect_empty_when_no_pixels() {
 #[test]
 fn cursor_rect_applies_scale() {
     let c = Cursor { x: 100, y: 200, buttons: 0, buttons_prev: 0 };
-    // 8×11 at scale 2 → 16×22.
+    // The fill is 8×11 at scale 2, and the outline ring is drawn at
+    // (x - scale, y - scale) — the damage rect must cover both, or the ring's
+    // overhang ghosts on a cursor move (E2 Sprint 4 follow-up).
     assert_eq!(
         c.rect(),
-        Rect::new(100, 200, CURSOR_W * CURSOR_SCALE, CURSOR_H * CURSOR_SCALE)
+        Rect::new(
+            100 - CURSOR_SCALE,
+            200 - CURSOR_SCALE,
+            (CURSOR_W + 1) * CURSOR_SCALE,
+            (CURSOR_H + 2) * CURSOR_SCALE,
+        )
     );
+    // …and it really contains the fill's corners.
+    let r = c.rect();
+    assert!(r.contains(100, 200) && r.contains(100 + 15, 200 + 21));
+    assert!(r.contains(100 - 2, 200 - 2) && r.contains(100 + 13, 200 + 23));
 }
 
 #[test]

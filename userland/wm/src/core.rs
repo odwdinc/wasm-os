@@ -848,9 +848,19 @@ pub struct Cursor {
 }
 
 impl Cursor {
-    /// Screen-space rect the cursor arrow occupies (scale applied).
+    /// Screen-space rect the cursor occupies (scale applied), **including the
+    /// one-pixel outline border** (E2 Sprint 4 follow-up).  The drawn cursor
+    /// is the fill at `(x, y)` *plus* the dilated ring painted at
+    /// `(x - scale, y - scale)`, so the damage rect has to cover the ring or
+    /// its overhang survives a cursor move as dirty pixels — the ring reaches
+    /// `scale` px left/top/bottom of the fill and `CURSOR_H + 2` rows tall.
     pub fn rect(&self) -> Rect {
-        Rect::new(self.x, self.y, CURSOR_W * CURSOR_SCALE, CURSOR_H * CURSOR_SCALE)
+        Rect::new(
+            self.x - CURSOR_SCALE,
+            self.y - CURSOR_SCALE,
+            (CURSOR_W + 1) * CURSOR_SCALE,
+            (CURSOR_H + 2) * CURSOR_SCALE,
+        )
     }
 }
 
