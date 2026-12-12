@@ -10,6 +10,12 @@ use rgy::{Config, Key, Stream, VRAM_HEIGHT, VRAM_WIDTH};
 
 use core::panic::PanicInfo;
 
+// E2 Sprint 3: the pure stdctl→gb joypad-bit mapping (host-side tested via
+// `wasm-test/tests/gb_padmap.rs`).
+mod padmap;
+use padmap::{to_gb_held, BIT_A, BIT_B, BIT_DOWN, BIT_LEFT, BIT_RIGHT,
+             BIT_SELECT, BIT_START, BIT_UP};
+
 // ── Debug printing ────────────────────────────────────────────────────────────
 // Same `ufmt`-backed `print` path as `nes-wasm`, so both emulators report on
 // one serial line format.
@@ -48,7 +54,7 @@ extern "C" {
     fn fs_size(name_ptr: i32, name_len: i32) -> i32;
     fn fs_read(name_ptr: i32, name_len: i32, buf_ptr: i32, buf_cap: i32) -> i32;
     fn print(ptr: i32, len: i32);
-    fn read_char() -> i32;
+    fn gamepad_state() -> i32;
     fn uptime_ms() -> i32;
     fn wasm_opcount() -> i64;
 }
@@ -72,42 +78,20 @@ fn panic(info: &PanicInfo) -> ! {
 
 // ── Joypad ────────────────────────────────────────────────────────────────────
 //
-// `env.read_char` is non-blocking and returns a PS/2 set-1 *make* scancode (0
-// when no key is pending).  Modifier keys and key-release bytes never reach it
-// (`kernel/src/drivers/keyboard.rs::feed` consumes them early), and Ctrl+C is
-// delivered to the scheduler through the separate decoded queue, so draining
-// the raw queue here cannot steal the foreground kill.
+// E2 Sprint 3: input is sourced from the **gamepad API**, not raw scancodes.
+// `env.gamepad_state()` returns the held-button bitmask in the canonical
+// `stdctl` layout (the same layer `nes-wasm` consumes); [`padmap`] translates
+// it onto `rgy`'s bit indices.  The keyboard→gamepad bridge (focused-task
+// routing hook) is what turns arrow/Z/X/Tab/Enter into those bits, so a single
+// code path feeds every emulator in the epic.
 //
-// A make code is a single event but the emulator polls the joypad several times
-// per frame, so each press is latched for `HOLD_FRAMES` frames.  Input is
-// drained once per *presented* frame — never inside `joypad_pressed`, which
-// would burn a host call per D-pad direction.
+// The state is sampled **once per presented frame** (the drain-once-per-frame
+// discipline) — never inside `joypad_pressed`, which `rgy` calls several times
+// per frame and would burn a host call per D-pad direction.  A bit present in
+// the sample latches for `HOLD_FRAMES` frames; a bit the sample shows released
+// clears immediately, so a held key never lags after release.
 
 const HOLD_FRAMES: u8 = 6;
-
-const BIT_RIGHT: u8 = 0;
-const BIT_DOWN: u8 = 1;
-const BIT_LEFT: u8 = 2;
-const BIT_UP: u8 = 3;
-const BIT_A: u8 = 4;
-const BIT_B: u8 = 5;
-const BIT_SELECT: u8 = 6;
-const BIT_START: u8 = 7;
-
-/// Map a PS/2 set-1 make scancode to a joypad bit index.
-fn key_bit(sc: u32) -> Option<u8> {
-    Some(match sc {
-        0x48 => BIT_UP,     // ↑
-        0x50 => BIT_DOWN,   // ↓
-        0x4B => BIT_LEFT,   // ←
-        0x4D => BIT_RIGHT,  // →
-        0x2C => BIT_A,      // Z
-        0x2D => BIT_B,      // X
-        0x0F => BIT_SELECT, // Tab
-        0x1C => BIT_START,  // Enter
-        _ => return None,
-    })
-}
 
 // ── Hardware ──────────────────────────────────────────────────────────────────
 
@@ -189,27 +173,23 @@ impl Hardware {
         self.report();
     }
 
-    /// Drain pending key events once per frame and age the press latch.
+    /// Sample the gamepad API once per frame and refresh the held bitmask.
+    ///
+    /// One `gamepad_state()` host call per *presented* frame.  A bit present
+    /// in the sample is latched for `HOLD_FRAMES` frames so a press is still
+    /// visible to `joypad_pressed`'s several in-frame reads; a bit the sample
+    /// shows released clears right away (no release lag).
     fn poll_input(&mut self) {
-        for i in 0..8 {
-            if self.latch[i] > 0 {
-                self.latch[i] -= 1;
+        let sample = unsafe { gamepad_state() } as u32;
+        let now = to_gb_held(sample);
+        for i in 0..8u8 {
+            if now & (1u8 << i) != 0 {
+                self.latch[i as usize] = HOLD_FRAMES;
             } else {
-                self.held &= !(1u8 << i);
+                self.latch[i as usize] = 0;
             }
         }
-
-        // Bounded so a held key cannot starve the frame.
-        for _ in 0..8 {
-            let sc = unsafe { read_char() };
-            if sc == 0 {
-                break;
-            }
-            if let Some(bit) = key_bit(sc as u32) {
-                self.latch[bit as usize] = HOLD_FRAMES;
-                self.held |= 1u8 << bit;
-            }
-        }
+        self.held = now;
     }
 
     /// Sleep out the remainder of the frame budget, or hand the scheduler a

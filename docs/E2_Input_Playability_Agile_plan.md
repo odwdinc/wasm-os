@@ -248,13 +248,34 @@ loop, so the ctx snapshot `spawn` takes right after always reflects this module.
 
 ### Sprint 3 — Game Boy joypad (on the API)
 
-- [ ] Exercise the existing joypad plumbing (item 2.5) against the **gamepad
+- [x] Exercise the existing joypad plumbing (item 2.5) against the **gamepad
       API**: replace gb-wasm's `key_bit` scancode table
       (`userland/gb-wasm/src/lib.rs:97`) with `gamepad_held`/`gamepad_state`
       reads, keeping the per-frame latch (`HOLD_FRAMES`) and the drain-once-
       per-frame discipline; verify a game responds.
-- [ ] Add a host-side and/or QEMU test so the path is covered (it has never
+      **Code done (2026-12-11):** `poll_input` now samples `gamepad_state()`
+      **once per presented frame** and maps the `stdctl` mask onto `rgy`'s bit
+      indices via the new pure `userland/gb-wasm/src/padmap.rs`; `read_char`
+      and the `key_bit` scancode table are gone.  A sampled-present bit latches
+      `HOLD_FRAMES`; a released bit clears immediately (no release lag).
+      **User-verified live 2026-12-11** (ran gb, inputs working).  What
+      remains unproven is only the *MCP-rig* injection path — two attempts
+      there fell at the rig rather than the code: (1) an MCP-driven WM icon-click never
+      spawned the task (injected mouse deltas/clicks did not register
+      reliably); (2) a temporary in-emulator probe saw the sampled mask stay 0
+      even after writing a button bit straight into the kernel's
+      `gamepad::STATE` from GDB — and GDB's view of that static
+      (`buttons=0x08, connected=0x00`) *disagrees* with what
+      `gamepad_present()` returns at runtime (255), so the live injection path
+      is itself unproven.  Closing this box needs a reliable injection/focus
+      path first; until then the mapping and the gb↔API wiring rest on the
+      host tests and the build, not on a live game response.
+- [x] Add a host-side and/or QEMU test so the path is covered (it has never
       been tested).
+      **Done:** `wasm-test/tests/gb_padmap.rs` `#[path]`-includes `padmap.rs`
+      and asserts the stdctl→gb mapping is a bijection, single bits translate
+      one-to-one, out-of-range bits are false, and whole masks translate
+      exactly (4 tests, green).
 
 ### Sprint 4 — Input ergonomics
 
