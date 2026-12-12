@@ -82,15 +82,28 @@ pub fn register_file(name: &str, data: &'static [u8]) {
     }
 }
 
-/// Look up a file by exact name and return its bytes.
+/// Look up a file by name and return its bytes.
+///
+/// The FAT root is flat, so path-shaped names are normalized first: a leading
+/// `./` or `/` is stripped, so `./doom1.wad` and `/doom1.wad` name the same
+/// file as `doom1.wad`.  DOOM's `IdentifyVersion` probes
+/// `"$DOOMWADDIR/doom1.wad"` and its default `doomwaddir` is `.`, so every
+/// probe arrives `./`-prefixed; with an exact match all of them miss, the
+/// game ends up `gamemode = indetermined`, and the untrimmed episode menu
+/// then asks for the `M_EPI4` lump the shareware WAD does not contain
+/// (`W_GetNumForName: M_EPI4 not found!`).
 ///
 /// The returned slice is `'static` — safe to hand directly to the WASM engine.
-/// Returns `None` if no file with that exact name is registered.
+/// Returns `None` if no registered file has that name.
 pub fn find_file(name: &str) -> Option<&'static [u8]> {
+    let mut n = name;
+    while let Some(rest) = n.strip_prefix("./").or_else(|| n.strip_prefix('/')) {
+        n = rest;
+    }
     unsafe {
         for i in 0..FILE_COUNT {
             if let Some(f) = FILE_TABLE[i] {
-                if f.name_str() == name {
+                if f.name_str() == n {
                     return Some(f.data);
                 }
             }

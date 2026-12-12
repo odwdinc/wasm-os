@@ -48,6 +48,13 @@ extern int wasm_fs_read(const char* name, int name_len, void* buf, int buf_cap);
 __attribute__((import_module("env"), import_name("fs_size")))
 extern int wasm_fs_size(const char* name, int name_len);
 
+// E2 epic: the gamepad API + the DE focus input queue (see I_PollInput).
+__attribute__((import_module("env"), import_name("gamepad_state")))
+extern int wasm_gamepad_state(void);
+
+__attribute__((import_module("env"), import_name("input_next")))
+extern long long wasm_input_next(void);
+
 // ========== Global State ==========
 static byte* screen_buffer = NULL;
 static int screen_width = 640;
@@ -184,9 +191,13 @@ void I_Sleep(int ms) {
     wasm_yield();  // Always yield to cooperative scheduler
 }
 
+void I_PollInput(void);   // defined in the input section below
+
 void I_StartTic(void) {
-    // Called at start of each game tic
-    // Input is handled separately via I_GetEvent
+    // Called at start of each game tic (NetUpdate runs it once per tic on the
+    // normal path).  Poll the gamepad API + the routed-mouse queue and post
+    // DOOM events — see the input section at the bottom of this file.
+    I_PollInput();
 }
 
 void I_Quit(void) {
@@ -366,20 +377,136 @@ void I_Error(char* error, ...) {
     wasm_exit(1);
 }
 
-// ========== Input Implementation ==========
-int I_GetEvent(void) {
-    static int last_key = 0;
-    int key = wasm_read_char();
-    
-    if (key > 0 && key != last_key) {
-        last_key = key;
-        // Store in DOOM's event queue
-        event_t ev;
-        ev.type = ev_keydown;
-        ev.data1 = key;
-        return 1;
+// ========== Input Implementation (E2 Sprint 2: gamepad API + routed mouse) ==========
+//
+// DOOM consumes input as *state*: G_Responder records ev_keydown/keyup into
+// gamekeydown[] and ev_mouse into mousebuttons/mousex/mousey, and the per-tic
+// G_BuildTiccmd reads that state.  I_PollInput is called from I_StartTic —
+// NetUpdate runs it once per tic on the normal (non-singletics) path — and
+// converts the kernel's E2 input APIs into DOOM events:
+//
+//   * gamepad_state() — the held controller bitmask (canonical stdctl
+//     layout).  Button *edges* become ev_keydown/ev_keyup carrying the
+//     *runtime* binding's value (g_game.c's key_* variables, defaulted by
+//     m_misc.c), so menu rebinds keep working.  Mapping: d-pad = move,
+//     A = fire, B = use, START = enter (menu select), SELECT = escape
+//     (menu back).
+//   * input_next() — the DE focus queue (DE epic Sprint 4): kind 2 = mouse
+//     move with content-local x/y, kind 3 = mouse button (a = mask, bit0 L /
+//     bit1 R / bit2 M; b = up/down).  Moves accumulate into deltas — clamped
+//     per event so a cursor teleport (focus change, window warp) cannot spike
+//     the view — and buttons are held as state; one ev_mouse per poll carries
+//     both, in the encoding G_Responder's ev_mouse handler expects
+//     (data1 = button mask, data2/3 = move).  The mask bits already match
+//     DOOM's (data1&1/2/4).
+//
+// Both fns are non-blocking, and a task only sees input while its window is
+// focused — the kernel routes keys/mouse to the focused task and sets the
+// gamepad bits only then.  Raw kind-1 key events from input_next are
+// deliberately dropped: the gamepad API is the controller layer (E2's design
+// principle), and raw keycodes would need a second mapping table.
+
+extern void D_PostEvent (event_t* ev);
+
+// DOOM's key bindings are runtime variables (g_game.c; m_misc.c's
+// M_LoadDefaults sets the base values before the game loop runs).
+extern int key_up, key_down, key_left, key_right, key_fire, key_use;
+
+// Gamepad button bits — the kernel's canonical stdctl layout (gamepad.rs).
+#define GPBTN_A       (1<<0)
+#define GPBTN_B       (1<<1)
+#define GPBTN_SELECT  (1<<2)
+#define GPBTN_START   (1<<3)
+#define GPBTN_UP      (1<<4)
+#define GPBTN_DOWN    (1<<5)
+#define GPBTN_LEFT    (1<<6)
+#define GPBTN_RIGHT   (1<<7)
+
+// Per-event mouse-delta clamp.  A focused window's events are content-local
+// and continuous, so a normal packet is a few pixels; this only absorbs the
+// cursor-teleport spike.
+#define MOUSE_DELTA_CLAMP 64
+
+typedef struct { int btn; int* key; } gp_map_t;
+
+// START/SELECT post the menu's own constants (m_menu.c checks KEY_ENTER /
+// KEY_ESCAPE directly — there is no runtime variable for them); harmless
+// in-game, since nothing binds 13 or 27.  They live in statics so the map
+// below can hold their addresses like the runtime bindings.
+static int gpe_enter  = KEY_ENTER;   // 13 — menu select
+static int gpe_escape = KEY_ESCAPE;  // 27 — menu back
+
+// One gamepad button -> DOOM binding pair.  The d-pad and the face buttons go
+// through the runtime variables, so menu rebinds keep working.
+static const gp_map_t gp_map[] = {
+    { GPBTN_UP,    &key_up   },
+    { GPBTN_DOWN,  &key_down },
+    { GPBTN_LEFT,  &key_left },
+    { GPBTN_RIGHT, &key_right },
+    { GPBTN_A,     &key_fire },
+    { GPBTN_B,     &key_use  },
+    { GPBTN_START, &gpe_enter  },
+    { GPBTN_SELECT,&gpe_escape },
+};
+
+static int gp_prev;                  // previous gamepad mask (edge detection)
+static int m_have, m_x, m_y;         // last content-local mouse position
+static int m_dx, m_dy;               // move delta accumulated since last poll
+static int m_btn, m_btn_prev;        // button mask state (bit0 L, bit1 R, bit2 M)
+
+void I_PollInput(void) {
+    event_t ev;
+    int b, pressed, released, i, kind, a, bb, dx, dy;
+    long long e;
+
+    // --- gamepad -> key down/up edges -------------------------------------
+    b = wasm_gamepad_state();
+    pressed  = b & ~gp_prev;
+    released = gp_prev & ~b;
+    gp_prev = b;
+    for (i = 0; i < (int)(sizeof(gp_map) / sizeof(gp_map[0])); i++) {
+        if (pressed & gp_map[i].btn) {
+            ev.type = ev_keydown;  ev.data1 = *gp_map[i].key;
+            ev.data2 = 0;  ev.data3 = 0;
+            D_PostEvent(&ev);
+        }
+        if (released & gp_map[i].btn) {
+            ev.type = ev_keyup;    ev.data1 = *gp_map[i].key;
+            ev.data2 = 0;  ev.data3 = 0;
+            D_PostEvent(&ev);
+        }
     }
-    return 0;
+
+    // --- routed mouse -> ev_mouse ------------------------------------------
+    for (;;) {
+        e = wasm_input_next();
+        if (e == 0) break;           // queue empty (0 is not a valid pack)
+        kind = (int)(e >> 32);
+        a  = (int)((e >> 16) & 0xFFFF);
+        bb = (int)(e & 0xFFFF);
+        if (kind == 2) {             // move: a = x, b = y (content-local)
+            if (m_have) {
+                dx = a - m_x;
+                if (dx >  MOUSE_DELTA_CLAMP) dx =  MOUSE_DELTA_CLAMP;
+                if (dx < -MOUSE_DELTA_CLAMP) dx = -MOUSE_DELTA_CLAMP;
+                dy = bb - m_y;
+                if (dy >  MOUSE_DELTA_CLAMP) dy =  MOUSE_DELTA_CLAMP;
+                if (dy < -MOUSE_DELTA_CLAMP) dy = -MOUSE_DELTA_CLAMP;
+                m_dx += dx;   m_dy += dy;
+            }
+            m_x = a;   m_y = bb;   m_have = 1;
+        } else if (kind == 3) {      // button: a = mask, b = up/down
+            if (bb) m_btn |= a;   else m_btn &= ~a;
+        }
+    }
+    if (m_dx || m_dy || m_btn != m_btn_prev) {
+        ev.type = ev_mouse;
+        ev.data1 = m_btn;
+        ev.data2 = m_dx;
+        ev.data3 = m_dy;
+        D_PostEvent(&ev);
+        m_dx = 0;   m_dy = 0;   m_btn_prev = m_btn;
+    }
 }
 
 // ========== Missing I_* function implementations ==========

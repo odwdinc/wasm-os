@@ -877,6 +877,49 @@ impl<'a> Interpreter<'a> {
                 }
             }
 
+            // E2 Sprint 2 fix: `compile_jit` is documented atomic, but the
+            // preemption watchdog can force-suspend the fiber mid-compile (a
+            // 450-function module emits for tens of ms).  When the scheduler
+            // resumes it, `restore_jit_ctx` re-publishes the *other* task's
+            // tables over the globals, so every slot compiled before the
+            // preemption is left pointing at whatever that task had there —
+            // doom's fn 0 read 0 and the first JIT->JIT call trapped with
+            // "call to uncompiled fn"; the same clobber left `JIT_MEM_LEN` at
+            // the other module's size and the first load trapped OOB.  Rebuild
+            // *every* published global from this module's authoritative state
+            // here, after the loop, so the ctx snapshot `spawn` takes right
+            // after always reflects this module regardless of interleaved
+            // restores (this mirrors the init block above).
+            unsafe {
+                for abs in self.import_count..(self.import_count + self.body_count) {
+                    crate::jit::JIT_FN_TABLE[abs] = match self.jit_fns[abs] {
+                        Some(f) => f as usize,
+                        None    => 0,
+                    };
+                }
+                for i in 0..self.import_count.min(crate::jit::JIT_TABLE_SIZE) {
+                    crate::jit::JIT_HOST_FN_TABLE[i] = match self.host_fns[i] {
+                        Some(hf) => hf as usize,
+                        None     => 0,
+                    };
+                }
+                crate::jit::compile::JIT_MEM_LEN       = mem_len;
+                crate::jit::compile::JIT_CURRENT_PAGES = self.current_pages as u64;
+                crate::jit::compile::JIT_MAX_PAGES     = self.max_pages as u64;
+                let tsz = self.table_size.min(MAX_TABLE);
+                crate::jit::compile::JIT_WASM_TABLE[..tsz].copy_from_slice(&self.table[..tsz]);
+                crate::jit::compile::JIT_WASM_TABLE_SIZE = tsz as u32;
+                let nft = self.all_func_types.len().min(MAX_FUNCS);
+                for i in 0..nft {
+                    crate::jit::compile::JIT_ALL_FUNC_TYPES[i] = self.all_func_types[i] as u32;
+                }
+                let ntp = self.type_param_counts.len().min(MAX_TYPES);
+                for i in 0..ntp {
+                    crate::jit::compile::JIT_TYPE_PARAM_COUNTS[i]  = self.type_param_counts[i]  as u32;
+                    crate::jit::compile::JIT_TYPE_RESULT_COUNTS[i] = self.type_result_counts[i] as u32;
+                }
+            }
+
             let compiled = self.jit_fns[self.import_count..]
                 .iter().filter(|f| f.is_some()).count();
             crate::println!("[jit] compiled {}/{} functions ({} bytes used), table_size={}",

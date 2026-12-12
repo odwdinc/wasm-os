@@ -197,18 +197,54 @@ green.
 
 ### Sprint 2 — DOOM input
 
-- [ ] Re-implement the `mod input` path in `userland/doom/src`: DOOM's shim
+- [x] Re-implement the `mod input` path in `userland/doom/src`: DOOM's shim
       currently calls `wasm_read_char` in `I_GetEvent`
       (`doom-src/i_wasm.c:370`) — rewire it to the gamepad API so DOOM's key
       events come from controller-shaped input, plus mouse deltas for the
       turn/aim axis (routed mouse events, per DE Sprint 4).
-- [ ] Wire it through `env.input_next` (content-local coordinates, per DE
+      **Done:** `I_PollInput()` (from `I_StartTic`, once per tic) edges
+      `gamepad_state()` into `ev_keydown/ev_keyup` carrying the *runtime*
+      binding values (`key_up/down/left/right/fire/use`, so rebinds work;
+      START/SELECT post `KEY_ENTER`/`KEY_ESCAPE` directly, which is what
+      `m_menu.c` checks) and drains `input_next()` into one `ev_mouse` per poll
+      (moves clamped ±64/event so a focus-change cursor teleport cannot spike
+      the view).
+- [x] Wire it through `env.input_next` (content-local coordinates, per DE
       Sprint 4) for mouse; buttons via `gamepad_state`.
 - [ ] Verify: launch DOOM as a task, focus its window, play; then **verify demo
       playback** (`G_DeferedPlayDemo`) actually advances past the static pages —
       capture a screenshot mid-demo to close item 2.4.
-- [ ] Note: DOOM needs the gitignored `data/doom1.wad` on the FAT disk
+      **Partial (2026-12-11):** icon-click launch → auto-focus → held key opens
+      the main menu and Enter walks episode→skill→map into E1M1, so the input
+      chain is proven live.  **Not done:** in-level the frame freezes and the
+      task dies (doom spins in `TryRunTics`' non-yielding busy-wait, the
+      watchdog force-suspends it each quantum, and the resume path breaks) —
+      in-game movement is unverified.  **Demo playback (2.4) is doubly blocked
+      by data:** the WADs' demo lumps are version 109 (v1.9) while the engine is
+      `VERSION = 110` (`doomdef.h:33`), so `G_DoPlayDemo` prints "Demo is from a
+      different game version!" and skips every demo — attract mode only cycles
+      static pages.  Authentic vanilla behaviour, not a port bug.
+- [x] Note: DOOM needs the gitignored `data/doom1.wad` on the FAT disk
       (`AGENTS.md:149`) — supply it before testing.
+      **Superseded:** the shareware `doom1.wad` was replaced by the full
+      registered v1.9 `data/doom.wad` (untracked; a fresh clone must still
+      supply a WAD before `tools/pack-fs.sh`).  With it, `IdentifyVersion`
+      sets `gamemode = registered`; `fs::find_file` normalizes the `./`-prefixed
+      probes so the WAD is found (without it the game died `W_GetNumForName:
+      M_EPI4 not found`), and the default args no longer pass `-file` (shareware
+      refuses it).  The WAD's E1M1 THINGS also carries out-of-range thing types
+      (48, 2001-2049, 3001-3004); `p_mobj.c` now skips unknown types instead of
+      `I_Error`.
+
+**Kernel fix landed with this sprint** (`kernel/src/wasm/interp.rs`): a
+450-function module emits for tens of ms, so the preemption watchdog
+force-suspends the fiber *mid-`compile_jit`*; on resume `restore_jit_ctx`
+re-publishes the other task's JIT globals over the in-progress module, leaving
+doom's fn 0 at 0 and `JIT_MEM_LEN` at the wrong size — icon-spawned doom trapped
+with `call to uncompiled fn abs=12`, then `memory access out of bounds`, while
+`task-run doom.wasm` (foreground spawn) worked.  `compile_jit` now republishes
+every published global from the module's authoritative state after the pass
+loop, so the ctx snapshot `spawn` takes right after always reflects this module.
 
 ### Sprint 3 — Game Boy joypad (on the API)
 

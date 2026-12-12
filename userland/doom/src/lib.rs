@@ -50,9 +50,9 @@ pub extern "C" fn main() {
         // First call to get size
         let arg_size = args_get(core::ptr::null_mut(), 0);
         
-        // Default arguments: "doom" "-file" "doom1.wad"
+        // Default: no arguments (IdentifyVersion auto-detects the IWAD);
+        // a `.wad` token in the task's args overrides via `-file`.
         let mut default_used = true;
-        let mut wad_name = b"doom1.wad";
         
         if arg_size > 0 {
             // Allocate buffer on stack (max 256 bytes for args)
@@ -66,11 +66,7 @@ pub extern "C" fn main() {
             
             let actual_size = args_get(buffer.as_mut_ptr(), cap);
             if actual_size > 0 {
-                // Try to parse arguments
-                let mut args: [&[u8]; 4] = [b"doom", b"-file", b"doom1.wad", b""];
-                let mut arg_count = 3; // doom, -file, doom1.wad
-                
-                // Simple parser: look for .wad extension
+                // Simple parser: look for a .wad token
                 let mut i = 0;
                 while i < actual_size as usize && i < MAX_ARGS_SIZE {
                     // Skip whitespace
@@ -101,16 +97,17 @@ pub extern "C" fn main() {
                     }
                 }
                 
-                if !default_used {
-                    set_doom_args(&args, arg_count);
-                }
             }
         }
-        
+
         if default_used {
-            // Use default arguments
-            let args: [&[u8]; 4] = [b"doom", b"-file", b"doom1.wad", b""];
-            set_doom_args(&args, 3);
+            // No `-file`: DOOM's IdentifyVersion auto-detects the IWAD from
+            // the FAT root (shareware -> doom1.wad), and shareware refuses
+            // `-file` outright ("You cannot -file with the shareware
+            // version").  A custom `.wad` token above passes `-file`, which
+            // is DOOM's documented way to add a PWAD to registered/commercial.
+            let args: [&[u8]; 1] = [b"doom"];
+            set_doom_args(&args, 1);
         }
         
         // Run DOOM (never returns)

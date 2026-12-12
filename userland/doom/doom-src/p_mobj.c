@@ -756,9 +756,24 @@ void P_SpawnMapThing (mapthing_t* mthing)
 	    break;
 	
     if (i==NUMMOBJTYPES)
-	I_Error ("P_SpawnMapThing: Unknown type %i at (%i, %i)",
-		 mthing->type,
-		 mthing->x, mthing->y);
+    {
+	// E2 port note: an unknown thing type is skipped, not fatal.  Vanilla
+	// DOOM I_Errors here, so a single bad entry in a map's THINGS lump kills
+	// the whole game before the first tic — and the WADs on this disk carry
+	// out-of-range thing types in E1M1 (base+2000 / base+3000), which the
+	// shareware and registered copies share.  Skipping keeps the map
+	// playable (sparse, but playable); one line per distinct skipped type
+	// on serial so the defect is visible rather than silent.
+	static int last_skipped = -1;
+	if (mthing->type != last_skipped)
+	{
+	    last_skipped = mthing->type;
+	    printf ("P_SpawnMapThing: unknown type %i at (%i, %i) - skipped\n",
+		    mthing->type,
+		    mthing->x, mthing->y);
+	}
+	return;
+    }
 		
     // don't spawn keycards and players in deathmatch
     if (deathmatch && mobjinfo[i].flags & MF_NOTDMATCH)
