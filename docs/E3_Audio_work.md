@@ -200,3 +200,79 @@ square wave at 441.5 Hz**, amplitudes exactly `(V−127)×256` (0x9f→+8192,
 pre-0x1C status line) still in `audio.rs`/`sb16.rs` — remove once the epic is
 closed. Volume/mixer path (test 3) never needed: QEMU's wav backend ignores
 mixer attenuation.
+
+---
+
+## Sprint 3 — Game Boy APU → PCM ring (gb-wasm), and the DC blocker
+
+Landed 2026-12-13.  The kernel side (SB16 + PCM ring) landed with `2fd02a0`;
+this is the **guest side**: `userland/gb-wasm` now drains `rgy`'s APU stream
+into that ring, and the first captures drove the DC-blocker fix below.
+
+**Wiring.**  `rgy` calls `sound_play(stream)` exactly once (from `Apu::new`).
+gb-wasm keeps the stream and pulls it **once per presented frame** —
+`drain_audio()` from `present()`, the audio analogue of the gamepad's
+drain-once-per-frame discipline (one host call per frame, like `fb_blit`).  A
+frame advances `FRAME_CYCLES` (154×456 = 70 224) emulated CPU cycles; at
+44 100 Hz that is `44100 × 70224 / 4194304 ≈ 738.35` samples — not whole, so a
+fixed-point accumulator (`audio_acc`) carries the fraction (the same trick as
+the frame pacer).  Each `next(44100)` resamples and consumes ≈
+`CPU_FREQ / 44100` cycles, so the drain consumes exactly as many cycles as the
+frame produced and `rgy`'s producer ring stays bounded.  `next()` returns the
+stereo pair's mono average biased to centre **1920** (each side is
+`(amp + max()/2) × 2`, `max() = 1920`): subtract the centre, scale by
+`AUDIO_GAIN` 64 to reach i16 full scale (512 × 64 = 32 768), clip, and push the
+whole frame with one `audio.play`.  The kernel's 8192-sample ring (≈186 ms)
+absorbs the gap between the ~16.7 ms production cadence and the SB16's ~93 ms
+block drain.
+
+**The DC blocker — `rgy`'s DAC maps silence to −8.**  The first captures hummed:
+a large music-dependent DC offset (measured `amp_l + amp_r ≈ −128`, i16 −8192,
+while a channel sat stopped).  Root cause is in `rgy`: its DAC is offset-binary —
+`dac.rs`'s `write(amp)` maps `[0,15] → [−8,+7]`, so digital **0 → analog −8** —
+and every channel writes `dac.write(0)` during a square wave's low phase *and*
+whenever it is powered-but-inactive (length expired), so a stopped channel
+latches a constant −8 that the mixer then scales by master volume (up to ×8) +
+pan.  **Real DMG hardware has no such offset** (its DAC volume 0 is silence),
+and `rgy`'s own PC example (`core/examples/pc/hardware.rs`) never subtracts the
+centre either — there is no upstream contract to match.  `rgy` is a git
+dependency (a fragile, uncommitted checkout), so the fix is guest-side: a
+one-pole **DC blocker** (high-pass) on the converted stream,
+
+`y[n] = (x[n] − x[n−1]) + (R · y[n−1])`,  R = 32 582 / 32 768 ≈ 0.99432
+→ fc = −ln(R)·rate/2π ≈ **40 Hz**.
+
+GB music is ≥ ~50 Hz and the offset only moves at note boundaries (tens of ms
+apart), so a 40 Hz high-pass strips it without touching the audio — strictly
+*more* correct than passing `rgy`'s raw output.  Verified host-side by a Python
+simulation mirroring the integer arithmetic before spending a reboot cycle:
+fc 39.95 Hz, a 440 Hz tone passes at gain 0.995, a DC step settles in ~23 ms
+(~1000 samples), overflow impossible (|y| ≤ 2× i16 full scale, so
+`y × 32582` ≪ i64 max), and the residual (~−88) is capture-invisible through
+the kernel's i16→U8 conversion.
+
+**Verification (KVM, MCP QEMU, wav backend; POKEMON RED).**  `task-run gb.wasm`:
+**255/255** functions JIT-compiled, zero rejects, no traps, `ops/frame=0` (the
+audio path lifted the count from the documented 249/249).  Captured WAV, before
+vs after:
+
+- **Before** (`qemu-audio-before-dcfix.wav`, 996 s): 974/996 s carried
+  |mean| > 1000.  The hum was near-constant — sections with only **2–11 distinct
+  values** at mean ≈ −4900 to −6000 — and even the music sections sat on −4000
+  to −15000 of DC.
+- **After** (`qemu-audio.wav`): **no DC hum anywhere.**  Music at mean ≈ **91**
+  (the offset gone), rms 7147, **237 distinct amplitudes**, tonal pitch
+  **146.5 Hz (D3)** with its 292 Hz second harmonic, mono (L/R corr 1.000).  The
+  blocker removed the offset and left the music intact.
+
+**Frame timing.**  21–34 ms/frame under `task-run` + audio (median ~24), in line
+with the pre-DC-blocker build (22–30) — the filter is not a regression (~5 ops
+per sample against 70 224 emulated cycles per frame).  The ~11 ms/frame figure
+quoted for gb is video-only under the synchronous `run` context; audio needs the
+scheduler (the PCM pump lives in `scheduler.rs`), so the honest number with
+audio is the ~24 ms task-run one.
+
+**Deferred.**  The startup click — the first SB16 DMA block reads BSS zeros
+before the first refill (u8 0 → −32512) — is unchanged and still deferred: a
+kernel-side fix (pre-fill the DMA buffer with the silence pad) would need a
+rebuild + full re-verification for a cosmetic one-block artefact.

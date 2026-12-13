@@ -62,6 +62,17 @@ extern "C" {
     fn input_focus(handle: i32) -> i32;
 }
 
+// E3 Sprint 3: the audio host API lives under its own wasm import module
+// (`register_host("audio", …)` in the kernel; a plain `extern "C"` block
+// imports under "env").  The import name is the symbol name, hence `play`.
+#[link(wasm_import_module = "audio")]
+extern "C" {
+    /// `audio.play(ptr, len, rate)` — copy `len` little-endian i16 mono samples
+    /// from linear memory into the kernel PCM ring; returns the count queued,
+    /// or -1 for a bad pointer/length.
+    fn play(ptr: i32, len: i32, rate: i32) -> i32;
+}
+
 // ── Global allocator ──────────────────────────────────────────────────────────
 #[global_allocator]
 static ALLOC: wee_alloc::WeeAlloc = wee_alloc::WeeAlloc::INIT;
@@ -108,6 +119,57 @@ const PACE_BUDGET_FRAC: i32 = 743;
 /// Print a timing/pixel report once every this many frames (~1 s at 60 fps).
 const REPORT_FRAMES: u32 = 60;
 
+// ── Audio (E3 Sprint 3) ───────────────────────────────────────────────────────
+
+/// PCM output rate.  The kernel's PCM ring / SB16 path plays at 44.1 kHz, and
+/// `rgy`'s UpScaler resamples the APU's cycle-indexed producer to whatever rate
+/// is asked for — so 44 100 is the pitch-correct choice: each `next(44100)`
+/// call consumes ≈ `CPU_FREQ / 44100` emulated cycles.
+const AUDIO_RATE: u32 = 44_100;
+
+/// One DMG frame in CPU cycles: 154 scanlines × 456 cycles = 70 224.
+const FRAME_CYCLES: u64 = 154 * 456;
+
+/// The DMG CPU clock, Hz (`rgy`'s `CPU_FREQ_HZ`).
+const CPU_FREQ: u64 = 4_194_304;
+
+/// `Stream::next()` returns the stereo pair's mono average with rgy's centre
+/// bias: each side is `(amp + max()/2) * 2` with `max() = 1920`, so the
+/// average centres on 1920 with ±512 deviation (the mixer's per-side max is
+/// ±256 and the two sides sum).  Subtract the centre, then scale by
+/// `AUDIO_GAIN` to reach i16 full scale: 512 × 64 = 32 768, clipped.
+const AUDIO_CENTER: i32 = 1920;
+const AUDIO_GAIN: i32 = 64;
+
+/// One-pole **DC blocker** (high-pass) applied to the converted stream.
+///
+/// Why it is needed: rgy's DAC maps digital 0 to analog **−8** (`0..=7 =>
+/// amp − 8` in rgy's `dac.rs`), but every channel writes `dac.write(0)` during
+/// the square wave's low phase *and* whenever it is inactive-but-powered — so a
+/// stopped channel (length expired, DAC still on) latches a constant −8, and a
+/// playing square carries a `−8 × duty_low` offset.  The mixer scales that by
+/// master volume (up to ×8) and pan, producing a large music-dependent DC
+/// offset — measured `amp_l + amp_r ≈ −128` (i16 −8192) while a channel sat
+/// stopped.  Real DMG hardware has no such offset (its DAC volume 0 is
+/// silence), and rgy's own PC example never subtracts the centre either, so
+/// there is no upstream contract to match: the offset is removed here instead.
+///
+/// The offset only moves at note boundaries (tens of ms apart) while GB music
+/// is ≥ ~50 Hz, so a ~40 Hz high-pass strips it without touching the audio —
+/// and is strictly *more* correct than passing rgy's raw output.
+///
+/// `y[n] = (x[n] − x[n−1]) + (R · y[n−1])`, R = `AUDIO_DC_R_NUM / 2^SHIFT`
+/// ≈ 0.99432 → fc = −ln(R)·rate/2π ≈ 40 Hz.  State is i64: |y| is bounded by
+/// the AC content (≤ 2 × i16 full scale), so `y × AUDIO_DC_R_NUM` can never
+/// overflow.
+const AUDIO_DC_R_NUM: i64 = 32_582;
+const AUDIO_DC_R_SHIFT: u32 = 15;
+
+/// Per-frame PCM scratch, in samples.  The exact need is
+/// `AUDIO_RATE × FRAME_CYCLES / CPU_FREQ ≈ 738.35`; 1024 is headroom for the
+/// fractional carry.
+const AUDIO_BUF_SAMPLES: usize = 1024;
+
 struct Hardware {
     /// 160×144 pixels packed as little-endian u32 `0x00RRGGBB`, row-major with
     /// `VRAM_WIDTH` as the stride — the layout `env.fb_blit` expects.
@@ -126,6 +188,21 @@ struct Hardware {
     // Frame pacing.
     next_frame_ms: i32,
     pace_frac: i32,
+
+    // Audio (E3 Sprint 3): rgy's pull-based APU stream and the per-frame drain
+    // state.  `sound_play` stores the stream once; `drain_audio` pulls it at
+    // 44.1 kHz once per presented frame.
+    stream: Option<Box<dyn Stream>>,
+    /// Fixed-point accumulator for the samples-per-frame conversion: it gains
+    /// `AUDIO_RATE × FRAME_CYCLES` per frame and pays out whole samples (the
+    /// same carry trick as `pace_frac`).
+    audio_acc: u64,
+    /// Per-frame PCM scratch (i16 mono) — one `audio.play` host call per frame.
+    audio_buf: Vec<i16>,
+    /// One-pole DC blocker state: previous input and filter state (see
+    /// `AUDIO_DC_R_NUM`).
+    audio_dc_x: i32,
+    audio_dc_y: i64,
 
     // Report deltas.
     last_report_frame: u32,
@@ -146,6 +223,11 @@ impl Hardware {
             held: 0,
             next_frame_ms: now + PACE_BUDGET_MS + 1,
             pace_frac: 0,
+            stream: None,
+            audio_acc: 0,
+            audio_buf: alloc::vec![0i16; AUDIO_BUF_SAMPLES],
+            audio_dc_x: 0,
+            audio_dc_y: 0,
             last_report_frame: 0,
             last_report_ms: now,
             last_ops: unsafe { wasm_opcount() },
@@ -155,11 +237,13 @@ impl Hardware {
     }
 
     /// Called by `rgy` after the last scanline of a frame: push the completed
-    /// buffer to the kernel framebuffer, poll input, then pace to 59.7 fps.
+    /// buffer to the kernel framebuffer, poll input, drain the APU stream into
+    /// the kernel PCM ring, then pace to 59.7 fps.
     fn present(&mut self) {
         self.frame = self.frame.wrapping_add(1);
 
         self.poll_input();
+        self.drain_audio();
 
         unsafe {
             // (ptr, width, height) — `VRAM_WIDTH` is the row stride and
@@ -193,6 +277,61 @@ impl Hardware {
             }
         }
         self.held = now;
+    }
+
+    /// Drain rgy's APU stream into the kernel PCM ring — once per presented
+    /// frame, the audio analogue of the gamepad's drain-once-per-frame
+    /// discipline (and one host call per frame, like `fb_blit`).
+    ///
+    /// A frame advances exactly `FRAME_CYCLES` (70 224) emulated CPU cycles —
+    /// halt cycles included, since rgy's `execute()` steps the MMU (and so the
+    /// APU producer) 4 cycles per halt poll — which at `AUDIO_RATE` is
+    /// `44100 × 70224 / 4194304 ≈ 738.35` samples: not a whole number, so the
+    /// fixed-point accumulator carries the fraction.  Each `next(AUDIO_RATE)`
+    /// call resamples and consumes ≈ `CPU_FREQ / AUDIO_RATE` cycles, so the
+    /// drain consumes exactly as many cycles as the frame produced and rgy's
+    /// producer ring stays bounded.
+    ///
+    /// `next()` returns the stereo pair's mono average, biased to centre 1920
+    /// (see `AUDIO_CENTER`): subtract the centre, scale by `AUDIO_GAIN`, clip
+    /// to i16, and push the whole frame with one `audio.play` call.  The
+    /// kernel ring (8192 samples ≈ 186 ms) absorbs the difference between the
+    /// ~16.7 ms production cadence and the SB16's ~93 ms block drain.
+    fn drain_audio(&mut self) {
+        let stream = match self.stream.as_mut() {
+            Some(s) => s,
+            None => return, // rgy calls sound_play once, before any frame
+        };
+
+        self.audio_acc += AUDIO_RATE as u64 * FRAME_CYCLES;
+        let mut n = (self.audio_acc / CPU_FREQ) as usize;
+        self.audio_acc %= CPU_FREQ;
+        if n > AUDIO_BUF_SAMPLES {
+            n = AUDIO_BUF_SAMPLES; // unreachable at 44.1 kHz; clamp anyway
+        }
+
+        for slot in self.audio_buf[..n].iter_mut() {
+            let x = (stream.next(AUDIO_RATE) as i32 - AUDIO_CENTER) * AUDIO_GAIN;
+            // One-pole DC blocker (rgy DAC quirk — see AUDIO_DC_R_NUM): strip
+            // the constant/near-constant offset, pass the music through.
+            let y = (x - self.audio_dc_x) as i64
+                + ((self.audio_dc_y * AUDIO_DC_R_NUM) >> AUDIO_DC_R_SHIFT);
+            self.audio_dc_x = x;
+            self.audio_dc_y = y;
+            *slot = if y > i16::MAX as i64 {
+                i16::MAX
+            } else if y < i16::MIN as i64 {
+                i16::MIN
+            } else {
+                y as i16
+            };
+        }
+
+        if n > 0 {
+            unsafe {
+                play(self.audio_buf.as_ptr() as i32, n as i32, AUDIO_RATE as i32);
+            }
+        }
     }
 
     /// Sleep out the remainder of the frame budget, or hand the scheduler a
@@ -309,8 +448,15 @@ impl rgy::Hardware for Hardware {
         self.held & (1u8 << bit) != 0
     }
 
-    fn sound_play(&mut self, _stream: Box<dyn Stream>) {
-        // No audio device.  `rgy` calls this exactly once, from `Apu::new`.
+    fn sound_play(&mut self, stream: Box<dyn Stream>) {
+        // E3 Sprint 3: keep the stream; `drain_audio` pulls it once per
+        // presented frame at 44.1 kHz.  `rgy` calls this exactly once, from
+        // `Apu::new`.
+        self.stream = Some(stream);
+        // Fresh stream → fresh DC blocker state.  Defensive: rgy opens the
+        // stream once, so this never fires twice today.
+        self.audio_dc_x = 0;
+        self.audio_dc_y = 0;
     }
 
     /// Microseconds since boot, as `rgy` documents.
