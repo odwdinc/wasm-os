@@ -182,6 +182,7 @@ define_commands! {
     "ipc"       => commands::ipc::run(&argv[1..argc]),
     "mouse"     => commands::mouse::run(&argv[1..argc]),
     "mem"       => commands::mem::run(),
+    "fbperf"    => commands::fbperf::run(),
 }
 
 // ─── Tokenizer ────────────────────────────────────────────────────────────────

@@ -281,9 +281,22 @@ impl VgaBuffer {
     /// Turn double buffering on: draws now land in `back` while the physical
     /// framebuffer (`front`) stays frozen at the last [`present`](Self::present)ed
     /// frame, so the scanout never observes a partial redraw.  Returns false
-    /// (and stays single-buffered) if `back` is null, too small, or already on.
-    pub fn begin_double_buffer(&mut self, back: *mut u8) -> bool {
+    /// (and stays single-buffered) if `back` is null, already on, or too small
+    /// for the framebuffer.
+    ///
+    /// `back_len` is the capacity of `back` in bytes.  The framebuffer must
+    /// fit entirely (FP-1.6): the draw paths address up to
+    /// `stride * height * bytes_per_pixel` bytes (the padded frame), and a
+    /// framebuffer larger than the back buffer would write past its end.  A
+    /// framebuffer that does not fit simply stays single-buffered.
+    pub fn begin_double_buffer(&mut self, back: *mut u8, back_len: usize) -> bool {
         if back.is_null() || self.buf != self.front {
+            return false;
+        }
+        let needed = self.info.stride
+            .saturating_mul(self.info.height)
+            .saturating_mul(self.info.bytes_per_pixel);
+        if needed > back_len {
             return false;
         }
         self.buf = back;
@@ -631,16 +644,51 @@ impl VgaBuffer {
         }
     }
 
+    /// Pack an `0x00RRGGBB` color into the framebuffer's native pixel layout
+    /// as a `u32`, for the 4-bytes-per-pixel fast path (FP-1.3).  A
+    /// little-endian `0x00RRGGBB` store already lands as `[B, G, R, 0]`, so a
+    /// `Bgr` framebuffer needs no swizzle; `Rgb` swaps the outer bytes.  Only
+    /// valid when `bytes_per_pixel == 4` — the 3 bpp path (this display) writes
+    /// bytes directly and never calls this.
+    #[inline]
+    fn pack(&self, rgb: u32) -> u32 {
+        match self.info.pixel_format {
+            PixelFormat::Bgr => rgb & 0x00FF_FFFF,
+            _ => ((rgb & 0xFF) << 16) | (rgb & 0xFF00) | ((rgb >> 16) & 0xFF),
+        }
+    }
+
+    /// Pointer to pixel `(x, y)` in the render target (FP-1.3).  Pixel
+    /// coordinates; the caller has clipped them to the screen and holds the
+    /// WRITER lock.
+    ///
+    /// # Safety
+    /// `x`/`y` must address a pixel inside the framebuffer (`buf_len` bytes
+    /// from `buf`); the framebuffer base is valid for the kernel's lifetime.
+    #[inline]
+    unsafe fn row_ptr(&self, y: usize, x: usize) -> *mut u8 {
+        self.buf.add((y * self.info.stride + x) * self.info.bytes_per_pixel)
+    }
+
     /// Fill an axis-aligned rectangle with a solid color, clipped to the
     /// framebuffer.  `x`/`y`/`w`/`h` are pixels (top-left origin); `rgb` is
     /// `0x00RRGGBB`.  The caller holds the WRITER lock (the free [`fill_rect`]
-    /// acquires it once).  Byte-wise volatile writes for now — Sprint 6
-    /// measures and optimizes (row-blast / pattern cache) if it's too slow.
+    /// acquires it once).
+    ///
+    /// Two fast paths, both FP-1.4:
+    ///   * `bytes_per_pixel == 4` — one native `u32` store per pixel (via
+    ///     [`pack`](Self::pack)), instead of three byte stores.
+    ///   * any bpp — the format branch and the per-pixel bounds check are
+    ///     hoisted out of the inner loop (one check per row).
+    ///
+    /// Volatile discipline (FP-1.5): stores are volatile only when the render
+    /// target *is* the physical framebuffer (single-buffered, `buf == front`),
+    /// where the compiler must not elide or reorder them against the scanout.
+    /// A draw into the RAM back buffer (`buf != front`) uses plain stores so
+    /// LLVM can combine and vectorize them; [`present`](Self::present) reads
+    /// the back buffer in the same locked section, so ordering is preserved.
     fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, rgb: u32) {
         if w <= 0 || h <= 0 { return; }
-        let r = ((rgb >> 16) & 0xFF) as u8;
-        let g = ((rgb >> 8) & 0xFF) as u8;
-        let b = (rgb & 0xFF) as u8;
         let sw = self.info.width as i32;
         let sh = self.info.height as i32;
         let x0 = x.max(0).min(sw);
@@ -650,26 +698,73 @@ impl VgaBuffer {
         if x0 >= x1 || y0 >= y1 { return; }
         let bpp = self.info.bytes_per_pixel;
         let stride = self.info.stride;
-        let bgr = matches!(self.info.pixel_format, PixelFormat::Bgr);
         let count = (x1 - x0) as usize;
-        for py in y0..y1 {
-            let row_start = ((py as usize).saturating_mul(stride) + (x0 as usize)).saturating_mul(bpp);
-            if row_start.saturating_add(count.saturating_mul(bpp)) > self.buf_len {
-                break;
-            }
-            // SAFETY: row_start + count*bpp <= buf_len checked above.
-            unsafe {
-                let base = self.buf.add(row_start);
-                for i in 0..count {
-                    let off = i * bpp;
-                    if bgr {
-                        base.add(off).write_volatile(b);
-                        base.add(off + 1).write_volatile(g);
-                        base.add(off + 2).write_volatile(r);
+        // Volatile only when drawing straight to the physical framebuffer.
+        let to_front = self.buf == self.front;
+        let r = ((rgb >> 16) & 0xFF) as u8;
+        let g = ((rgb >> 8) & 0xFF) as u8;
+        let b = (rgb & 0xFF) as u8;
+
+        if bpp == 4 {
+            // Native 32-bit pixel path (FP-1.3/1.4).  The framebuffer base is
+            // page aligned and every row offset is a multiple of 4, so the
+            // u32 casts are aligned.
+            let px = self.pack(rgb);
+            for py in y0..y1 {
+                let row_start = (py as usize).saturating_mul(stride).saturating_add(x0 as usize).saturating_mul(4);
+                if row_start.saturating_add(count.saturating_mul(4)) > self.buf_len { break; }
+                // SAFETY: row bounds checked above; buf is valid.
+                unsafe {
+                    let row = self.row_ptr(py as usize, x0 as usize) as *mut u32;
+                    if to_front {
+                        for i in 0..count { row.add(i).write_volatile(px); }
                     } else {
-                        base.add(off).write_volatile(r);
-                        base.add(off + 1).write_volatile(g);
-                        base.add(off + 2).write_volatile(b);
+                        core::slice::from_raw_parts_mut(row, count).fill(px);
+                    }
+                }
+            }
+        } else {
+            // Byte path — 3 bpp Bgr/Rgb (this display) and any other format.
+            // The format branch is hoisted out of the pixel loop.
+            let bgr = matches!(self.info.pixel_format, PixelFormat::Bgr);
+            for py in y0..y1 {
+                let row_start = (py as usize).saturating_mul(stride).saturating_add(x0 as usize).saturating_mul(bpp);
+                if row_start.saturating_add(count.saturating_mul(bpp)) > self.buf_len { break; }
+                // SAFETY: row bounds checked above; buf is valid.
+                unsafe {
+                    let base = self.buf.add(row_start);
+                    if bgr {
+                        if to_front {
+                            for i in 0..count {
+                                let o = i * bpp;
+                                base.add(o).write_volatile(b);
+                                base.add(o + 1).write_volatile(g);
+                                base.add(o + 2).write_volatile(r);
+                            }
+                        } else {
+                            for i in 0..count {
+                                let o = i * bpp;
+                                base.add(o).write(b);
+                                base.add(o + 1).write(g);
+                                base.add(o + 2).write(r);
+                            }
+                        }
+                    } else {
+                        if to_front {
+                            for i in 0..count {
+                                let o = i * bpp;
+                                base.add(o).write_volatile(r);
+                                base.add(o + 1).write_volatile(g);
+                                base.add(o + 2).write_volatile(b);
+                            }
+                        } else {
+                            for i in 0..count {
+                                let o = i * bpp;
+                                base.add(o).write(r);
+                                base.add(o + 1).write(g);
+                                base.add(o + 2).write(b);
+                            }
+                        }
                     }
                 }
             }
@@ -901,17 +996,38 @@ pub fn dims() -> (i32, i32) {
     }
 }
 
-/// Back buffer for double-buffered GUI rendering.  Sized for up to
-/// 1920×1080 at 4 bpp; a framebuffer larger than this simply stays
-/// single-buffered ([`begin_double_buffer`] returns false for it).
-static mut BACK_BUF: [u8; 1920 * 1080 * 4] = [0; 1920 * 1080 * 4];
+/// Snapshot of the framebuffer metadata (pixel format, stride, bytes per
+/// pixel) for diagnostics and benchmarks.  `None` before [`init`].
+pub fn fb_info() -> Option<FrameBufferInfo> {
+    lock_or_die("fb_info").as_ref().map(|w| w.info)
+}
+
+/// Back buffer capacity: sized for up to 1920×1080 at 4 bpp.  A framebuffer
+/// larger than this simply stays single-buffered ([`begin_double_buffer`]
+/// returns false for it — FP-1.6).
+const BACK_BUF_SIZE: usize = 1920 * 1080 * 4;
+
+/// Back buffer for double-buffered GUI rendering, aligned to 4096 so the
+/// `u32` pixel fast path in [`VgaBuffer::fill_rect`] can cast row pointers
+/// without an alignment fault (FP-1.4).  A bare `[u8; N]` static is only
+/// 1-aligned; the `#[repr(align)]` wrapper guarantees the framebuffer-sized
+/// u32 rows stay aligned.
+#[repr(align(4096))]
+struct BackBuf([u8; BACK_BUF_SIZE]);
+
+static mut BACK_BUF: BackBuf = BackBuf([0; BACK_BUF_SIZE]);
 
 /// Enable double buffering for GUI rendering — called by `gui_acquire` when a
 /// task takes exclusive screen ownership.  See [`VgaBuffer::begin_double_buffer`].
 pub fn begin_double_buffer() -> bool {
     let mut w = lock_or_die("vga::begin_double_buffer");
     match w.as_mut() {
-        Some(b) => b.begin_double_buffer(core::ptr::addr_of_mut!(BACK_BUF) as *mut u8),
+        Some(b) => b.begin_double_buffer(
+            // `BackBuf` is a newtype over the byte array, so its address is
+            // the array start (and carries the 4096 alignment).
+            core::ptr::addr_of_mut!(BACK_BUF) as *mut u8,
+            BACK_BUF_SIZE,
+        ),
         None => false,
     }
 }

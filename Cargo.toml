@@ -5,5 +5,14 @@ resolver = "2"
 [profile.dev]
 panic = "abort"
 
+# Framebuffer performance epic (FP-1.2): the dev profile defaults to
+# opt-level 0, so the debug kernel image that MCP QEMU boots ran every draw
+# path, blit, and the interpreter unoptimized — an environment factor that
+# dwarfs any code-level change.  Scope opt-level 2 to the kernel package so
+# the debug image is representative; host tools and the userland test crates
+# keep fast debug builds.
+[profile.dev.package.kernel]
+opt-level = 2
+
 [profile.release]
 panic = "abort"

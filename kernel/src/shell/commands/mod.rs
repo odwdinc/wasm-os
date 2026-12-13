@@ -4,6 +4,7 @@ pub mod clear;
 pub mod df;
 pub mod echo;
 pub mod edit;
+pub mod fbperf;
 pub mod help;
 pub mod history;
 pub mod info;
