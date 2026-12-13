@@ -338,9 +338,20 @@ impl VgaBuffer {
         // SAFETY: rows are clipped to the screen, so both pointers stay inside
         // their framebuffer-sized buffers; back != front, so non-overlapping.
         unsafe {
-            for row in sy..ey {
-                let off = (row as usize * stride + sx as usize) * bpp;
-                core::ptr::copy_nonoverlapping(self.buf.add(off), self.front.add(off), n);
+            if sx == 0 && n == stride * bpp {
+                // FP-2.4: the rect spans the full padded width, so every row is
+                // contiguous in both buffers — copy the whole block with one
+                // `copy_nonoverlapping` instead of one per row.  Only fires when
+                // `stride == width` and the damage box is full-width (the common
+                // menu-bar / alert / drag-redraw case on this display).
+                let off = (sy as usize * stride) * bpp;
+                let block = (ey - sy) as usize * stride * bpp;
+                core::ptr::copy_nonoverlapping(self.buf.add(off), self.front.add(off), block);
+            } else {
+                for row in sy..ey {
+                    let off = (row as usize * stride + sx as usize) * bpp;
+                    core::ptr::copy_nonoverlapping(self.buf.add(off), self.front.add(off), n);
+                }
             }
         }
     }
@@ -360,6 +371,15 @@ impl VgaBuffer {
     }
 
     /// Scroll the framebuffer up by one character row and clear the last row.
+    ///
+    /// **FP-2.6 / Sprint 3 target.**  When the console is single-buffered
+    /// (`buf == front` — the shell case) this *reads* the physical framebuffer to
+    /// shift rows: the last non-test framebuffer readback in a hot path (every
+    /// newline at the bottom of the screen, `(rows-1) × row_bytes` of it).  The
+    /// Sprint-2 blit/present paths never read the framebuffer (they write it, or
+    /// read the RAM back buffer), so this is the only reader left outside tests;
+    /// Sprint 3's FP-3.2 renders the console into a RAM back buffer so `scroll_up`
+    /// stops touching video memory entirely.
     fn scroll_up(&mut self) {
         let bpp = self.info.bytes_per_pixel;
         let stride = self.info.stride;
@@ -1061,30 +1081,81 @@ pub fn end_double_buffer() {
 /// `buf` contains `width * height` little-endian u32 pixels, each packed as
 /// `0x00RRGGBB`.  Bytes are read individually so `buf` may have any alignment.
 /// Acquires the framebuffer lock **once** for the whole operation.
+///
+/// **Sprint 2 (FP-2.2/2.3).**  This blit is inherently 1:1 (no scaling), so the
+/// win over the old per-pixel loop is structural: the destination column count is
+/// clipped to the row capacity once, the destination bounds check runs **once per
+/// row** (the source is packed and length-checked up front, so every source row is
+/// in bounds by construction — no per-pixel `buf.len()` check), and the
+/// pixel-format / volatile branches are hoisted into four specialised row loops.
+/// Output is bit-identical for every `width <= stride` (all real callers — the
+/// emulator `fb_blit` path blits at or below the screen width).
+///
+/// **3 bpp note (FP-2.2).**  The source is 4 bpp and this display is 3 bpp, so a
+/// 1:1 blit is a per-pixel 4→3 byte compaction, not a `copy_nonoverlapping` — the
+/// densities differ.  See [`blit_scaled_nearest`]'s note for the 4 bpp back-buffer
+/// redesign that would make this a pure row copy.
 pub fn blit_rgb32(buf: &[u8], width: usize, height: usize) {
     if buf.len() < width.saturating_mul(height).saturating_mul(4) { return; }
     if let Some(w) = lock_or_die("blit_rgb32").as_mut() {
         let bpp    = w.info.bytes_per_pixel;
         let stride = w.info.stride;
         let bgr    = matches!(w.info.pixel_format, PixelFormat::Bgr);
+        // FP-1.5 / FP-2.2: volatile only when drawing straight to the physical
+        // framebuffer.  (The emulator `fb_blit` path is single-buffered, so this
+        // is normally the volatile branch; the plain branch keeps the function
+        // correct if it is ever called while double-buffered.)
+        let to_front = w.buf == w.front;
+        // Clip to the row's pixel capacity once: a blit wider than `stride` would
+        // otherwise spill into the next row.  Real callers are never wider.
+        let cols = width.min(stride);
+        if cols == 0 || height == 0 { return; }
         for y in 0..height {
-            for x in 0..width {
-                let i = (y * width + x) * 4;
-                // Unaligned little-endian u32 read — `buf` may have any alignment.
-                let r = buf[i + 2];
-                let g = buf[i + 1];
-                let b = buf[i];
-                let off = (y * stride + x) * bpp;
-                if off + bpp > w.buf_len { continue; }
-                unsafe {
-                    if bgr {
-                        w.buf.add(off).write_volatile(b);
-                        w.buf.add(off + 1).write_volatile(g);
-                        w.buf.add(off + 2).write_volatile(r);
+            // Source row `y` is packed at `y * width * 4` and fully in bounds
+            // (the upfront length check covers all `height` rows) — FP-2.3: no
+            // per-pixel source check.  Destination: one bounds check per row;
+            // the row's last pixel has the largest offset.
+            let src_row = y * width * 4;
+            let dst_row = (y * stride) * bpp;
+            if (y * stride + cols - 1) * bpp + bpp > w.buf_len { continue; }
+            let mut sp = unsafe { buf.as_ptr().add(src_row) };
+            let mut dp = unsafe { w.buf.add(dst_row) };
+            unsafe {
+                if bgr {
+                    if to_front {
+                        for _ in 0..cols {
+                            dp.write_volatile(sp.read());
+                            dp.add(1).write_volatile(sp.add(1).read());
+                            dp.add(2).write_volatile(sp.add(2).read());
+                            sp = sp.add(4);
+                            dp = dp.add(bpp);
+                        }
                     } else {
-                        w.buf.add(off).write_volatile(r);
-                        w.buf.add(off + 1).write_volatile(g);
-                        w.buf.add(off + 2).write_volatile(b);
+                        for _ in 0..cols {
+                            dp.write(sp.read());
+                            dp.add(1).write(sp.add(1).read());
+                            dp.add(2).write(sp.add(2).read());
+                            sp = sp.add(4);
+                            dp = dp.add(bpp);
+                        }
+                    }
+                } else {
+                    if to_front {
+                        for _ in 0..cols {
+                            dp.write_volatile(sp.add(2).read());
+                            dp.add(1).write_volatile(sp.add(1).read());
+                            dp.add(2).write_volatile(sp.read());
+                            sp = sp.add(4);
+                            dp = dp.add(bpp);
+                        }
+                    } else {
+                        for _ in 0..cols {
+                            dp.write(sp.add(2).read());
+                            dp.add(1).write(sp.add(1).read());
+                            dp.add(2).write(sp.read());
+                            sp = sp.add(4);
+                            dp = dp.add(bpp);
+                        }
                     }
                 }
             }
@@ -1103,6 +1174,23 @@ pub fn blit_rgb32(buf: &[u8], width: usize, height: usize) {
 /// samples source pixel `(x * src_w / dst_w, y * src_h / dst_h)` (nearest
 /// neighbour), so the frame scales up or down to fit the window.  The destination
 /// is clipped to the screen; a zero dimension is a no-op.
+///
+/// **Sprint 2 (FP-2.1/2.3)** removes the per-pixel work from this hot compositing
+/// path: the destination is clipped to the screen **once**, the source column is
+/// advanced **incrementally** (one division per row, then a single add/compare per
+/// column — never a per-pixel `x * src_w / dst_w`), the source and destination
+/// bounds checks run **once per row**, and the pixel-format / volatile branches
+/// are hoisted out of the inner loop into four specialised row loops.  The output
+/// is bit-identical to the previous per-pixel version (same `floor` sampling, same
+/// bytes, same clipping).
+///
+/// **3 bpp note (FP-2.2).**  The source is 4 bpp but this display is 3 bpp, so a
+/// 1:1 blit is a per-pixel 4→3 byte compaction, *not* a `copy_nonoverlapping`:
+/// the memcpy fast path needs equal source/destination density, which a 4 bpp
+/// source → 3 bpp destination does not have.  The Sprint-2 win here is the
+/// hoisted division / branch / bounds-check, not a memcpy.  (A 4 bpp back buffer
+/// — converting 4→3 only at present — would make 1:1 a pure row copy; that is a
+/// larger redesign, deferred.)
 #[allow(clippy::too_many_arguments)]
 pub fn blit_scaled_nearest(
     src: &[u8], src_w: usize, src_h: usize, src_stride: usize,
@@ -1114,33 +1202,94 @@ pub fn blit_scaled_nearest(
         let bpp    = w.info.bytes_per_pixel;
         let stride = w.info.stride;
         let bgr    = matches!(w.info.pixel_format, PixelFormat::Bgr);
+        // FP-1.5 / FP-2.1: volatile only when drawing straight to the physical
+        // framebuffer (single-buffered); the RAM back buffer gets plain stores.
+        let to_front = w.buf == w.front;
         let scr_w  = w.info.width as i32;
         let scr_h  = w.info.height as i32;
         let (sw, sh, dw, dh) = (src_w as i32, src_h as i32, dst_w as i32, dst_h as i32);
-        for y in 0..dst_h {
-            // Nearest-neighbour source row, clamped into range.
-            let sy = ((y as i32 * sh) / dh).clamp(0, src_h as i32 - 1) as usize;
-            for x in 0..dst_w {
-                let sx = ((x as i32 * sw) / dw).clamp(0, src_w as i32 - 1) as usize;
-                let i = sy * src_stride + sx * 4;
-                if i + 4 > src.len() { continue; }
-                let r = src[i + 2];
-                let g = src[i + 1];
-                let b = src[i];
-                let px = dx + x as i32;
-                let py = dy + y as i32;
-                if px < 0 || py < 0 || px >= scr_w || py >= scr_h { continue; }
-                let off = (py as usize * stride + px as usize) * bpp;
-                if off + bpp > w.buf_len { continue; }
-                unsafe {
-                    if bgr {
-                        w.buf.add(off).write_volatile(b);
-                        w.buf.add(off + 1).write_volatile(g);
-                        w.buf.add(off + 2).write_volatile(r);
+
+        // FP-2.1: clip the destination rect to the screen once.  `cx0..cx1` /
+        // `cy0..cy1` are the on-screen part; pixels outside are never touched.
+        let cx0 = dx.max(0);
+        let cx1 = (dx + dw).min(scr_w);
+        let cy0 = dy.max(0);
+        let cy1 = (dy + dh).min(scr_h);
+        if cx0 >= cx1 || cy0 >= cy1 { return; }
+        let ncols = (cx1 - cx0) as usize;
+
+        // Source column for the first on-screen destination column, computed once
+        // and then advanced incrementally (FP-2.1).  `sx = floor(lx * sw / dw)`
+        // stays in `[0, src_w - 1]` for every `lx < dst_w`, so the advance needs
+        // no clamp — `rem` tracks `lx * sw - sx * dw` (kept in `[0, dw)`).
+        let lx0  = (cx0 - dx) as usize;
+        let sx0  = ((lx0 as i32 * sw) / dw).clamp(0, src_w as i32 - 1) as usize;
+        let swi  = sw as i64;
+        let dwi  = dw as i64;
+        let rem0 = (lx0 as i64 * swi) - (sx0 as i64 * dwi);
+
+        for py in cy0..cy1 {
+            // Nearest-neighbour source row: one division per row (FP-2.1).
+            let ly = (py - dy) as usize;
+            let sy = ((ly as i32 * sh) / dh).clamp(0, src_h as i32 - 1) as usize;
+            let src_row = sy * src_stride;
+            // FP-2.3: one source-bounds check per row.  The largest source offset
+            // this row reads is `src_row + src_w * 4`, so a single check covers
+            // every pixel — equivalent to the old per-pixel `i + 4` check for the
+            // well-formed (full-size) sources both callers pass.
+            if src_row + src_w * 4 > src.len() { continue; }
+            // FP-2.3: one destination-bounds check per row; the row's last pixel
+            // has the largest offset, so checking it covers the whole row.
+            let dst_row = (py as usize * stride + cx0 as usize) * bpp;
+            if (py as usize * stride + (cx1 - 1) as usize) * bpp + bpp > w.buf_len { continue; }
+
+            // `sp` points at this row's first sampled source pixel and advances
+            // by 4 each time the source column increments; `dp` walks the dest
+            // row by `bpp`.  Neither needs a multiply or a divide per pixel.
+            let mut sp = unsafe { src.as_ptr().add(src_row + sx0 * 4) };
+            let mut dp = unsafe { w.buf.add(dst_row) };
+            let mut rem = rem0;
+            // FP-2.1: format and volatile hoisted into four specialised loops.
+            unsafe {
+                if bgr {
+                    if to_front {
+                        for _ in 0..ncols {
+                            dp.write_volatile(sp.read());
+                            dp.add(1).write_volatile(sp.add(1).read());
+                            dp.add(2).write_volatile(sp.add(2).read());
+                            rem += swi;
+                            while rem >= dwi { rem -= dwi; sp = sp.add(4); }
+                            dp = dp.add(bpp);
+                        }
                     } else {
-                        w.buf.add(off).write_volatile(r);
-                        w.buf.add(off + 1).write_volatile(g);
-                        w.buf.add(off + 2).write_volatile(b);
+                        for _ in 0..ncols {
+                            dp.write(sp.read());
+                            dp.add(1).write(sp.add(1).read());
+                            dp.add(2).write(sp.add(2).read());
+                            rem += swi;
+                            while rem >= dwi { rem -= dwi; sp = sp.add(4); }
+                            dp = dp.add(bpp);
+                        }
+                    }
+                } else {
+                    if to_front {
+                        for _ in 0..ncols {
+                            dp.write_volatile(sp.add(2).read());
+                            dp.add(1).write_volatile(sp.add(1).read());
+                            dp.add(2).write_volatile(sp.read());
+                            rem += swi;
+                            while rem >= dwi { rem -= dwi; sp = sp.add(4); }
+                            dp = dp.add(bpp);
+                        }
+                    } else {
+                        for _ in 0..ncols {
+                            dp.write(sp.add(2).read());
+                            dp.add(1).write(sp.add(1).read());
+                            dp.add(2).write(sp.read());
+                            rem += swi;
+                            while rem >= dwi { rem -= dwi; sp = sp.add(4); }
+                            dp = dp.add(bpp);
+                        }
                     }
                 }
             }
@@ -1183,6 +1332,11 @@ pub fn draw_text(x: i32, y: i32, s: &[u8], fg: u32, bg: u32, scale: u32) {
 
 /// Read one pixel as `0x00RRGGBB`; returns 0 if out of bounds.  Test /
 /// assertion hook for the WM selftest (golden-pixel checks).  One lock.
+///
+/// **FP-2.6.**  This is the sanctioned framebuffer *reader* — a test / assertion
+/// hook, never a draw hot path.  It reads the render target `buf`: the RAM back
+/// buffer while double-buffered, the physical framebuffer only when
+/// single-buffered.  It is not on any per-frame path.
 pub fn get_pixel(x: i32, y: i32) -> u32 {
     if x < 0 || y < 0 { return 0; }
     if let Some(vb) = lock_or_die("get_pixel").as_ref() {

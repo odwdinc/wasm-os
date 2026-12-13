@@ -156,6 +156,14 @@ pub fn run() {
     crate::vga::present_area(0, 0, aw as i32, ah as i32);
     let pa_cycles = rdtsc().saturating_sub(t0);
 
+    // FP-2.4: a full-width damage rect is the case the single-block copy path
+    // serves (rows contiguous when the rect spans the whole stride); the WM hits
+    // it on menu-bar / alert redraws, and neither golden test exercises it, so
+    // measure it here to keep the path honest.
+    let t0 = rdtsc();
+    crate::vga::present_area(0, 0, sw as i32, 100);
+    let pab_cycles = rdtsc().saturating_sub(t0);
+
     let t0 = rdtsc();
     crate::vga::present();
     let pres_cycles = rdtsc().saturating_sub(t0);
@@ -177,6 +185,8 @@ pub fn run() {
         report("blit_scaled 320x200->640x400", s2x_cycles, 640 * 400);
     }
     report(&alloc::format!("present_area {}x{}", aw, ah), pa_cycles, aw * ah);
+    report(&alloc::format!("present_area fullwidth {}x100", sw), pab_cycles,
+        sw as usize * 100);
     report("present full frame", pres_cycles, info.width * info.height);
     crate::println!("[fbperf] selftest: {} ({} mismatch{}{})",
         if fails == 0 { "PASS" } else { "FAIL" }, fails,

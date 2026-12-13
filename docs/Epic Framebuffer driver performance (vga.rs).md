@@ -192,6 +192,103 @@ Sprint 2 removes per-pixel work from the window compositing path and cuts how mu
 | FP-2.5 | Spike: map the framebuffer write-combining through the PAT and measure `present_area` before and after | Decision (adopt or drop) recorded with numbers |
 | FP-2.6 | Do not read back from the framebuffer in hot paths; guard `get_pixel` and `scroll_up` when `buf == front` | No framebuffer reads outside tests |
 
+## Sprint 2 results (2026-12-13)
+
+Sprint 2 is complete: both blits rewritten (FP-2.1/2.2/2.3), `present_area`
+gained its full-stride block path (FP-2.4), the WC/PAT spike is **dropped with
+numbers** (FP-2.5), and the framebuffer-readback boundary is documented (FP-2.6).
+
+### Measurement method — and a host-drift caveat
+
+The Sprint-1 table was measured in an earlier host session.  This session's
+measurements run on a **~2–2.5× slower host state** (thermals/contention; the
+same drift shows up on Sprint-1's *own* code: its `console`/`fill_rect`/
+`present` now read 189.8 ms / 1.13 ms / 220 µs vs the 88.1 ms / 380 µs / 84 µs
+Sprint-1 recorded, and the per-boot TSC calibration wanders 2599–2736 MHz).  So
+**cross-session comparisons against the Sprint-1 table are meaningless**; every
+ratio below is an **A/B under identical current host conditions** — the Sprint-1
+`vga.rs` (HEAD at the time) rebuilt and measured in one guest, the Sprint-2
+`vga.rs` in another, minutes apart, same `fbperf` harness.
+
+| Metric (µs) | Sprint-1 code | Sprint-2 code | ratio |
+| --- | --- | --- | --- |
+| console 1000 lines | 189,844 | 189,149 | 1.00× (untouched) |
+| `fill_rect` fullscreen | 1,127 | 873 | untouched; cross-boot noise |
+| `blit_rgb32` 800×600 | 1,374 (2.9 ns/px) | **455 (0.95 ns/px)** | **3.0×** |
+| `blit_scaled_nearest` 1:1 800×600 | 3,021 (6.3 ns/px) | **685 (1.4 ns/px)** | **4.4×** |
+| `blit_scaled_nearest` 320×200→640×400 | 1,614 (6.3 ns/px) | **315 (1.2 ns/px)** | **5.1×** |
+| `present_area` 400×300 (per-row) | 64 | 41 | untouched path; noise |
+| `present_area` fullwidth 1280×100 | — | **27 (~14 GB/s)** | new block path |
+| `present` full frame | 220 | 195 | untouched; noise |
+
+The blit wins are the story: **3.0–5.1×** on the window-compositing path.  The
+old inner loop paid a per-pixel `idiv` (`x * src_w / dst_w`), two multiplies,
+six always-false clip/bounds branches and three volatile stores per pixel; the
+new one pays an add/compare (source-column advance), three plain stores and a
+pointer bump.  `fill_rect`/`present`/`console` are untouched and agree within
+cross-boot noise, which is what makes the blit ratios trustworthy.
+
+### What changed
+
+- **FP-2.1** — `blit_scaled_nearest` rewritten: destination clipped to the
+  screen **once**; the source column advances **incrementally** (`rem += sw;
+  while rem >= dw { rem -= dw; sp += 4 }` — one division per row, then O(1)
+  amortised per column, no clamp needed because `floor(lx·sw/dw) ≤ src_w−1`
+  for every `lx < dst_w`); format and volatile branches hoisted into four
+  specialised row loops.  Sampling is bit-identical (`floor` per axis, same
+  bytes); `DE_SELFTEST PASS` (the golden-pixel test that exercises `win_blit`).
+- **FP-2.2 — deviation, recorded.**  The literal "1:1 = one `copy_nonoverlapping`
+  per row" **cannot apply on this display**: the source is 4 bpp (surfaces and
+  `fb_blit` pack `0x00RRGGBB` u32s) and the framebuffer is 3 bpp, so densities
+  differ and a 1:1 blit is a per-pixel 4→3 byte compaction, not a memcpy.  The
+  sprint therefore optimised what is possible — hoisted branches, per-row
+  checks, plain back-buffer stores — which is where the 3.0× on `blit_rgb32`
+  comes from.  A true memcpy 1:1 needs the **4 bpp back buffer** (convert 4→3
+  only at present); that redesign touches every draw path and stays deferred.
+- **FP-2.3** — source *and* destination bounds checks moved out of the pixel
+  loop (one per row).  Equivalent to the old per-pixel checks for both callers:
+  `blit_rgb32`'s source is packed and length-checked up front, and a surface
+  slice is always the full `SURF_MAX_W×SURF_MAX_H×4` buffer, so every row of a
+  well-formed source passes both forms.
+- **FP-2.4** — `present_area` copies a full-stride rect as **one block** (rows
+  contiguous when `sx == 0 && width == stride`); measured at 27 µs for
+  1280×100 (~14 GB/s) vs ~12 GB/s on the per-row path.  The path had been
+  unexercised — neither fbperf nor the golden tests produce a full-width damage
+  box — so `fbperf` gained a `present_area fullwidth` line to keep it honest.
+  Confirmed (Sprint 1): the WM presents the damage bbox (`userland/wm/src/lib.rs:1747`)
+  and calls `present()` only once at startup, so steady state never pays a
+  full-frame present.
+- **FP-2.5 — dropped, with numbers.**  The spike's premise ("display memory is
+  slow to write") was already disproven in Sprint 1: a full-frame present runs
+  at ~19 GB/s (7.4 B/cycle) — impossible for UC — and this session's
+  `present` re-confirms ~14 GB/s.  Under QEMU the framebuffer is host-backed
+  RAM; write-combining via PAT (MSR_PAT + PTE PWT/PCD + TLB shootdown) cannot
+  beat WB for CPU writes here and risks a mis-set PAT faulting the guest.  No
+  code; the decision is this paragraph.
+- **FP-2.6** — boundary documented in code, no new readers: `get_pixel` is the
+  sanctioned test hook (reads the render target — RAM back buffer while
+  double-buffered); `scroll_up` is the **last** non-test framebuffer readback
+  (console is single-buffered) and is Sprint 3's FP-3.2 target by design.  No
+  Sprint-2 path (blits, `present`, `fill_rect`) reads the framebuffer.
+
+### Verification (KVM, -O2)
+
+`fbperf` selftest PASS (golden-pixel checks on every draw path) · `run wm.wasm
+selftest` → `SELFTEST PASS` · `run wm.wasm de` → `DE_SELFTEST PASS` ·
+`fib 20` → 6765 · `run nes.wasm` → `[nes] frame12 nz=32272 cks=17e70da5` exact
+(158/158 functions — the count moved from 156 with the in-flight nes-wasm WIP,
+the checksum is unchanged).  No host test includes `vga.rs`.
+
+### Notes for Sprint 3
+
+- The console metric (189 ms / 1000 lines) is still dominated by `scroll_up`'s
+  video-memory readback and `put_pixel`'s per-glyph-pixel fills — exactly
+  Sprint 3's FP-3.1/3.2.  With the blits now at ~1 ns/px, the console is the
+  last slow path left in the driver.
+- Harness quirk seen repeatedly: the first character of a `serial_send` right
+  after boot (or after a busy print burst) can be dropped (`bperf` for
+  `fbperf`).  Resend once; not a kernel issue.
+
 ## Sprint 3: text console and glyph rendering
 
 Sprint 3 makes text output row-based instead of pixel-based, and stops the console from reading video memory when it scrolls.
