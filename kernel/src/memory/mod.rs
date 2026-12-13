@@ -45,6 +45,17 @@ pub fn write_phys_u64(phys: u64, val: u64) {
     unsafe { core::ptr::write_volatile(virt as *mut u64, val); }
 }
 
+/// Translate a physical address to a kernel virtual address through the
+/// physical-memory window (the address half of [`virt_to_phys`], inverted).
+///
+/// The window maps all of physical memory, so this is valid for any frame the
+/// bootloader reported `Usable`.  Used to reach a low-memory ISA-DMA buffer
+/// (the SB16 DMA is hard-capped at 24 bits in QEMU — see `drivers::sb16`).
+#[inline]
+pub fn phys_to_virt(phys: u64) -> *mut u8 {
+    (phys_mem_offset() + phys) as *mut u8
+}
+
 /// Find the physical address of the PTE that maps `virt`, along with the
 /// current PTE value.  Returns `None` if any level is not present.
 ///

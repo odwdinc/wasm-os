@@ -50,6 +50,12 @@ pub fn run() -> ! {
         // caller resumes without waiting for a full round-robin pass.
         crate::wasm::ipc::pump(crate::drivers::pit::ticks());
 
+        // ── Audio mixer pump (E3 epic, Sprint 1) ──────────────────────────────
+        // Drain the PCM ring and auto-stop an elapsed tone.  Runs every
+        // iteration so a tone's `ms` deadline and the ring stay responsive
+        // without waiting for a full round-robin pass.
+        crate::drivers::audio::pump();
+
         // ── Shell turn ────────────────────────────────────────────────────────
         let _had_input = crate::shell::input::poll_once(&mut shell);
 

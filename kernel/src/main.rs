@@ -169,6 +169,26 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     };
     println!("memory::init");
     memory::init(phys_mem_off);
+    // E3: SB16 DMA buffer — find a Usable region entirely below the 16 MiB
+    // ISA-DMA limit (QEMU's i8257 never registers page-high registers, so DMA
+    // addresses are hard-capped at 24 bits).  Prefer a region at or above 1 MiB;
+    // conventional memory below that may hold BIOS/firmware data the map does
+    // not model.  0 → playback disabled (no suitable region).
+    {
+        use bootloader_api::info::MemoryRegionKind;
+        let mut low = 0u64;
+        for r in boot_info.memory_regions.iter() {
+            if r.kind == MemoryRegionKind::Usable
+                && r.start >= 0x10_0000 && r.end <= 0x100_0000
+                && (r.end - r.start) >= 4096
+            {
+                let phys = (r.start + 4095) & !4095;
+                if phys + 4096 <= r.end { low = phys; break; }
+            }
+        }
+        crate::drivers::sb16::set_dma_low_phys(low);
+        println!("[audio] dma low buffer phys={:#x}", low);
+    }
     // Mark JIT buffer pages executable now that page-table walking is available.
     // Must be after memory::init() (find_pte needs the phys_mem_offset) and
     // before scheduler::run() (JIT'd fn ptrs may be called from tasks).

@@ -1,0 +1,202 @@
+# E3 — Audio: work log
+
+> Work log for the Audio epic (plan: [`E3_Audio_Agile_plan.md`](E3_Audio_Agile_plan.md)).
+> Started 2026-12-12.
+
+## Decisions recorded up front
+
+### Sprint 1 — target: PC-speaker / PIT tone (option 1), plus a PCM ring
+
+The plan recommends starting with the PC-speaker/PIT route (option 1) to get
+*any* sound out.  That is what this epic does, with one addition the plan did
+not anticipate:
+
+**The Game Boy needs real PCM, not beeps.**  `rgy`'s `sound_play` hands the
+emulator a pull-based `Stream` (`SoundStream::next_dual(rate)`) that the APU
+feeds per *emulated cycle*.  It must be drained at a fixed 44.1 kHz to keep the
+pitch correct — a one-shot tone host fn cannot express that.  So the kernel gets
+**two sinks behind one driver**:
+
+1. **Tone sink** — PC-speaker via PIT channel 2 gated to port `0x61`.  Beeps,
+   UI clicks, test tones.  No device needed; works under any QEMU config.
+2. **PCM sink** — a ring buffer drained by a mixer, for sampled audio (the GB
+   APU, later NES APU / DOOM mixer).
+
+Both are exposed through the same `audio.*` host-fn ABI (Sprint 2).
+
+### Verification: QEMU `wav` audio backend (the user's choice)
+
+The MCP QEMU rig boots `-display none`, `stdio: 'ignore'`, and **no audio
+device**, so sound is not observable through it as-is.  The user chose to add a
+sound device + capture so "audible" becomes literally true.
+
+Plan: give QEMU a sound device (`sb16`) backed by the **`wav`** audio driver,
+which writes captured PCM to a file — **no audio socket needed**, so it stays
+inside the sandbox (PipeWire/pulse sockets are blocked, but a file is not).  The
+kernel drives the device; the test asserts the captured WAV's frequency/pitch.
+This is the "recorded capture" the plan's success criterion 1 asks for.
+
+Two facts confirmed before committing:
+
+- QEMU here has `sb16`, `AC97`, `hda`, `es1370`, `usb-audio` devices, and the
+  audio backends `none / alsa / dbus / jack / oss / pa / pipewire / sdl / spice /
+  wav`.  The `wav` backend writes a RIFF/WAV file.
+- The `wav` backend only writes frames once the device is actively playing —
+  the capture is proven by the guest driving the device, not by an idle QEMU.
+
+### Purity
+
+The audio driver is pure (host-side unit-testable via `#[path]` include), the
+same discipline as `gamepad.rs` / `input.rs` / `console.rs`.  The `static mut`
+wrappers are the kernel coupling.
+
+## Sprint 1 + 2 landed (2026-12-12)
+
+**Kernel driver** (`kernel/src/drivers/audio.rs`, new):
+- `ToneState` — PC-speaker tone state machine: `divisor(freq)` = round(1193182/freq)
+  clamped to `[60, 0xFFFF]` (~20 Hz–20 kHz); `set_freq`/`stop`/`set_stop_at`/
+  `deadline_passed`.  Pure, host-tested.
+- `PcmRing` — lock-free SPSC ring of `i16` mono samples, `PCM_CAPACITY = 8192`
+  (power of two, mask wrap), `push`/`pop`/`drain`/`clear`.  Drop-newest on
+  overflow.  Pure, host-tested.
+- `pump_core(now_ms)` — the pure mixer pump: auto-stop an elapsed tone + drain
+  the ring.  Takes the clock as a param so it stays decoupled from the PIT.
+- Kernel-only wrappers gated `#[cfg(not(feature = "std"))]` (the `std` feature is
+  how `interp.rs` splits kernel-vs-host code; wasm-test defines `std`): `outb`,
+  `tone_set_freq` (programs PIT ch2 mode 3 + gates port 0x61 bits 0+1),
+  `tone_stop`, `pump` (supplies `pit::uptime_ms()`), `mute`.
+- Mixer state: `PCM_RATE` (default 44100), `VOLUME` (default 80), `MUTED`.
+
+**Scheduler hook** (`kernel/src/scheduler.rs`): `audio::pump()` runs every
+iteration next to the net/mouse/IPC pumps, so a tone's `ms` deadline and the PCM
+ring stay responsive without waiting for a round-robin pass.
+
+**Host fns** (`kernel/src/wasm/engine.rs`, registry 70 → 76 of 96):
+- `audio.tone(freq_hz, ms) → i32` — PC-speaker tone; `ms > 0` auto-stops.
+  -1 for freq 0 or > 20 kHz.
+- `audio.play(ptr, len, sample_rate) → i32` — copy i16 mono samples from wasm
+  memory into the ring; -1 on OOB.
+- `audio.volume(level) → i32` — 0–100, clamped.
+- `audio.mute() → i32`, `audio.active() → i32`, `audio.pcm_len() → i32`.
+
+**Tests** (`wasm-test/tests/audio.rs`, 10/10): divisor math + clamping, tone
+state/deadline, ring FIFO/full/drain/clear/wrap.
+
+**Live probe** (`userland/test/audio_probe.wat` → `audio_probe.wasm`,
+`task-run audio_probe.wasm`): 11 self-checks, **`AUDIO_PROBE PASS`** under KVM
+with the JIT (6/6 functions compiled).  The intentional OOB `play` prints
+`[audio.play] src OOB: …` then returns -1 (check 10) — expected.
+
+## Next: Sprint 3 — a real PCM device
+
+The plan's Sprint 3 is the Game Boy audio: wire `rgy`'s `sound_play` `Stream`
+(a pull-based `SoundStream::next_dual(rate)`, drained at 44.1 kHz) to a real
+PCM device.  The `wav` QEMU backend captures PCM to a file for the test, so
+"audible" becomes verifiable.  See the decisions above.
+
+### SB16 protocol reference (researched 2026-12-12, QEMU `hw/audio/sb16.c` v10.0.13 + Creative devkit + Intel 8237A)
+
+QEMU defaults: `iobase=0x220`, `irq=5`, `dma=1` (8-bit), `version=0x0405` (DSP 4.05).
+
+**I/O ports (base 0x220)** — the "wide/narrow 0x300" premise is wrong; 0x300-0x301
+is MPU-401 MIDI, not a DSP mirror.  Code against this set only:
+
+| Port | Function |
+|------|----------|
+| 0x224 | mixer register **address** (write only) |
+| 0x225 | mixer **data** (read/write) |
+| 0x226 | **DSP reset** (write; reads always 0xFF) |
+| 0x22A | **DSP read data** (read only) |
+| 0x22C | **DSP write cmd/data** (write) / write-buffer status bit7 (read) |
+| 0x22E | **read-buffer status** bit7 (read) + 8-bit IRQ ack |
+
+**Reset handshake:** `out 0x226,0x01` → delay → `out 0x226,0x00` → poll `in 0x22E`
+until **bit 7 SET** → `in 0x22A` == **0xAA**.  (Bit 7 *set* = data ready; the
+earlier "wait for bit 7 to clear" was backwards.)  Version: `out 0x22C,0xE1`,
+read 0x22A twice → 0x04 then 0x05 (QEMU 4.05).
+
+**8-bit mono playback commands** (8-bit PCM is **unsigned**, midpoint 128;
+convert i16 → u8 with `(i16 >> 8) + 128`):
+- `0x1C` = 8-bit PCM output **AUTO-INIT** (continuous, ring buffer) — *not* single.
+- `0x14` = 8-bit PCM output **single-cycle**.
+- `0x40` + 1 byte = time constant (`TC = 256 − ceil(1000000/rate)`; send high byte).
+- `0x41` + 2 bytes **hi-lo (big-endian)** = exact sample rate (DSP4).  44100 = 0xAC44.
+- `0x48` + 2 bytes **lo-hi (little-endian)** = block size for auto-init.
+- `0xD1` = speaker ON, `0xD3` = speaker OFF.  `0xDA` = exit auto-init.
+- `0x1C`/`0x14` need the block size set first via `0x48` or the DMA stalls.
+- Byte-order trap: `0x41` rate is **big-endian**; `0x14`/`0x48` lengths are
+  **little-endian**.
+
+**ISA DMA channel 1 (QEMU i8257)** — channel 1 is ports **0x02/0x03** (not
+0x04/0x05, which are channel 2):
+
+| Port | Function |
+|------|----------|
+| 0x02 | ch1 address (low when flip-flop=0, high when 1) |
+| 0x03 | ch1 count (write N−1) |
+| 0x08 | command (write) / **status (read)** — bit 0 = ch1 TC; reading clears TC |
+| 0x0A | single mask: 0x05 = mask ch1, 0x01 = unmask ch1 |
+| 0x0B | mode |
+| 0x0C | clear flip-flop |
+| 0x83 | ch1 **page register** = phys_addr >> 16 |
+
+Mode byte: `0x45` = single-mode playback (ch1, write, increment); `0x55` =
+auto-init.  **QEMU's i8257 raises no PIC interrupt** — completion is polled
+(read 0x08 bit 0) or via the sb16 DSP IRQ (ack by reading 0x22E).
+
+**QEMU sb16 behaviour:** real DMA from guest memory (`cpu_physical_memory_read`
+at `page<<16 | addr`); auto-init loops and re-reads the same buffer, so the
+guest must keep refilling.  Mixer volume registers do **not** attenuate QEMU
+output (the wav capture reflects samples directly — convenient for testing).
+Playback runs poll-only fine (masking the IRQ does not stop audio).
+
+**Physical addresses:** the kernel translates a BSS buffer's virtual address to
+physical with `memory::virt_to_phys` (page-table walk; BSS pages are not at a
+fixed offset from the kernel base).  The DMA buffer must be page-aligned or the
+driver must handle a buffer spanning pages — QEMU's DMA reads `page<<16 | addr`
+contiguously, so a single 64 KiB-page-aligned buffer is simplest.
+---
+
+## Sprint 3+ findings (2026-12-12): byte-order fix + the ring-dry bug
+
+**The "QEMU voice never plays" thesis was wrong — both bugs were guest-side.**
+Verified with the developer's three-test plan (see
+`docs/E3_sb16_voice_bug_handoff.md`, status header):
+
+1. **Test 1** — `xp /64xb 0x100000` while playing: QEMU sees exactly what the
+   kernel wrote at the DMA address. Guest memory path fine.
+2. **Test 2** — constant `0xC0` fill for 8 s, then `0x40`: the captured WAV
+   constant tracked it (+16640 → −16128, flipping at the scheduled time). The
+   voice/DMA/output path **works**. (The ±256 vs the textbook `(V−128)×256`
+   is mixeng's conversion — measured `(V−127)×256`, harmless.)
+3. The original "constant 256 / 99.8 % placeholder" capture was our **own
+   silence pad** (U8 128 → +256) through a working voice, because the ring was
+   dry.
+
+**Bug 1 — DSP command byte order (fixed).** `dsp_get_data` pops
+**last-written-first** (`in2_data[--in_index]`, QEMU `sb16.c:407`), so the first
+byte written lands in the *second* pop. Working wire order: rate `0x41` =
+**hi then lo**; block `0x48` = **lo then hi** (wire value `n−1`). The old
+lo-first rate / hi-first block produced ~10 ms block cadence (≈9× too fast)
+and wrong pitch. Corrected cadence: ~91 ms per 4096-byte block = 44100 Hz.
+
+**Bug 2 — the ring-dry bug (fixed).** `audio::pump()` (called every scheduler
+iteration from `scheduler.rs`) ran `pump_core` **before** `pump_pcm`. `pump_core`
+still carried Sprint 1's "drain and discard" (`drain` ≤512 samples, thrown
+away). The scheduler iterates far faster than any producer pushes (4096 samples
+/ 20 ms for `audio_tone.wasm`), so the ring was emptied and discarded within a
+handful of iterations — by the time the block IRQ fired and `pump_pcm` drained,
+`n=0` on every refill. The producer (`host_audio_play` → `pcm_push`) was never
+at fault. Fix: `pump_core` no longer drains PCM; `pump_pcm` is the ring's only
+consumer.
+
+**Verification (KVM, MCP QEMU, wav backend).** Boot → `task-run audio_tone.wasm`
+→ DMA-buffer dump shows the square wave (`hi9f=2050 lo60=2046 other=0`);
+captured WAV: silence (constant 256) until the task starts, then a **440 Hz
+square wave at 441.5 Hz**, amplitudes exactly `(V−127)×256` (0x9f→+8192,
+0x60→−7936). Host tests: `wasm-test --test audio` 10/10.
+
+**Remaining:** diagnostics (block-cadence log, first-non-empty-buffer dump,
+pre-0x1C status line) still in `audio.rs`/`sb16.rs` — remove once the epic is
+closed. Volume/mixer path (test 3) never needed: QEMU's wav backend ignores
+mixer attenuation.

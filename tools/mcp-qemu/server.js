@@ -45,6 +45,14 @@ const MON_SOCK = path.join(ROOT, 'target/x86_64-unknown-none/debug/monitor.sock'
 const QMP_SOCK = path.join(ROOT, 'target/x86_64-unknown-none/debug/qmp.sock');
 const GDB_TIMEOUT_MS = Number(process.env.GDB_TIMEOUT_MS || 15000);
 
+// Audio capture (E3 epic).  When MCP_QEMU_AUDIO_WAV is set, QEMU gets an SB16
+// sound device backed by the `wav` audio driver, which writes the played PCM to
+// that file — no audio socket needed, so it stays inside the sandbox (PipeWire /
+// pulse sockets are blocked, but a file is not).  The guest drives the device;
+// the test asserts the captured WAV's frequency/pitch.  Unset = no audio device
+// (the default rig is unchanged).
+const AUDIO_WAV = process.env.MCP_QEMU_AUDIO_WAV || '';
+
 // Opt-in stderr tracing (MCP_QEMU_TRACE=1) for debugging the QEMU/gdb plumbing.
 const TRACE = !!process.env.MCP_QEMU_TRACE;
 const trace = (...a) => { if (TRACE) { try { process.stderr.write(`[mcp-qemu ${new Date().toISOString()}] ${a.map(String).join(' ')}\n`); } catch {} } };
@@ -444,6 +452,15 @@ async function startQemu(waitForHalt, haltOnly) {
       '-drive', `format=raw,file=${FS_IMG},id=fs0,if=none`,
       '-device', 'virtio-blk-pci,drive=fs0,disable-modern=on',
     );
+  }
+  // Audio capture (E3 epic): SB16 + wav backend when MCP_QEMU_AUDIO_WAV is set.
+  // The guest drives the SB16 via DMA; QEMU writes the played PCM to the file.
+  if (AUDIO_WAV) {
+    qemuArgs.push(
+      '-audiodev', `id=snd0,driver=wav,path=${AUDIO_WAV}`,
+      '-device', 'sb16,audiodev=snd0',
+    );
+    trace(`audio capture enabled: wav -> ${AUDIO_WAV}`);
   }
   qemuProc = spawn(QEMU_BIN, qemuArgs, { stdio: 'ignore' });
   qemuStartedAt = Date.now();

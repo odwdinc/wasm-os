@@ -139,6 +139,12 @@ unsafe fn pic_remap() {
     // else.  The slave unmask below (IRQ12, PS/2 mouse aux — attribution
     // flag only; the mouse driver polls the data bytes) is unreachable
     // without the IRQ2 cascade unmask.
+    //
+    // NOTE: IRQ5 (Sound Blaster DSP) is deliberately NOT unmasked here.  The
+    // audio pump polls the DSP's IRQ-status bit (read 0x22E) instead of taking
+    // a hardware interrupt — the work log records that playback runs poll-only
+    // fine, and unmasking IRQ5 at boot starved `calibrate_tsc` (which spins on
+    // the PIT tick) whenever the SB16 raised a spurious IRQ5 during reset.
     outb(PIC1_DATA, 0xEA); // 1110_1010 — bits 0 (IRQ0), 2 (IRQ2), 4 (IRQ4) clear
     outb(PIC2_DATA, 0xEF); // 1110_1111 — bit4 (IRQ12) clear
 }

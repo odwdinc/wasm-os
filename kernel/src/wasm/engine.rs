@@ -2331,6 +2331,107 @@ fn push_result(vstack: &mut [i64], vsp: &mut usize, value: i64) -> Result<(), In
     Ok(())
 }
 
+// ── E3 epic (Sprint 1): audio host API ────────────────────────────────────────
+//
+// The driver (`drivers::audio`) exposes two sinks: the PC-speaker tone (PIT
+// channel 2 gated to port 0x61) and a PCM ring for sampled audio.  These host
+// fns are the ABI apps consume instead of touching ports themselves.
+
+/// `audio.tone(freq_hz, ms) → i32` — play a square-wave tone on the PC speaker.
+///
+/// Programs PIT channel 2 for `freq_hz` and gates the speaker.  `ms > 0`
+/// schedules an automatic stop (the tone lasts `ms` milliseconds); `ms <= 0`
+/// starts the tone and leaves it on until `audio.tone(0, …)` or `audio.mute()`.
+/// Returns the PIT divisor written, or -1 for an invalid frequency.
+fn host_audio_tone(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
+    if *vsp < 2 { return Err(InterpError::StackUnderflow); }
+    let ms     = vstack[*vsp - 1];
+    let freq   = vstack[*vsp - 2] as u32;
+    *vsp -= 2;
+
+    if freq == 0 || freq > 20_000 {
+        return push_result(vstack, vsp, -1);
+    }
+    let divisor = crate::drivers::audio::tone_set_freq(freq);
+    if ms > 0 {
+        // Schedule the stop: the scheduler's audio pump clears the tone once
+        // the deadline passes.  Stored in the tone state's deadline field.
+        crate::drivers::audio::tone_stop_at(crate::drivers::pit::uptime_ms() + ms as i64);
+    }
+    push_result(vstack, vsp, divisor as i64)
+}
+
+/// `audio.play(ptr, len, sample_rate) → i32` — queue a PCM buffer for playback.
+///
+/// `ptr`/`len` address a buffer of **little-endian i16 mono samples** in the
+/// caller's linear memory; `sample_rate` is the rate the samples were produced
+/// at (Hz).  The samples are copied into the kernel PCM ring, which the
+/// scheduler's mixer pump drains to the audio device.  Returns the number of
+/// samples queued, or -1 for a bad pointer/length.
+fn host_audio_play(vstack: &mut [i64], vsp: &mut usize, mem: &mut [u8]) -> Result<(), InterpError> {
+    if *vsp < 3 { return Err(InterpError::StackUnderflow); }
+    let rate = vstack[*vsp - 1];
+    let len  = vstack[*vsp - 2] as usize;
+    let ptr  = vstack[*vsp - 3] as usize;
+    *vsp -= 3;
+
+    // Each sample is 2 bytes.  Validate the source slice against wasm memory.
+    let end = ptr.saturating_add(len.saturating_mul(2));
+    if end > mem.len() {
+        crate::println!("[audio.play] src OOB: ptr={} len={} end={} mem_len={}", ptr, len, end, mem.len());
+        return push_result(vstack, vsp, -1);
+    }
+    let src = &mem[ptr..end];
+    // Copy samples into the ring (drop-newest on overflow).
+    let mut queued = 0usize;
+    let mut i = 0;
+    while i + 1 < src.len() {
+        let s = i16::from_le_bytes([src[i], src[i + 1]]);
+        if !crate::drivers::audio::pcm_push(s) {
+            break; // ring full
+        }
+        queued += 1;
+        i += 2;
+    }
+    // Record the rate so the mixer paces the drain correctly.
+    crate::drivers::audio::pcm_set_rate(rate as u32);
+    push_result(vstack, vsp, queued as i64)
+}
+
+/// `audio.volume(level) → i32` — set the master volume (0–100).  Returns 0.
+///
+/// Levels outside the range are clamped.  The mixer applies the gain when it
+/// drains PCM samples; the PC-speaker tone is unaffected (a square wave has no
+/// amplitude to scale).
+fn host_audio_volume(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
+    if *vsp < 1 { return Err(InterpError::StackUnderflow); }
+    let level = vstack[*vsp - 1];
+    *vsp -= 1;
+    crate::drivers::audio::set_volume(level.clamp(0, 100) as u8);
+    push_result(vstack, vsp, 0)
+}
+
+/// `audio.mute() → i32` — silence all output (tone + PCM).  Returns 0.
+fn host_audio_mute(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
+    if *vsp >= STACK_DEPTH { return Err(InterpError::StackOverflow); }
+    crate::drivers::audio::mute();
+    push_result(vstack, vsp, 0)
+}
+
+/// `audio.active() → i32` — 1 if any sound is currently playing (a tone is on
+/// or the PCM ring is non-empty), else 0.
+fn host_audio_active(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
+    if *vsp >= STACK_DEPTH { return Err(InterpError::StackOverflow); }
+    let active = crate::drivers::audio::is_active();
+    push_result(vstack, vsp, if active { 1 } else { 0 })
+}
+
+/// `audio.pcm_len() → i32` — the number of PCM samples buffered in the ring.
+fn host_audio_pcm_len(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
+    if *vsp >= STACK_DEPTH { return Err(InterpError::StackOverflow); }
+    push_result(vstack, vsp, crate::drivers::audio::pcm_len() as i64)
+}
+
 /// Register the kernel's built-in host functions.  Call once at boot before
 /// running any module.
 pub fn init_host_fns() {
@@ -2403,6 +2504,14 @@ pub fn init_host_fns() {
     register_host("env", "gamepad_state",   host_gamepad_state);
     register_host("env", "gamepad_held",    host_gamepad_held);
     register_host("env", "gamepad_present", host_gamepad_present);
+
+    // E3 epic (Sprint 1): audio host API — registry 70 → 76 of 96.
+    register_host("audio", "tone",   host_audio_tone);
+    register_host("audio", "play",   host_audio_play);
+    register_host("audio", "volume", host_audio_volume);
+    register_host("audio", "mute",   host_audio_mute);
+    register_host("audio", "active", host_audio_active);
+    register_host("audio", "pcm_len", host_audio_pcm_len);
 
     register_host("net", "listen",      host_net_listen);
     register_host("net", "connect",     host_net_connect);
