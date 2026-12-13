@@ -276,3 +276,118 @@ audio is the ~24 ms task-run one.
 before the first refill (u8 0 → −32512) — is unchanged and still deferred: a
 kernel-side fix (pre-fill the DMA buffer with the silence pad) would need a
 rebuild + full re-verification for a cosmetic one-block artefact.
+
+---
+
+## Sprint 4 — NES APU → PCM ring (nes-wasm); the silent-APU question
+
+In progress 2026-12-13.  The **wiring and the whole audio pipeline are done and
+verified**; what is *not* working is that the ROM never drives the APU, so the
+output is silence.  Diagnosis below; the open question is emulator-side, not
+audio-plumbing.
+
+**Wiring.**  `userland/nes-wasm` replaces the `NoAudio` speaker stub with
+`PcmSpeaker` — a runes `Speaker` whose `queue()` appends to a fixed 2048-sample
+`static mut` ring — and the frame loop drains it **once per presented frame**
+with a single `audio.play` host call at runes' own `AUDIO_SAMPLE_FREQ`
+(44 100), the drain-once-per-frame discipline gb-wasm uses for its APU stream.
+The import lives under its own wasm module (`#[link(wasm_import_module =
+"audio")]`, symbol `play`), matching the kernel's `register_host("audio", …)`;
+a plain `extern "C"` block would import under `env`.
+
+**The pipeline is lossless and correctly paced.**  Under KVM / MCP QEMU the
+30-frame report shows `aud_q` (APU `queue()` calls) growing ~734/frame,
+`aud_d` = frame − 1 (one drain per frame), and `aud_p` (samples the kernel
+accepted) **equal to `aud_q` exactly** — `drain#1..3` report `n=733 ret=733`,
+`n=734 ret=734`, i.e. one NTSC frame's 29 780 cycles ÷ (1 789 773 / 44 100 ≈
+40.6 cycles/sample).  Golden frame-12 checksum exact (`nz=32272
+cks=17e70da5`), 157/157 functions compiled, `ops/frame=0`.
+
+**The kernel path is proven end-to-end.**  A leftover diagnostic that forced
+pulse1 produced a tone that appeared in the QEMU `wav` capture at the frequency
+it asked for — so APU → static ring → `audio.play` → kernel PCM ring → SB16 DMA
+→ QEMU is correct, and the guest→kernel handoff loses nothing.
+
+**A false lead, corrected.**  That diagnostic's comment claimed 880 Hz, but
+`write_reg4(0x0F)` puts `0x0F & 7 = 7` in the period's *high* bits, giving
+period 0x7F2 = 2034 → 1 789 773/(16·2035) = **55 Hz**.  Re-poked every 30
+frames with a 254-quarter-frame length it was a near-continuous 55 Hz drone
+that masked the game's (absent) output — the "55 Hz sawtooth" first seen in the
+capture was the poke, not the ROM.  Removed.
+
+**The open question: the ROM never drives the APU.**  With the poke gone the
+capture is silence (constant u8 128), and `apu.read_status()` (the 0x4015
+length flags) reads **0 on every single report** across ~150 s of runtime —
+title screen, player-select menu, *and* gameplay (Mario on the level with
+enemies; START registered, so input and video are both fine).  The APU ticks at
+the right rate and makes sound when poked directly, and runes' CPU →
+`write_without_tick` dispatch demonstrably reaches 0x40xx — the 0x4016
+controller strobe lives in the *same* `match addr >> 12` arm as the APU
+registers, and input works — yet no channel is ever enabled.
+
+  Candidates, **untested**: (a) the music driver's PRG bank is not mapped
+  (MMC3 bank switching), so the music code never executes; (b) runes' APU
+  frame-counter IRQ never fires and the game's music driver stalls waiting on
+  it.  Settling it needs either an APU-write counter in the local runes checkout
+  (there is precedent — it already carries debug counters) or a bank-map trace.
+
+**DOOM audio: not started.**  No `audio` / `sfx` / `mixer` references anywhere
+in `userland/doom`.
+
+**Diagnostics left in place (marked TEMP DIAG):** the `AUDIO_Q/D/P` counters,
+the `last16` sample window, and the `apu_status` line in the 30-frame report.
+They are what localised all of the above; remove once the APU question is
+answered.
+
+## DOOM sound — Sprint 4 status (2026-12-13)
+
+### Implementation complete, runtime unverified
+
+The DOOM audio mixer (`userland/doom/doom-src/i_sound.c`) is implemented and compiles cleanly:
+- 8-channel software mixer adapted from the classic DOOM Linux mixer
+- Lazy sfx loading from WAD (`ds<name>` lumps) via `W_CacheLumpNum`
+- Volume LUT (16×256), pitch step table (256 entries, iterative 2^(1/64))
+- Real-time mix length derived from `uptime_ms` (not fixed 512 samples/frame)
+- Output via `audio.play(ptr, len_i16, 11025)` host function to kernel PCM ring
+- Debug output confirms `I_InitSound` runs (serial shows `[i_sound] I_InitSound called` + `initialization complete`)
+
+### What works
+- DOOM renders video (attract mode cycles TITLEPIC → CREDIT → DOOM title)
+- Keyboard input via gamepad API is wired (`task-run doom.wasm keyboard` auto-focuses)
+- Sound system initializes without errors
+- All 563/563 functions JIT-compiled (zero rejects)
+
+### What doesn't work (yet)
+- **No sfx audible** in QEMU WAV capture despite menu navigation
+- Menu sounds (`sfx_swtchx`, `sfx_pstop`, `sfx_stnmov`) are not producing output
+- Root cause unclear: either sfx lumps fail to load, or channels don't activate, or mixer doesn't submit
+
+### Debugging state
+- Added debug output to `load_sfx` and `I_StartSound` (prints id, name, lump number, data pointer, length)
+- Debug output confirmed `I_InitSound` runs, but no `load_sfx` or `I_StartSound` output appears
+- This suggests either:
+  1. Menu sounds are not being triggered (input routing issue?)
+  2. `S_StartSound` is not reaching `I_StartSound` (s_sound.c issue?)
+  3. Sound IDs are invalid (sfx_id < 1 or > NUMSFX)
+  4. `snd_SfxVolume` is 0 (unlikely, initialized to 15)
+
+### Next steps
+1. Verify menu sounds are actually being triggered (add debug to `S_StartSound` in s_sound.c)
+2. Check if sfx lumps exist in the WAD (`dsPSTOP`, `dsSWTCHN`, `dsSTNMov`)
+3. Trace the call path: keyboard event → `M_Responder` → `S_StartSound` → `I_StartSound` → `load_sfx`
+4. Verify `audio.play` host function is being called from `I_SubmitSound`
+
+### Known issues
+- Attract mode does not advance to main menu automatically (requires manual key press)
+- Once in demo playback, any key pops up the control panel (expected DOOM behavior)
+- The control panel menu (MainDef) should play `sfx_swtchn` on open, `sfx_pstop` on arrow navigation
+
+---
+
+
+## Session summary (continued)
+
+**DOOM audio implementation:** The mixer is complete and initializes, but sfx are not audible. Debug output confirms `I_InitSound` runs, but no `load_sfx` or `I_StartSound` calls appear when navigating menus. The issue is likely in the call path from keyboard events to `S_StartSound`, or the sfx lumps are not being found in the WAD.
+
+**Next debugging step:** Add debug output to `S_StartSound` in `s_sound.c` to verify it's being called, then trace why `I_StartSound` is not reached.
+

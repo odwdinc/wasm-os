@@ -85,7 +85,7 @@ fn main() {
             "doom-src/info.c",
             "doom-src/hu_lib.c",
             "doom-src/hu_stuff.c",
-            // "doom-src/i_sound.c",
+            "doom-src/i_sound.c",
             // "doom-src/i_system.c",
             // "doom-src/i_video.c",
             "doom-src/i_wasm.c",
