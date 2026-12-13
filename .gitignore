@@ -27,12 +27,12 @@ Cargo.lock
 *.gb
 opencode.json
 .opencode
-.*
 tools/mcp-qemu/node_modules
 # The DOOM port's C sources (doom-src/) and built binary (doom.wasm) are
 # deliberately tracked — the port's fixes live in doom-src/, so ignoring it lost
 # them.  The id Software WAD itself (data/doom1.wad) stays out.
 data/doom1.wad
+data/doom.wad
 package-lock.json
 # RustRover
 #  JetBrains specific template is maintained in a separate JetBrains.gitignore that can
