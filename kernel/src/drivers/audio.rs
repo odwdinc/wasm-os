@@ -449,13 +449,18 @@ fn i16_to_u8(s: i16) -> u8 {
 #[cfg(not(feature = "std"))]
 pub fn pump_pcm() {
     unsafe {
-        // Lazily initialize the DSP on first use.
-        if !crate::drivers::sb16::initialized() {
+        // Lazily initialize the DSP on first use.  One-shot: if the reset fails
+        // (no SB16 / hung DSP) `initialized()` stays false, so without this
+        // latch every scheduler iteration would retry and flood the console
+        // with "[audio] sb16 reset -> false (ver 255.255)".
+        static mut INIT_TRIED: bool = false;
+        if !crate::drivers::sb16::initialized() && !(*&raw mut INIT_TRIED) {
+            (*&raw mut INIT_TRIED) = true;
             let ok = crate::drivers::sb16::reset();
             crate::println!("[audio] sb16 reset -> {} (ver {}.{})",
                 ok, crate::drivers::sb16::version().0, crate::drivers::sb16::version().1);
             if !ok {
-                return; // device absent
+                return; // device absent — playback disabled for the boot
             }
             crate::drivers::sb16::set_rate(PCM_RATE);
             crate::drivers::sb16::speaker(true);
