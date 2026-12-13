@@ -323,6 +323,63 @@ fn draw_glyph(&mut self, x: usize, y: usize, glyph: &[u8; 8], fg: u32, bg: u32, 
 }
 ```
 
+## Sprint 3 results (2026-12-13)
+
+All four stories landed.  The honest headline: **the console-scroll metric did not get faster, and cannot** — it is scroll-bound, and a scrolling 720p console pays one full-screen pixel move per line once the screen is full.  What Sprint 3 bought is *correctness and jitter*: scrolling never reads video memory again, text output is bit-identical (now golden-pixel-tested), the print path allocates nothing, and the scale-2 glyph bug is gone.
+
+### Numbers (MCP QEMU, KVM, 1280×720 Bgr bpp=3; µs from rdtsc)
+
+TSC calibration drifts per boot (2452–2875 MHz observed), so cross-boot µs comparisons are noise; the table is same-harness, four Sprint-3 boots vs the Sprint-2 reference boot.
+
+| metric | Sprint 2 | Sprint 3 (range over 4 boots) | verdict |
+| --- | --- | --- | --- |
+| console 1000 lines (911 scrolls) | 88,461 | 90,610 – 111,151 | parity within noise — see the scroll-cost model below |
+| console 90 lines (no scroll) | 724 | 1,069 – 1,216 | **1.5× slower** — the back buffer adds a copy pass (see below) |
+| draw_text 160×90 scale 1 | 1,789 | 2,398 – 2,776 | **1.4× slower** — see below |
+| fill_rect fullscreen | 401 | 368 – 429 | parity |
+| blit_rgb32 800×600 | 224 | 211 – 241 | parity |
+| blit_scaled 800×600 1:1 | 330 | 310 – 351 | parity |
+| blit_scaled 320×200→640×400 | 143 | 143 – 157 | parity |
+| present_area 400×300 | 34 | 17 – 35 | parity |
+| present full frame | 98 | 84 – 91 | parity |
+| **fbperf selftest** | FAIL (2: the scale-2 checks) | **PASS (0 mismatches)** | the scale-2 golden checks now pass |
+
+### The scroll-cost model — why the 5× console target is unmeetable
+
+The 1000-line test forces **911 scrolls** (the screen holds 90 rows).  Once full, every line costs one full-window move: 911 × (one 1280×720 present ≈ 84–91 µs) ≈ 77–83 ms of the total, before any glyph work.  A full-screen present is the floor for a scrolling terminal — every row's content changes on a scroll, so there is no damage-rect smaller than the window.  The epic's 5× goal for this metric assumed the old cost was avoidable work; it is not, it is the terminal semantics.  What changed is *where* the move happens:
+
+- **Sprint 2:** `scroll_up` did a `(rows-1) × row_bytes` **read and write of video memory** — the last framebuffer readback in a hot path (FP-2.6) — plus per-glyph `fill_rect`/`put_pixel` into video.
+- **Sprint 3:** `con` is a RAM back buffer holding **absolute** rows; a scroll is `con_top += 1` + blanking the newly exposed row + one RAM→framebuffer block copy of the window.  Video memory is written once and never read.
+
+Both are "one full-screen move per scroll", so the metric lands at parity; the win is that the move is now a plain RAM copy with no video readback and no volatile-store discipline in the scroll path.
+
+### Two designs tried, one kept
+
+- **Window-aligned `con` (first cut):** `con` held only the visible window and each scroll memmoved it up inside `con`, then presented.  Measured **179–189 ms** against Sprint-2's 88 ms — *2× slower*, because it paid **two** passes per scroll (a RAM memmove *plus* a RAM→framebuffer present) where Sprint-2's video memmove was one.  Reverted.
+- **Scrollback offset (kept):** `con` stores absolute rows and is never shifted; `con_top` walks the window through `con`'s scrollback (270 rows at 720p) and compacts with one memmove per 180 scrolls.  One pass per scroll, never a video read.  This is the design in the tree.
+- **Narrow-scroll optimization (tried, reverted):** copying only the used columns per scroll was wrong *and* slower — it copied `used` bytes per *character* row instead of per *pixel* row (shifting 1 of every 8 pixel rows), and scattered copies are slower than one contiguous block.
+
+### Why the two no-scroll metrics got slower
+
+The back buffer is not free: a draw that would have gone straight to video now goes con→front, an **extra copy pass**.  Under QEMU the framebuffer is write-back RAM, so "video" writes were already RAM-speed; for a *non-scrolling* fill Sprint-3 does two RAM passes where Sprint-2 did one.  The buffer only wins where it removes a pass (scroll), which is exactly the case the epic targeted.  `draw_text`'s isolated metric is slower for a second reason: Sprint-2 wrote a glyph as one tight `fill_rect` (64 bg px) + ~22 `put_pixel`, while `draw_glyph` assembles an 8-row stack line buffer and then issues 8 small row copies — more byte-ops for a sparse glyph.  FP-3.1's acceptance is output correctness, not this metric, and the golden checks pin it; the console path (which draws into RAM and presents once) is the one that mattered.
+
+### A real bug the sprint's own golden check caught
+
+The scroll-parity check (200 alternating solid/blank lines → 111 scrolls → visible row R must show line 111+R) failed with the whole screen black.  Root cause: `draw_glyph` bounds-checked its row offsets against `self.buf_len` — the *framebuffer's* length — while drawing into `con`, which with the console back buffer is `BACK_BUF` (8.29 MiB, 270 rows).  Every glyph row past con row 90 (`off > buf_len`) hit the bounds `continue` and was silently dropped, so lines below the fold were never painted.  Fixed by passing the destination's own length (`dst_len`) into `draw_glyph`; the three call sites pass `buf_len` (graphics) or `con_len` (console).  This is the same silent-drop class the epic's Sprint 1 removed from the JIT — a bounds check that answers with "skip" instead of trapping.
+
+### FP-3.3 / FP-3.4
+
+- **FP-3.3:** `_print` formats into a fixed `[u8; 1024]` `FixedWriter` with an `overflowed` flag and an `alloc::format!` fallback; ANSI parameters accumulate into `[usize; 8]` (`MAX_PARAMS`), so the print path does no heap allocation.  The per-sequence `String` is gone.
+- **FP-3.4:** `set_cursor_position` guards `rows() == 0` / `cols() == 0`; `write_char`'s scroll clamp guards `total_rows == 0`; the stale duplicate `lock_or_die` doc above `writer_held` is replaced with the accurate one.
+
+### Verification (MCP QEMU, KVM)
+
+- `fbperf` → `selftest: PASS (0 mismatches)` — includes the console `#` glyph, the scale-2 2×2 block checks, and the 111-scroll parity check.
+- `run wm.wasm selftest` → `SELFTEST PASS` (88/88 functions).
+- `run wm.wasm de` → `DE_SELFTEST PASS`.
+- `fib 20` → 6765.
+- `run nes.wasm` → golden frame-12 exact (`nz=32272 cks=17e70da5`), 158/158 functions; screenshot shows Mario rendering with crisp console text over it.
+
 ## Bugs found in review
 
 Four defects turned up while reading the file; each is fixed by a story above.

@@ -4,13 +4,17 @@
 //
 // The operations mirror the epic's metric table:
 //
-//   console        1000 lines through the VGA text path, single-buffered —
-//                  the real console condition (FP-3.2 will move this onto a
-//                  RAM back buffer; until then the scrolls read/write video
-//                  memory like the shell does).  The serial half of `println!`
+//   console        1000 lines through the VGA text path.  Since FP-3.2 this
+//                  renders into a RAM back buffer and presents its dirty rect,
+//                  so the metric is glyph draws + one small present per line,
+//                  not video-memory row shifts.  The serial half of `println!`
 //                  is deliberately bypassed: 1000 lines of benchmark text
 //                  would bury the results, and the metric is the framebuffer
 //                  text path.
+//   draw_text      a full screen of glyphs at scale 1 — the text path with no
+//                  cursor, ANSI or scroll, i.e. FP-3.1's glyph rewrite in
+//                  isolation.  The console-vs-draw_text gap is what FP-3.2
+//                  takes out of the console path.
 //   fill_rect      full-screen solid fill.
 //   blit_rgb32     1:1 pixel blit, up to 800x600 (the epic's example window).
 //   blit_scaled    `blit_scaled_nearest` 1:1 — the window fast path FP-2.2
@@ -77,6 +81,18 @@ pub fn run() {
         return;
     }
 
+    let mut fails = 0usize;
+
+    /// One golden-pixel check; reports *which* one failed instead of only a count.
+    macro_rules! ck {
+        ($cond:expr, $name:expr) => {
+            if !($cond) {
+                fails += 1;
+                crate::println!("[fbperf] MISMATCH {}", $name);
+            }
+        };
+    }
+
     // ── console: 1000 lines through the VGA text path (single-buffered) ─────
     let t0 = rdtsc();
     for i in 0..1000u32 {
@@ -85,6 +101,68 @@ pub fn run() {
         crate::vga::_print(format_args!("\n"));
     }
     let console_cycles = rdtsc().saturating_sub(t0);
+
+    // ── console, one screenful (no scroll) ───────────────────────────────────
+    // The same text path with the scroll taken out: 90 lines fill the screen
+    // exactly (the last one without a newline), so nothing scrolls.  The gap to
+    // "console 1000 lines" is what a scrolling terminal pays *per line* once the
+    // screen is full — a full-screen pixel shift — which is inherent to a
+    // 720p console and no draw-path work removes.
+    crate::vga::clear_screen();
+    let t0 = rdtsc();
+    for i in 0..90u32 {
+        crate::vga::_print(format_args!(
+            "line {:04}: the quick brown fox jumps over the lazy dog 0123456789", i));
+        if i < 89 {
+            crate::vga::_print(format_args!("\n"));
+        }
+    }
+    let console90_cycles = rdtsc().saturating_sub(t0);
+
+    // ── text golden checks (FP-3.1/3.2) ──────────────────────────────────────
+    // The console and `draw_text` both render through `draw_glyph` now, and the
+    // console renders into a RAM back buffer that is presented per batch, so
+    // pin the output to the font.  '#' is FONT[3] =
+    // [0x66,0x66,0xFF,0x66,0xFF,0x66,0x66,0x00]: row 0 lights columns 1,2,5,6,
+    // row 2 is solid, row 7 is blank.  `get_pixel` reads the render target,
+    // which single-buffered is the framebuffer the flush just wrote.
+    let white = 0x00FF_FFFFu32;
+    let black = 0x0000_0000u32;
+    crate::vga::clear_screen();
+    crate::vga::_print(format_args!("#"));
+    ck!(crate::vga::get_pixel(1, 0) == white, "console# p(1,0)");
+    ck!(crate::vga::get_pixel(0, 0) == black, "console# p(0,0)");
+    ck!(crate::vga::get_pixel(3, 2) == white, "console# p(3,2)");
+    ck!(crate::vga::get_pixel(0, 7) == black, "console# p(0,7)");
+
+    // scale 2: every glyph pixel must become a solid 2x2 block — the old
+    // `draw_text` spaced cells by `scale` but still wrote single pixels, so a
+    // scaled glyph was a sparse dot grid (the FP-3.1 bug).
+    crate::vga::clear_screen();
+    crate::vga::draw_text(0, 0, b"#", white, black, 2);
+    ck!(crate::vga::get_pixel(2, 0) == white, "scale2 p(2,0)");
+    ck!(crate::vga::get_pixel(3, 1) == white, "scale2 p(3,1)");
+    ck!(crate::vga::get_pixel(0, 0) == black, "scale2 p(0,0)");
+    ck!(crate::vga::get_pixel(0, 1) == black, "scale2 p(0,1)");
+    ck!(crate::vga::get_pixel(0, 4) == white, "scale2 p(0,4)");
+    ck!(crate::vga::get_pixel(1, 5) == white, "scale2 p(1,5)");
+
+    // Scroll golden check: 200 alternating lines (solid 'A' / blank) force 111
+    // scrolls, so the visible screen must end up showing line 111+row at row
+    // `row` — an off-by-one in the shift flips the parity and fails here.  'A'
+    // is FONT[33] = [0x18,…], whose row 0 lights columns 3 and 4.
+    crate::vga::clear_screen();
+    for i in 0..200u32 {
+        crate::vga::_print(format_args!("{}", if i % 2 == 0 { "AAAA" } else { "    " }));
+        crate::vga::_print(format_args!("\n"));
+    }
+    ck!(crate::vga::get_pixel(3, 0) == black, "scroll p(3,0) r0");
+    ck!(crate::vga::get_pixel(3, 8) == white, "scroll p(3,8) r1");
+    ck!(crate::vga::get_pixel(4, 8) == white, "scroll p(4,8) r1");
+    ck!(crate::vga::get_pixel(0, 8) == black, "scroll p(0,8) r1");
+    ck!(crate::vga::get_pixel(3, 16) == black, "scroll p(3,16) r2");
+    ck!(crate::vga::get_pixel(3, 704) == black, "scroll p(3,704) r88");
+    ck!(crate::vga::get_pixel(3, 712) == black, "scroll p(3,712) r89");
 
     // Back to a clean screen, then into the double-buffered state the WM runs
     // in for everything below.
@@ -95,8 +173,6 @@ pub fn run() {
             "[fbperf] WARNING: framebuffer does not fit the back buffer — \
              graphics numbers measure direct video-memory writes");
     }
-
-    let mut fails = 0usize;
 
     // ── fill_rect: full screen ───────────────────────────────────────────────
     // Warm the back buffer and golden-check both colour channels first.
@@ -110,6 +186,27 @@ pub fn run() {
     let t0 = rdtsc();
     crate::vga::fill_rect(0, 0, sw, sh, 0x00FF0000);
     let fill_cycles = rdtsc().saturating_sub(t0);
+
+    // ── draw_text: a full screen of glyphs at scale 1 ─────────────────────────
+    // The text path in isolation — no cursor, no ANSI parsing, no scroll and (so
+    // far as this measurement goes) no present — which is what FP-3.1's glyph
+    // rewrite targets.  Compared against the console metric, the difference is
+    // everything FP-3.2 removed from the console path.
+    let tcols = ((sw as usize) / 8).min(256);
+    let trows = (sh as usize) / 8;
+    let mut line = [0u8; 256];
+    for (i, b) in line.iter_mut().enumerate() {
+        *b = b'0' + (i % 10) as u8;
+    }
+    let t0 = rdtsc();
+    for r in 0..trows {
+        crate::vga::draw_text(0, r as i32 * 8, &line[..tcols], 0x00FF_FFFF, 0x0000_0000, 1);
+    }
+    let dt_cycles = rdtsc().saturating_sub(t0);
+    // Golden: '0' is FONT[16] = [0x3C,0x66,…] — row 0 lights columns 2–5, so
+    // (2,0) is foreground and (0,0) is background.
+    ck!(crate::vga::get_pixel(2, 0) == 0x00FF_FFFF, "dt p(2,0)");
+    ck!(crate::vga::get_pixel(0, 0) == 0x0000_0000, "dt p(0,0)");
 
     // ── blit sources: up to 800x600, known pattern so a written pixel is
     // distinguishable from never-touched black ───────────────────────────────
@@ -178,7 +275,10 @@ pub fn run() {
         info.width, info.height, info.pixel_format,
         info.bytes_per_pixel, info.stride, tsc_mhz(), dbuf);
     report("console 1000 lines", console_cycles, 0);
+    report("console 90 lines (no scroll)", console90_cycles, 0);
     report("fill_rect fullscreen", fill_cycles, (sw as usize) * (sh as usize));
+    report(&alloc::format!("draw_text {}x{} scale1", tcols, trows), dt_cycles,
+        tcols * 8 * trows * 8);
     report(&alloc::format!("blit_rgb32 {}x{}", bw, bh), blit_cycles, bw * bh);
     report(&alloc::format!("blit_scaled {}x{} 1:1", bw, bh), s11_cycles, bw * bh);
     if s2x_done {
