@@ -9,6 +9,15 @@
 #   gdb                — like headless, but wait for GDB on tcp::1234 (-s -S)
 #                        and keep serial output in a log file (not stdio)
 #
+# Sound: an SB16 is attached when a PipeWire server is reachable (its socket
+# exists), so guest audio — tones, gb/nes/doom PCM — plays through the PC's
+# speakers.  On a machine without one the rig stays silent, exactly as before.
+#
+# Display: windowed modes (debug/release) use the SDL backend.  QEMU's GTK
+# display freezes once the SB16 is attached — the framebuffer keeps updating
+# but the window stops refreshing (serial is unaffected); SDL doesn't have the
+# bug.  headless/gdb stay -display none.
+#
 # The serial port (COM1) is always connected to stdio via the QEMU monitor
 # multiplexer (-serial mon:stdio).  In headless mode that is the only UI.
 #   Ctrl-C     kill the running guest task (works even if it hangs — the
@@ -41,13 +50,13 @@ case "$ARG" in
         ;;
     release)
         PROFILE="release"
-        DISPLAY_ARGS=""
+        DISPLAY_ARGS="-display sdl"
         GDB_ARGS=""
         SERIAL_ARGS="-serial mon:stdio"
         ;;
     debug|"")
         PROFILE="debug"
-        DISPLAY_ARGS=""
+        DISPLAY_ARGS="-display sdl"
         GDB_ARGS=""
         SERIAL_ARGS="-serial mon:stdio"
         ;;
@@ -81,6 +90,13 @@ if [ -f "$ROOT/disk.img" ]; then
     FS_DEVICE="-drive format=raw,file=$ROOT/disk.img,id=fs0,if=none -device virtio-blk-pci,drive=fs0,disable-modern=on"
 fi
 
+# Sound: SB16 → PipeWire.  QEMU aborts at startup if it cannot open the audio
+# backend, so only attach the device when a server socket is actually there.
+AUDIO_ARGS=""
+if [ -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/pipewire-0" ]; then
+    AUDIO_ARGS="-audiodev id=snd0,driver=pipewire -device sb16,audiodev=snd0"
+fi
+
 # Accelerator: KVM when available, TCG otherwise.  Without /dev/kvm QEMU
 # aborts with "Could not access KVM kernel module"; TCG boots the same image,
 # just much slower (expect minutes for WASM spawn/JIT-heavy workloads).
@@ -90,12 +106,21 @@ if [ ! -r /dev/kvm ] && [ ! -w /dev/kvm ]; then
     echo "note: /dev/kvm not available — booting with TCG (slow)" >&2
 fi
 
-echo "booting $IMG  [profile=$PROFILE, accel=$ACCEL${DISPLAY_ARGS:+, headless}]..."
+# -cpu host passes the host CPU through, but KVM-only — TCG rejects it
+# ("CPU model 'host' requires KVM").  TCG gets -cpu max (every emulated
+# feature) so the guest's CPUID still reports SSE4.1/4.2 for the JIT gate.
+# Same split as tools/mcp-qemu.
+CPU_MODEL="max"
+[ "$ACCEL" = "kvm" ] && CPU_MODEL="host"
+
+echo "booting $IMG  [profile=$PROFILE, accel=$ACCEL, cpu=$CPU_MODEL, display=${DISPLAY_ARGS#-display }]..."
 # shellcheck disable=SC2086
 qemu-system-x86_64 \
     -machine accel=$ACCEL,type=q35 \
     -drive format=raw,file="$IMG" \
+    -cpu $CPU_MODEL \
     $FS_DEVICE \
+    $AUDIO_ARGS \
     -m 1G \
     -netdev user,id=net0,hostfwd=tcp::8080-:8080 \
     -device virtio-net-pci,netdev=net0 \
