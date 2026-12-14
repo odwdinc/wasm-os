@@ -473,6 +473,12 @@ static int m_btn, m_btn_prev;        // button mask state (bit0 L, bit1 R, bit2 
 // it; a hold keeps the state down and posts nothing further.
 static unsigned char kdown[32];
 
+// Bindings whose current down the gamepad pass itself posted.  The pass may
+// only release a down it owns: a queue-only binding (Ctrl = fire has no
+// gamepad bit) would otherwise get an up from the level pass every tic while
+// held, cancelling the press before any tic sees the attack.
+static unsigned char kgp_down[32];
+
 static void post_key(int code, int down) {
     event_t ev;
     if ((unsigned)code >= 256) {          // not a DOOM key: post raw, no state
@@ -532,7 +538,12 @@ void I_PollInput(void) {
                 case 0x8005: case 0x8006: continue;
                 default: break;
             }
-            post_key(bind ? bind : a, !rel);
+            int code = bind ? bind : a;
+            // A queue release also ends a gamepad-owned down on the same
+            // binding, so a held gamepad key re-arms on the next poll.
+            if (rel && (unsigned)code < 256)
+                kgp_down[code >> 3] &= (unsigned char)~(1 << (code & 7));
+            post_key(code, !rel);
         } else if (kind == 2) {      // move: a = x, b = y (content-local)
             if (m_have) {
                 dx = a - m_x;
@@ -553,11 +564,22 @@ void I_PollInput(void) {
     // Sampled once per tic and fed as held-state, not edges: post_key only
     // posts on a transition, so a bit set by the queue is already down (no
     // double), a bit the queue missed still posts, and a hold posts nothing
-    // after the first down.  Level-based also survives a press+release
-    // straddling polls, which an edge sampler would drop.
+    // after the first down.  A release is posted only for a down this pass
+    // owns (kgp_down), so it can never cancel a queue-only binding like
+    // Ctrl = fire that has no gamepad bit.
     b = wasm_gamepad_state();
     for (i = 0; i < (int)(sizeof(gp_map) / sizeof(gp_map[0])); i++) {
-        post_key(*gp_map[i].key, (b & gp_map[i].btn) != 0);
+        int k = *gp_map[i].key;
+        int owned = (kgp_down[k >> 3] >> (k & 7)) & 1;
+        if (b & gp_map[i].btn) {
+            if (!owned) {
+                kgp_down[k >> 3] |= (unsigned char)(1 << (k & 7));
+                post_key(k, 1);
+            }
+        } else if (owned) {
+            kgp_down[k >> 3] &= (unsigned char)~(1 << (k & 7));
+            post_key(k, 0);
+        }
     }
 
     if (m_dx || m_dy || m_btn != m_btn_prev) {
