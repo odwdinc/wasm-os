@@ -12,6 +12,7 @@ mod input;
 
 use input::{Event, InputState, INPUT_QUEUE_CAP,
             INPUT_SLOTS, EV_KEY, EV_MOUSE_MOVE, EV_MOUSE_BUTTON,
+            EV_FOCUS, EV_RESIZE, EV_CLOSE, is_lifecycle,
             KEY_UP, KEY_ENTER, MOD_SHIFT, MOD_CTRL};
 
 const FOCUSED: usize = 1;
@@ -71,6 +72,102 @@ fn mouse_move_flood_cannot_starve_keys() {
     }
     assert!(seen_key, "the key must survive a full move queue");
     assert!(s.pop(OTHER).is_none());
+}
+
+#[test]
+fn lifecycle_kinds_are_classified() {
+    // The no-drop rule keys off this, so a mis-numbered constant would silently
+    // re-expose EV_CLOSE to being dropped.
+    assert!(!is_lifecycle(EV_KEY));
+    assert!(!is_lifecycle(EV_MOUSE_MOVE));
+    assert!(!is_lifecycle(EV_MOUSE_BUTTON));
+    assert!(is_lifecycle(EV_FOCUS));
+    assert!(is_lifecycle(EV_RESIZE));
+    assert!(is_lifecycle(EV_CLOSE));
+    // And the codes are distinct from the pre-E4 kinds.
+    assert_eq!(EV_FOCUS, 5);
+    assert_eq!(EV_RESIZE, 6);
+    assert_eq!(EV_CLOSE, 7);
+}
+
+#[test]
+fn close_is_not_dropped_by_a_queue_full_of_keys() {
+    // E4 Sprint 2: the guarantee the protocol depends on.  A queue saturated
+    // with ordinary events must still accept EV_CLOSE — it sacrifices the
+    // oldest ordinary event rather than losing the close.
+    let mut s = InputState::new();
+    for i in 0..INPUT_QUEUE_CAP {
+        assert!(s.push(OTHER, Event { kind: EV_KEY, a: i as u16, b: 0 }), "slot {i}");
+    }
+    assert!(s.push(OTHER, Event { kind: EV_CLOSE, a: 0, b: 0 }),
+            "EV_CLOSE must not be dropped by a full queue");
+    assert_eq!(s.queued(OTHER), INPUT_QUEUE_CAP);
+
+    // The oldest key (a=0) was sacrificed; the rest keep FIFO order …
+    let first = s.pop(OTHER).unwrap();
+    assert_eq!(first, Event { kind: EV_KEY, a: 1, b: 0 });
+    // … and the close is queued at the tail.
+    let mut seen_close = false;
+    for _ in 0..INPUT_QUEUE_CAP - 1 {
+        match s.pop(OTHER).unwrap() {
+            Event { kind: EV_CLOSE, .. } => seen_close = true,
+            _ => {}
+        }
+    }
+    assert!(seen_close, "the close must survive a full key queue");
+    assert!(s.pop(OTHER).is_none());
+}
+
+#[test]
+fn ordinary_events_never_sacrifice_a_lifecycle_event() {
+    // The rule is one-directional: a key must not evict a pending close.
+    let mut s = InputState::new();
+    // Fill with lifecycle events first, then ordinary ones, so both are present.
+    assert!(s.push(OTHER, Event { kind: EV_CLOSE, a: 0, b: 0 }));
+    for i in 0..INPUT_QUEUE_CAP - 1 {
+        assert!(s.push(OTHER, Event { kind: EV_KEY, a: i as u16, b: 0 }), "slot {i}");
+    }
+    // Full, no move to evict, and the incoming event is an ordinary key: it
+    // drops exactly as it always did — it may not evict the close.
+    assert!(!s.push(OTHER, Event { kind: EV_KEY, a: 999, b: 0 }));
+    assert_eq!(s.pop(OTHER).unwrap(), Event { kind: EV_CLOSE, a: 0, b: 0 });
+}
+
+#[test]
+fn lifecycle_event_preferred_over_nothing_but_still_drops_when_all_lifecycle() {
+    // A queue of nothing but lifecycle events has nothing lawfully evictable,
+    // so the incoming one drops — documented, and unreachable in practice
+    // (focus/resize/close are rare; 32 of them pending is not a real state).
+    let mut s = InputState::new();
+    for i in 0..INPUT_QUEUE_CAP {
+        let kind = if i % 3 == 0 { EV_FOCUS } else if i % 3 == 1 { EV_RESIZE } else { EV_CLOSE };
+        assert!(s.push(OTHER, Event { kind, a: i as u16, b: 0 }), "slot {i}");
+    }
+    assert!(!s.push(OTHER, Event { kind: EV_CLOSE, a: 42, b: 0 }));
+    assert_eq!(s.queued(OTHER), INPUT_QUEUE_CAP);
+}
+
+#[test]
+fn move_still_wins_over_lifecycle_eviction_order() {
+    // A move is the cheapest thing to lose, so it goes first even when a
+    // lifecycle event is arriving.
+    let mut s = InputState::new();
+    assert!(s.push(OTHER, Event { kind: EV_KEY, a: 7, b: 0 }));
+    for i in 0..INPUT_QUEUE_CAP - 1 {
+        assert!(s.push(OTHER, Event { kind: EV_MOUSE_MOVE, a: i as u16, b: 0 }), "slot {i}");
+    }
+    assert!(s.push(OTHER, Event { kind: EV_RESIZE, a: 320, b: 200 }));
+    // The oldest move (a=0) was evicted, not the key.
+    let first = s.pop(OTHER).unwrap();
+    assert_eq!(first, Event { kind: EV_KEY, a: 7, b: 0 });
+    let mut seen_resize = false;
+    for _ in 0..INPUT_QUEUE_CAP - 1 {
+        match s.pop(OTHER).unwrap() {
+            Event { kind: EV_RESIZE, a: 320, b: 200 } => seen_resize = true,
+            _ => {}
+        }
+    }
+    assert!(seen_resize, "the resize must survive");
 }
 
 #[test]

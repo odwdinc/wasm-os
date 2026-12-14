@@ -2171,8 +2171,110 @@ fn host_win_attach(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Resu
     let w      = vstack[*vsp - 2] as usize;
     let handle = vstack[*vsp - 3] as usize;
     *vsp -= 3;
+    // E4 epic, Sprint 2: validate **liveness**, as `input_focus` and
+    // `input_push` already do.  Without this a surface could be attached to a
+    // dead or never-spawned slot — one that is never composited and never
+    // detached, so the slot is lost for the boot.  (`surface::attach` only
+    // checks the range.)
+    if handle >= MAX_INSTANCES || !crate::wasm::task::is_task_slot(handle) {
+        return push_result(vstack, vsp, -1);
+    }
     // The wrapper maps pool-exhaustion / bad args to -1.
     push_result(vstack, vsp, surface::attach(handle, w, h) as i64)
+}
+
+/// `win_present() → i32` — `1` if a window server is present (some task holds
+/// GUI mode), else `0`.
+///
+/// This is what makes an app's own `win_open` **safe**: attaching with no
+/// desktop would redirect the app's `fb_blit` into a surface nobody composites,
+/// so `task-run nes.wasm` would render *nothing* at all.  An app probes first
+/// and falls back to the plain global blit path — byte-for-byte today's
+/// behaviour — when there is no desktop.  Reads the same `GUI_TASK_SLOT` the
+/// GUI-stomp guard uses.
+fn host_win_present(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
+    let owned = unsafe { GUI_TASK_SLOT != usize::MAX };
+    push_result(vstack, vsp, if owned { 1 } else { 0 })
+}
+
+/// `win_open(w, h) → i32` — attach a surface of logical size `w × h` to the
+/// **calling** task (self resolved from `CURRENT_TASK_SLOT`, like `task_self`)
+/// and make its `env.fb_blit` redirect into it.
+///
+/// | returns | meaning |
+/// |---|---|
+/// | `≥ 0` | surface index; `fb_blit` is now redirected into it |
+/// | `-1` | no window server present, or zero/oversized dims |
+/// | `-2` | surface pool full (4 slots) |
+/// | `-3` | not a task slot — foreground `run` context |
+///
+/// Fails **loudly** rather than returning a fabricated index (the E1 rule).
+/// `-3` matters because `win_attach` has no such guard: a foreground module
+/// must never own a surface.  See docs/E4_Window_server_protocol.md §3.
+fn host_win_open(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
+    if *vsp < 2 { return Err(InterpError::StackUnderflow); }
+    let h = vstack[*vsp - 1] as usize;
+    let w = vstack[*vsp - 2] as usize;
+    *vsp -= 2;
+
+    let cur = unsafe { CURRENT_TASK_SLOT };
+    if !crate::wasm::task::is_task_slot(cur) {
+        return push_result(vstack, vsp, -3);
+    }
+    // No window server: see `host_win_present`.  Refusing here is what keeps
+    // `task-run nes.wasm` rendering to the real framebuffer.
+    if unsafe { GUI_TASK_SLOT } == usize::MAX {
+        return push_result(vstack, vsp, -1);
+    }
+    if w == 0 || h == 0 || w > surface::SURF_MAX_W || h > surface::SURF_MAX_H {
+        return push_result(vstack, vsp, -1);
+    }
+    // Dims, liveness and GUI presence are all validated above, so the only
+    // remaining failure `attach` can report is a full pool.
+    let idx = surface::attach(cur, w, h);
+    push_result(vstack, vsp, if idx < 0 { -2 } else { idx as i64 })
+}
+
+/// One `win_list` record, 16 bytes, little-endian:
+/// `handle u32 | surf u32 | native_w u16 | native_h u16`.
+const WIN_LIST_RECORD: usize = 16;
+
+/// `win_list(dst, cap) → i32` — copy up to `cap` records of **windowed** tasks
+/// into caller memory; returns the count.  Mirrors `task_list` / `fs_list`
+/// (read-only snapshot, no mailbox contention).
+///
+/// This is the window server's discovery source and what retires the WM's
+/// hardcoded `GUI_APPS` table: the desktop enumerates windowed tasks instead of
+/// matching names.  Only live tasks appear — a dying task's surface is detached
+/// in the `destroy` funnel, so it drops out of the list by itself.
+fn host_win_list(vstack: &mut [i64], vsp: &mut usize, mem: &mut [u8]) -> Result<(), InterpError> {
+    if *vsp < 2 { return Err(InterpError::StackUnderflow); }
+    let cap = vstack[*vsp - 1] as usize;
+    let dst = vstack[*vsp - 2] as usize;
+    *vsp -= 2;
+
+    let avail = match mem.get(dst..) {
+        Some(s) => s.len(),
+        None => return push_result(vstack, vsp, -3),
+    };
+    let max_entries = cap.min(avail / WIN_LIST_RECORD);
+
+    let mut written = 0usize;
+    let mut buf = [0u8; WIN_LIST_RECORD];
+    for task in 0..MAX_INSTANCES {
+        if written >= max_entries { break; }
+        // Surfaces detach on task death, so this is live tasks only.
+        let Some(idx) = surface::surface_of_task(task) else { continue; };
+        let (sw, sh) = surface::dims(idx);
+        buf.fill(0);
+        buf[..4].copy_from_slice(&(task as u32).to_le_bytes());
+        buf[4..8].copy_from_slice(&(idx as u32).to_le_bytes());
+        buf[8..10].copy_from_slice(&(sw as u16).to_le_bytes());
+        buf[10..12].copy_from_slice(&(sh as u16).to_le_bytes());
+        mem[dst + written * WIN_LIST_RECORD..][..WIN_LIST_RECORD].copy_from_slice(&buf);
+        written += 1;
+    }
+    push_result(vstack, vsp, written as i64)
 }
 
 /// `win_blit(surf, dx, dy, dw, dh) → i32` — composite GUI surface `surf` into
@@ -2506,6 +2608,11 @@ pub fn init_host_fns() {
     register_host("env", "win_attach",  host_win_attach);
     register_host("env", "win_blit",    host_win_blit);
     register_host("env", "win_version", host_win_version);
+    // E4 epic (Sprint 2): the app↔WM window protocol's declare plane —
+    // registry 78 → 81 of 96.  See docs/E4_Window_server_protocol.md §3.
+    register_host("env", "win_present", host_win_present);
+    register_host("env", "win_open",    host_win_open);
+    register_host("env", "win_list",    host_win_list);
     register_host("env", "fs_list",      host_fs_list);
     register_host("env", "console_read", host_console_read);
     register_host("env", "input_focus",  host_input_focus);

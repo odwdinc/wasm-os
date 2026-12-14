@@ -38,7 +38,9 @@
 pub const INPUT_SLOTS: usize = 8;
 
 /// Events per task queue.  A console window draining every frame never comes
-/// close; overflow drops the incoming event (see module docs).
+/// close; on overflow the queue evicts its oldest mouse move, then (for a
+/// *lifecycle* event only) its oldest ordinary event, and otherwise drops the
+/// incoming one — see [`EventQueue::first_evictable`].
 pub const INPUT_QUEUE_CAP: usize = 32;
 
 // ── Event encoding ────────────────────────────────────────────────────────────
@@ -61,6 +63,39 @@ pub const EV_MOUSE_BUTTON: u16 = 3;
 /// input through.  Gamepad events are state, never queued.
 #[allow(dead_code)] // unused in host-test builds
 pub const EV_GAMEPAD: u16 = 4;
+
+// ── Window-lifecycle events (E4 epic, Sprint 2) ──────────────────────────────
+//
+// WM → app notifications riding the *existing* per-task input queues: no new
+// transport, and `env.input_push` already forwards any `kind` unmodified.  See
+// the protocol spec, docs/E4_Window_server_protocol.md §4.
+
+/// Window focus change: `a` = 1 gained / 0 lost, `b` unused.  Pushed alongside
+/// `env.input_focus` so an app can pause animation or show a caret.
+#[allow(dead_code)]
+pub const EV_FOCUS: u16 = 5;
+/// Window content resize: `a` = new content width, `b` = new content height.
+/// **WM-driven** — the WM owns window geometry, computes the new content size
+/// and updates its own record in the same step; the app re-attaches
+/// (`SurfaceState::attach` re-attaches in place).  Content-driven resize (the
+/// app asking for a size) is a *request* and belongs on the IPC plane, which
+/// E4's core deliberately does not use.
+#[allow(dead_code)]
+pub const EV_RESIZE: u16 = 6;
+/// Window close request: advisory only.  The WM kills the task on window close
+/// regardless, so a task that ignores this is closed exactly as before — this
+/// is a courtesy for apps that want to clean up and exit themselves, not a new
+/// responsibility.  Unlike the kinds above it **must not be dropped** by a full
+/// queue; see [`InputState::push`].
+#[allow(dead_code)]
+pub const EV_CLOSE: u16 = 7;
+
+/// True for the window-lifecycle kinds (focus / resize / close).  They are rare
+/// and must survive a full queue, so [`InputState::push`] will sacrifice an
+/// ordinary event rather than them.
+pub fn is_lifecycle(kind: u16) -> bool {
+    matches!(kind, EV_FOCUS | EV_RESIZE | EV_CLOSE)
+}
 
 /// Printable characters use their ASCII code in the key event's `a` field.
 /// Special keys use codes ≥ 0x8000 so they never collide with ASCII.
@@ -150,13 +185,31 @@ impl EventQueue {
     }
 
     /// Offset (counted from `head`) of the oldest queued mouse **move**, or
-    /// `None` when the queue holds none.  Used by the queue-fairness rule in
-    /// [`InputState::push`]: a move is the only event type a full queue may
-    /// sacrifice to let a key in.
+    /// `None` when the queue holds none.
     fn first_move(&self) -> Option<usize> {
         (0..self.len).find(|k| {
             self.evs[(self.head + k) % INPUT_QUEUE_CAP].kind == EV_MOUSE_MOVE
         })
+    }
+
+    /// Offset of the event a **full** queue may sacrifice to let `incoming` in,
+    /// or `None` when nothing may be dropped.
+    ///
+    /// Order matters.  First the oldest mouse **move** — its loss is harmless,
+    /// the cursor position is a latest-wins sample.  Then, for a *lifecycle*
+    /// event only, the oldest ordinary event: `EV_CLOSE` must never be dropped
+    /// while the queue still holds a key or a button (E4 epic, Sprint 2 — a
+    /// lost close would leave a window hanging).  An ordinary event never
+    /// sacrifices a lifecycle one, and a queue of nothing but lifecycle events
+    /// has nothing to give, so the incoming event is dropped there.
+    fn first_evictable(&self, incoming_is_lifecycle: bool) -> Option<usize> {
+        if let Some(k) = self.first_move() { return Some(k); }
+        if incoming_is_lifecycle {
+            return (0..self.len).find(|k| {
+                !is_lifecycle(self.evs[(self.head + k) % INPUT_QUEUE_CAP].kind)
+            });
+        }
+        None
     }
 
     /// Remove the element `offset` places behind `head`, shifting everything
@@ -241,7 +294,7 @@ impl InputState {
         if handle >= INPUT_SLOTS { return false; }
         let q = &mut self.queues[handle];
         if q.len == INPUT_QUEUE_CAP {
-            match q.first_move() {
+            match q.first_evictable(is_lifecycle(ev.kind)) {
                 Some(offset) => q.remove_at(offset),
                 None         => return false,
             }

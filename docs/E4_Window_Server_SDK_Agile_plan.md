@@ -1,8 +1,10 @@
 # Epic E4 — Window Server & Client SDK (App↔WM Protocol)
 
-> **Status:** In progress — **Sprint 1 (protocol spec) complete 2026-12-14**;
-> the spec is [E4_Window_server_protocol.md](E4_Window_server_protocol.md) and is
-> **proposed, not implemented** (no code has changed for it yet).
+> **Status:** In progress — **Sprint 1 (protocol spec) and Sprint 2 (the declare
+> plane) complete 2026-12-14**; spec:
+> [E4_Window_server_protocol.md](E4_Window_server_protocol.md), work log:
+> [E4_work.md](E4_work.md). Sprint 4's WM-side discovery — what actually retires
+> `GUI_APPS` — is still ahead.
 > (Derived from a deferred-work audit, 2026-12-11.)
 > **Priority:** **P2 — architectural unification.**
 > **Consolidates deferred work from:** the WM and DE "out of scope (later epics)"
@@ -90,13 +92,23 @@ desktop a platform rather than a demo.
   `win.next_event`, `win.close`). — Shape specified in §8; the crate is
   Sprint 3's.
 
-### Sprint 2 — Kernel window-server host fns
-- Add/reshape host fns so an app can: create/destroy a window, attach a content
+### Sprint 2 — Kernel window-server host fns ✅ **done 2026-12-14**
+- ~~Add/reshape host fns so an app can: create/destroy a window, attach a content
   surface, push a frame, poll events, and query focus/resize — replacing the
   current `win_attach`/`win_blit`/`win_version` + `input_push`/`input_next` +
-  `console_read` grab-bag with a coherent API.
-- Keep the existing paths working during migration (the NES/DOOM/GB golden paths
-  must not regress).
+  `console_read` grab-bag with a coherent API.~~
+  **Shipped as three *additive* fns, not a replacement** — `win_present`,
+  `win_open` (self-attach) and `win_list` — because the spec's three-plane
+  design reuses the existing surface pool and input queues rather than
+  superseding them. Registry 78 → **81**/96. `win_attach` also gained the
+  liveness guard the spec recorded as trap F1. Events arrived as three new kind
+  codes on the existing queues (`EV_FOCUS`/`EV_RESIZE`/`EV_CLOSE`), which cost
+  **three constants** — `host_input_push` forwards any kind unmodified.
+- ~~Keep the existing paths working during migration (the NES/DOOM/GB golden paths
+  must not regress).~~ **Verified:** NES golden frame-12 exact
+  (`nz=32272 cks=17e70da5`, 157/157, `ops/frame=0`, 16–17 ms/frame), plus
+  `SELFTEST PASS`, `DE_SELFTEST PASS`, `DE_PROBE PASS` and a new
+  **`WIN_PROBE PASS`** (14 checks).
 
 ### Sprint 3 — Client SDK + migrate one app
 - Build the SDK crate; migrate **one** app (suggest `kbdtest` or a new `wmtest`

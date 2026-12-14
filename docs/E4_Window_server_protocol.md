@@ -1,7 +1,8 @@
 # E4 — The app↔WM window protocol
 
-> **Status:** Sprint 1 spec — **proposed, not yet implemented.** No kernel or
-> userland code has changed for this document.
+> **Status:** Sprint 1 spec written, **Sprint 2 (the declare plane) implemented.**
+> Work log: [E4_work.md](E4_work.md). Sprint 4's WM-side discovery — the sprint
+> that actually retires `GUI_APPS` — is still ahead.
 > Plan: [E4_Window_Server_SDK_Agile_plan.md](E4_Window_Server_SDK_Agile_plan.md).
 > Substrate: [E7](E7_IPC_work.md) (Sprints 1–3 landed), DE epic Sprint 3's surface
 > pool and Sprint 4's input routing.
@@ -129,9 +130,9 @@ the task windowed.
 | `-2` | surface pool full (4 slots) |
 | `-3` | not a task slot (called from foreground `run` context) |
 
-Fails **loudly** rather than returning a fabricated index — the E1 rule. Note
-this is *stricter* than today's `win_attach`, which does **not** validate
-liveness (see §7, finding F1).
+Fails **loudly** rather than returning a fabricated index — the E1 rule. The
+`-3` is the liveness guard that §7/F1 records `win_attach` was missing until
+Sprint 2 added it there too.
 
 ### `env.win_list(cap) → i32`
 Copy up to `cap` records of windowed tasks into caller memory; return the count.
@@ -246,11 +247,13 @@ app. The core protocol has none, and keeping it that way is the point.
 These are properties of the machinery the protocol is built on. A future sprint
 that violates one will produce a silent bug, not a crash.
 
-- **F1 — `win_attach` does not validate liveness.** It checks
-  `task < TASK_SLOTS` only, unlike `input_focus` and `input_push`, which both
-  check `is_task_slot`. You can attach a surface to a dead or never-spawned slot.
-  Harmless today (the WM only passes live handles); **`win_open` must not
-  inherit it** — hence its `-3`.
+- **F1 — ~~`win_attach` does not validate liveness.~~ FIXED in Sprint 2.** It
+  used to check `task < TASK_SLOTS` only, unlike `input_focus` and `input_push`,
+  which both check `is_task_slot` — so a surface could be attached to a dead or
+  never-spawned slot, one that is never composited *and* never detached (lost for
+  the boot). Harmless in practice because only the WM called it, with live
+  handles. `host_win_attach` now validates liveness, and `win_open`'s `-3` is the
+  same guard for foreground `run` context. Covered by `win_probe` check 7.
 - **F2 — `win_version` is zeroed on detach and reads 0 out of range.** The
   module doc claiming version is "bumped on detach so a WM can read final pixels"
   is **wrong** (`detach_idx` resets it; there are no pixels after detach). The WM
