@@ -184,9 +184,18 @@ question, no round trip.
 ### Close is cooperative, with the old path as fallback
 
 On window close the WM pushes `EV_CLOSE` **and still kills the task** on the
-existing path. A task that honours `EV_CLOSE` exits cleanly; one that ignores it
-is killed exactly as today. Backwards compatible by construction — this is a
-notification, not a new responsibility.
+existing path. Backwards compatible by construction — this is a notification, not
+a new responsibility.
+
+**This is notification-only as written, and an earlier draft here claimed
+otherwise.** That draft said "a task that honours `EV_CLOSE` exits cleanly; one
+that ignores it is killed exactly as today" — which cannot both be true. If the
+WM pushes and kills in the same step the task is destroyed before it is ever
+scheduled to drain its queue, so *no* task can honour the event. Honouring it
+would need the WM to mark the window closing and defer the kill by at least one
+frame, which is machinery the protocol does not specify and no app needs (see the
+status note below). Until such a grace period exists, treat `EV_CLOSE` as "the
+window is going away".
 
 ### One thing to fix when these land
 
@@ -196,6 +205,39 @@ for moves and wrong for `EV_CLOSE`: a dropped close means the window never close
 gracefully. Lifecycle kinds (5/6/7) are rare and must not be lost — make a full
 queue evict an *older same-class* event instead. Refinement, not a blocker; noted
 so it is not forgotten.
+
+**Done in E4 Sprint 2** (`kernel/src/wasm/input.rs::first_evictable`) — with one
+deviation: a lifecycle arrival evicts the oldest *ordinary* event, not an older
+same-class one, because a queue of nothing but lifecycle events would otherwise
+drop the newcomer. The rule is one-directional (an ordinary event never sacrifices
+a lifecycle one). Host tests: `wasm-test/tests/input.rs`, 22/22.
+
+### Implementation status: the event plane has no producer yet
+
+As of E4 Sprint 4 the three lifecycle kinds are **kernel plumbing only**. The
+kernel defines them, the queue protects them, and tests pin that — but **nothing
+in the system sends one**. `userland/wm/src/lib.rs` pushes exactly two kinds,
+`EV_MOUSE_MOVE` (2) and `EV_MOUSE_BUTTON` (3); `EV_FOCUS`/`EV_RESIZE`/`EV_CLOSE`
+have no call site anywhere, and no app reads them. So Sprint 2's no-drop rule is
+currently guaranteeing delivery of events that are never produced.
+
+Measured before deciding to wire it, and the answer is that **no consumer needs
+it today**:
+
+- **`EV_RESIZE`** — resizing a window bound to `nes`/`gb`/`doom` needs nothing
+  from the app. The WM owns geometry, the app keeps blitting its fixed native
+  size into its surface, and `blit_scaled_nearest` letterboxes the result. A
+  consumer would only matter for a *resizeable* app, and none exists.
+- **`EV_FOCUS`** — its stated use is pausing animation or showing a caret. None
+  of the three emulators pauses when unfocused, and there is no text input.
+- **`EV_CLOSE`** — see the contradiction above; as specified it is
+  notification-only, and none of the three apps has anything to flush.
+
+Wiring the WM side would be implementing a spec section with no reader. That is
+the third epic-plan premise to fail contact with the code (after E4's "IPC for
+events" and E7's module caching), so it is recorded here rather than built. The
+kernel half stays: it is cheap, tested, and the moment a resizeable or
+focus-sensitive app appears the events are waiting.
 
 ---
 

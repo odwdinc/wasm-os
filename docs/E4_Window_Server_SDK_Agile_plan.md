@@ -110,10 +110,28 @@ desktop a platform rather than a demo.
   `SELFTEST PASS`, `DE_SELFTEST PASS`, `DE_PROBE PASS` and a new
   **`WIN_PROBE PASS`** (14 checks).
 
-### Sprint 3 — Client SDK + migrate one app
+### Sprint 3 — Client SDK + migrate one app ◐ **measured 2026-12-14, deferred**
 - Build the SDK crate; migrate **one** app (suggest `kbdtest` or a new `wmtest`
   probe) to the new protocol end-to-end as the reference implementation.
 - Verify events route correctly (focus, resize, close) and frames composite.
+
+**Measured, and the crate is not worth building as specified.** What an app
+actually shares today is one function, `declare_window()`, duplicated verbatim
+between `nes-wasm` and `gb-wasm` — 13 lines differing only in two size constants
+and a log tag. An SDK reduces each to a single call, saving ~12 lines per Rust
+app, and **cannot help `doom` at all** (C, reached through its own `extern`
+decls in `i_wasm.c`). The plan's wider SDK vision — content push, event channels,
+input methods as exported functions — describes a protocol whose request plane is
+already deferred and whose event plane has **no producer** (see
+[E4_Window_server_protocol.md](E4_Window_server_protocol.md) § Implementation
+status): nothing sends `EV_FOCUS`/`EV_RESIZE`/`EV_CLOSE`, so "verify events route
+correctly" has nothing to verify.
+
+That leaves a crate wrapping two host calls to save two dozen lines. Revisit when
+a *third* consumer appears, or when an app needs the event plane for real — a
+resizeable window or a focus-sensitive app. Success criterion 2 ("a client SDK
+crate exists and at least one app uses it end-to-end") is **not met** by this
+measurement and should be re-scoped rather than satisfied with a wrapper.
 
 ### Sprint 4 — Auto-discovery (retire the manual table) ✅ **done 2026-12-14**
 - ~~Replace the hardcoded `GUI_APPS` table with **discovery**: the WM attaches a
@@ -153,12 +171,20 @@ desktop a platform rather than a demo.
 
 ## Success criteria
 
-1. A written app↔WM window protocol spec exists.
-2. A client SDK crate exists and at least one app uses it end-to-end.
-3. An app can create a window, push frames, and receive keyboard/mouse/focus/
-   resize/close events through the new protocol.
-4. `GUI_APPS` is retired — a new GUI app is windowed with **no WM source edit**.
-5. NES/DOOM/GB golden paths and `qemu_test_de` stay green.
+1. ✅ A written app↔WM window protocol spec exists.
+2. ✗ **Not met — re-scope rather than satisfy.** A client SDK crate would wrap two
+   host calls to save ~12 lines in each of two Rust apps and cannot help the C
+   app; measured in Sprint 3 above. The wart it was meant to remove (item 4.2,
+   "adding a framebuffer app is a WM edit") is gone by a better route — the app
+   declares its own window.
+3. ◐ **Half met.** An app can create a window, push frames, and receive
+   keyboard/mouse events. `focus`/`resize`/`close` exist in the kernel and are
+   queue-protected, but **nothing produces them** — see
+   [E4_Window_server_protocol.md](E4_Window_server_protocol.md) § Implementation
+   status. No app consumes them either.
+4. ✅ `GUI_APPS` is retired — a new GUI app is windowed with **no WM source edit**.
+5. ✅ NES/DOOM/GB golden paths green; `qemu_test_de` green (its GUI-stomp subject
+   moved to `userland/test/stomp.wasm` when `nes` began declaring its own window).
 
 ---
 
