@@ -29,15 +29,16 @@ pub fn run(argv: &[&str]) {
 
         let d = ipc::dump(slot);
 
-        // Callee side: one mailbox per slot (keyed by callee).  A request
-        // survives a caller timeout (Sprint 0 behaviour) — `ipc dump` is
-        // where you see the stale one.
+        // Callee side: one mailbox queue per slot (keyed by callee), head
+        // first.  A request survives a caller timeout until E7 Sprint 2 adds
+        // withdrawal — `ipc dump` is where you see the stale one, and the
+        // depth is how you tell a busy service from a poisoned one.
         if d.req_valid {
             let argc = d.argc.min(ipc::MAX_IPC_ARGS);
             let fname = core::str::from_utf8(&d.func_name[..d.func_len.min(ipc::MAX_IPC_NAME)])
                 .unwrap_or("?");
-            crate::print!("    mailbox: request from slot {} - func \"{}\", argc {}",
-                d.caller_slot, fname, argc);
+            crate::print!("    mailbox: {} queued, head from slot {} - func \"{}\", argc {}",
+                d.queued, d.caller_slot, fname, argc);
             for i in 0..argc {
                 crate::print!(" {}", d.args[i]);
             }

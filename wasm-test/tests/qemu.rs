@@ -629,7 +629,7 @@ fn qemu_test_ipc() -> Result<(), Error> {
     harness.send_line("ipc dump")?;
     let dump = cap_str(&harness.expect_capture(dump_re)?, 1);
     assert!(dump.contains(&format!("slot {} (ipc_srv.wasm):", srv2)), "dump:\n{}", dump);
-    assert!(dump.contains(&format!("mailbox: request from slot {} - func \"add\", argc 2 3 4", cli2)), "dump:\n{}", dump);
+    assert!(dump.contains(&format!("mailbox: 1 queued, head from slot {} - func \"add\", argc 2 3 4", cli2)), "dump:\n{}", dump);
     assert!(dump.contains(&format!("blocked: waiting on slot {},", srv2)), "dump:\n{}", dump);
 
     harness.expect_literal("IPC_CLI timeout = -3")?;       // 5 s deadline
@@ -651,7 +651,7 @@ fn qemu_test_ipc() -> Result<(), Error> {
     harness.expect_literal("IPC_CLI status = -4")?;
     harness.expect_literal("IPC_CLI TIMEOUT OK")?;
 
-    // ── 5. Mailbox busy (-5): timeout leaves the request stale ────────────────
+    // ── 5. Request queue (E7 Sprint 1): a resubmit queues, it is not -5 ───────
     // (srv3 died in phase 4; the queue is empty again.)
     harness.send_line("ipc_srv 2")?;
     let srv4 = num(&cap_str(&harness.expect_capture(spawn_srv)?, 1));
@@ -660,21 +660,52 @@ fn qemu_test_ipc() -> Result<(), Error> {
     harness.expect_literal("IPC_CLI timeout = -3")?;      // call #1: deadline expired
 
     // While the client sleeps (its 2 s window), the stale request still sits
-    // in srv4's mailbox — the caller is alive, so its destroy hasn't swept
-    // it (timeout ≠ cancellation, Sprint 0 behaviour).
+    // in srv4's queue — the caller is alive, so its destroy hasn't swept it
+    // (withdrawing a timed-out request is E7 Sprint 2).
     harness.send_line("ipc dump")?;
     let dump = cap_str(&harness.expect_capture(dump_re)?, 1);
     assert!(dump.contains(&format!("slot {} (ipc_srv.wasm):", srv4)), "dump:\n{}", dump);
-    assert!(dump.contains(&format!("mailbox: request from slot {} - func \"add\", argc 2 3 4", cli4)), "dump:\n{}", dump);
+    assert!(dump.contains(&format!("mailbox: 1 queued, head from slot {} - func \"add\", argc 2 3 4", cli4)), "dump:\n{}", dump);
 
-    // Call #2, client still alive: the resubmit is rejected — busy.
-    harness.expect_literal("IPC_CLI busy = -5")?;
-    harness.expect_literal("IPC_CLI status = -5")?;
-    harness.expect_literal("IPC_CLI BUSY OK")?;
+    // Call #2, client still alive: **accepted** — it queues behind the stale
+    // request instead of being rejected -5 — and times out along with it,
+    // because the hang server never answers.
+    harness.expect_literal("IPC_CLI queued = -3")?;
+    harness.expect_literal("IPC_CLI status = -3")?;
+    harness.expect_literal("IPC_CLI QUEUE OK")?;
 
-    // ── Cleanup ───────────────────────────────────────────────────────────────
+    // ── 6. Two callers, one callee (E7 Sprint 1's headline) ───────────────────
+    // Both block on the hang server at once, so the mailbox reads depth 2.
+    // Before the queue the second caller was rejected -5 on every call.
     harness.send_line(&format!("task-kill {}", srv4))?;
     assert_eq!(num(&cap_str(&harness.expect_capture(killed)?, 1)), srv4);
+    harness.send_line("ipc_srv 2")?;
+    let srv5 = num(&cap_str(&harness.expect_capture(spawn_srv)?, 1));
+    harness.send_line("ipc_cli 2")?;                      // caller A
+    let cli_a = num(&cap_str(&harness.expect_capture(spawn_cli)?, 1));
+    harness.send_line("ipc_cli 2")?;                      // caller B — queues behind A
+    let cli_b = num(&cap_str(&harness.expect_capture(spawn_cli)?, 1));
+    assert_ne!(cli_a, cli_b, "both clients landed in pool slot {}", cli_a);
+    settle();  // let both block before the dump inspects them
+
+    harness.send_line("ipc dump")?;
+    let dump = cap_str(&harness.expect_capture(dump_re)?, 1);
+    assert!(dump.contains("mailbox: 2 queued"), "dump:\n{}", dump);
+    // Both callers wait on the same server.  Which one is at the head depends
+    // on scheduling (the shell's turn can precede a fresh task's first
+    // instruction), so count the waiters rather than ordering them.
+    let waiting = dump.matches(&format!("blocked: waiting on slot {},", srv5)).count();
+    assert_eq!(waiting, 2, "expected both callers blocked on slot {}, dump:\n{}", srv5, dump);
+
+    // Killing the server releases both waiters (-4 each).
+    harness.send_line(&format!("task-kill {}", srv5))?;
+    assert_eq!(num(&cap_str(&harness.expect_capture(killed)?, 1)), srv5);
+    harness.expect_literal("IPC_CLI timeout = -4")?;
+    harness.expect_literal("IPC_CLI timeout = -4")?;
+    harness.expect_literal("IPC_CLI TIMEOUT OK")?;
+    harness.expect_literal("IPC_CLI TIMEOUT OK")?;
+
+    // ── Cleanup ───────────────────────────────────────────────────────────────
     harness.send_line("tasks")?;
     harness.expect_literal("(no tasks)")?;
     harness.expect_literal("> ")?;

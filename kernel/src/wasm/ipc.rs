@@ -1,6 +1,6 @@
 //! Kernel-mediated inter-task RPC (IPC) — mailbox state machine.
 //!
-//! One [`IpcMailbox`] per engine pool slot (keyed by *callee*) plus one
+//! One [`IpcQueue`] per engine pool slot (keyed by *callee*) plus one
 //! [`IpcBlocked`] record per slot (keyed by *caller*).  The caller side
 //! submits a request and becomes blocked; the callee polls its own mailbox
 //! (`recv_pending` / `argc` / `arg` / `copy_func_name`), dispatches via
@@ -8,6 +8,12 @@
 //! [`pump`] expires deadlines; [`cancel_waiters`] (called from
 //! `engine::destroy`) unblocks everyone waiting on a dead slot with
 //! [`ERR_DEAD`].
+//!
+//! Since E7 Sprint 1 a callee mailbox is a **queue** of up to
+//! [`MAX_IPC_QUEUE`] requests, served FIFO, so several callers can have a
+//! request in flight to one service instead of the second one getting
+//! [`ERR_BUSY`].  The host-fn ABI is unchanged: the callee still peeks the
+//! head and answers it.
 //!
 //! # Purity
 //!
@@ -24,6 +30,14 @@
 
 /// Number of IPC slots — must match `engine::MAX_INSTANCES` (asserted there).
 pub const IPC_SLOTS: usize = 8;
+
+/// Outstanding requests one callee mailbox holds (E7 Sprint 1).  A blocked
+/// caller is not running, so it can never queue a second request — the queue
+/// fills only with *distinct* callers, and 4 is a service's realistic
+/// concurrency (a window server answering a few apps at once).  The 5th gets
+/// [`ERR_BUSY`] rather than unbounded BSS.  `shortcut: 4 is a guess, not a
+/// measurement — raise it if a real service ever reports -5 under load.`
+pub const MAX_IPC_QUEUE: usize = 4;
 
 /// Max i32 arguments per request (mirrors `task::MAX_TASK_ARGS`).
 pub const MAX_IPC_ARGS: usize = 8;
@@ -45,8 +59,10 @@ pub const ERR_SELF: i32 = -2;
 pub const ERR_TIMEOUT: i32 = -3;
 /// The callee task died while the caller was blocked.
 pub const ERR_DEAD: i32 = -4;
-/// The callee mailbox already holds an outstanding request (one request per
-/// callee in v1; the request stays until the callee responds to it or dies).
+/// The callee mailbox queue is full — all [`MAX_IPC_QUEUE`] slots hold an
+/// outstanding request from a *different* caller (a caller that is already
+/// blocked cannot submit another).  E7 Sprint 1 turned this from "one request
+/// per callee" into "queue full".
 pub const ERR_BUSY: i32 = -5;
 /// A `(ptr, len)` argument fell outside the caller's linear memory.
 #[allow(dead_code)] // unused in host-test builds
@@ -73,11 +89,12 @@ pub const NO_DEADLINE: u64 = u64::MAX;
 
 // ── State ─────────────────────────────────────────────────────────────────────
 
-/// One request/response slot, keyed by *callee* pool slot.
+/// One queued request in a callee mailbox (E7 Sprint 1 — was the whole
+/// mailbox; the per-request `result`/`status` fields went with it, since
+/// `respond` copies the payload straight into the caller's blocked record and
+/// nothing ever read them back off the request).
 #[derive(Clone, Copy)]
-pub struct IpcMailbox {
-    /// `true` while a request is outstanding (the callee should poll).
-    pub req_valid:  bool,
+pub struct IpcRequest {
     /// Pool slot of the blocked caller.
     pub caller_slot: usize,
     /// Requested export name (truncated to [`MAX_IPC_NAME`]).
@@ -86,12 +103,72 @@ pub struct IpcMailbox {
     /// i32 arguments, zero-padded to [`MAX_IPC_ARGS`].
     pub args:       [i32; MAX_IPC_ARGS],
     pub argc:       usize,
-    /// Response payload written by [`IpcState::respond`].
-    pub result:     i64,
-    /// Always [`OK`] for a delivered request (errors happen before submit).
-    /// Read by the `ipc dump` debug command (IPC epic, Sprint 2).
-    #[allow(dead_code)]
-    pub status:     i32,
+}
+
+impl IpcRequest {
+    /// An empty request (queue filler; never read while `len` is 0).
+    const fn blank() -> Self {
+        IpcRequest {
+            caller_slot: usize::MAX,
+            func_name:   [0u8; MAX_IPC_NAME],
+            func_len:    0,
+            args:        [0i32; MAX_IPC_ARGS],
+            argc:        0,
+        }
+    }
+}
+
+/// A callee's mailbox: a FIFO of outstanding requests (E7 Sprint 1).  The
+/// callee peeks the head, answers it, and the next request becomes the head.
+#[derive(Clone, Copy)]
+pub struct IpcQueue {
+    reqs: [IpcRequest; MAX_IPC_QUEUE],
+    len:  usize,
+}
+
+impl IpcQueue {
+    /// An empty mailbox.
+    const fn blank() -> Self {
+        IpcQueue { reqs: [IpcRequest::blank(); MAX_IPC_QUEUE], len: 0 }
+    }
+
+    /// Append at the tail; `false` when full (the caller gets [`ERR_BUSY`]).
+    fn push(&mut self, req: IpcRequest) -> bool {
+        if self.len >= MAX_IPC_QUEUE { return false; }
+        self.reqs[self.len] = req;
+        self.len += 1;
+        true
+    }
+
+    /// The request the callee is looking at, or `None` when idle.
+    fn head(&self) -> Option<&IpcRequest> {
+        if self.len == 0 { None } else { Some(&self.reqs[0]) }
+    }
+
+    /// Drop the head — the callee has answered it, so the next request (if
+    /// any) is now the one to serve.
+    fn pop(&mut self) {
+        if self.len == 0 { return; }
+        for i in 0..self.len - 1 { self.reqs[i] = self.reqs[i + 1]; }
+        self.len -= 1;
+    }
+
+    /// Drop every request whose caller is `slot` (that caller died); returns
+    /// how many went.  Used by [`IpcState::cancel_waiters`].
+    fn remove_caller(&mut self, slot: usize) -> usize {
+        let mut out = 0;
+        let mut i = 0;
+        while i < self.len {
+            if self.reqs[i].caller_slot == slot {
+                for j in i..self.len - 1 { self.reqs[j] = self.reqs[j + 1]; }
+                self.len -= 1;
+                out += 1;
+            } else {
+                i += 1;
+            }
+        }
+        out
+    }
 }
 
 /// Per-caller blocked record, keyed by *caller* pool slot.
@@ -112,22 +189,6 @@ pub struct IpcBlocked {
     pub result:      i64,
 }
 
-impl IpcMailbox {
-    /// An empty mailbox (no outstanding request).
-    pub const fn blank() -> Self {
-        IpcMailbox {
-            req_valid:   false,
-            caller_slot: usize::MAX,
-            func_name:   [0u8; MAX_IPC_NAME],
-            func_len:    0,
-            args:        [0i32; MAX_IPC_ARGS],
-            argc:        0,
-            result:      0,
-            status:      OK,
-        }
-    }
-}
-
 impl IpcBlocked {
     /// A clear record (task not blocked; status resets to [`OK`]).
     pub const fn blank() -> Self {
@@ -141,10 +202,10 @@ impl IpcBlocked {
     }
 }
 
-/// All IPC state: one mailbox plus one blocked record per pool slot.
+/// All IPC state: one mailbox queue plus one blocked record per pool slot.
 #[derive(Clone, Copy)]
 pub struct IpcState {
-    mailboxes: [IpcMailbox; IPC_SLOTS],
+    mailboxes: [IpcQueue; IPC_SLOTS],
     blocked:   [IpcBlocked;  IPC_SLOTS],
 }
 
@@ -152,7 +213,7 @@ impl IpcState {
     /// Zeroed state (no requests, nobody blocked).
     pub const fn new() -> Self {
         IpcState {
-            mailboxes: [IpcMailbox::blank(); IPC_SLOTS],
+            mailboxes: [IpcQueue::blank(); IPC_SLOTS],
             blocked:   [IpcBlocked::blank();  IPC_SLOTS],
         }
     }
@@ -175,7 +236,7 @@ impl IpcState {
         if caller == callee {
             return self.note_error(caller, ERR_SELF);
         }
-        if self.mailboxes[callee].req_valid {
+        if self.mailboxes[callee].len >= MAX_IPC_QUEUE {
             return self.note_error(caller, ERR_BUSY);
         }
         if args.len() > MAX_IPC_ARGS {
@@ -199,16 +260,14 @@ impl IpcState {
         let mut mbox_args = [0i32; MAX_IPC_ARGS];
         mbox_args[..args.len()].copy_from_slice(args);
 
-        self.mailboxes[callee] = IpcMailbox {
-            req_valid:   true,
+        let pushed = self.mailboxes[callee].push(IpcRequest {
             caller_slot: caller,
             func_name:   name,
             func_len:    len,
             args:        mbox_args,
             argc:        args.len(),
-            result:      0,
-            status:      OK,
-        };
+        });
+        debug_assert!(pushed); // the ERR_BUSY check above bounds the queue
         self.blocked[caller] = IpcBlocked {
             blocked:     true,
             callee_slot: callee,
@@ -268,8 +327,11 @@ impl IpcState {
     ///
     /// The walk follows the *callee's* chain: a blocked task never runs
     /// `ipc.call`, so the blocked graph is acyclic by construction and each
-    /// hop lands on a distinct slot — the `IPC_SLOTS` bound is
-    /// belt-and-braces for a future request queue that changes that.
+    /// hop lands on a distinct slot.  A **queued** request (E7 Sprint 1) does
+    /// not add a hop — its caller is blocked on the callee, which is exactly
+    /// the edge the walk already follows, so a service holding queued requests
+    /// from A and B that calls A back is still caught (`blocked_on(A)` is the
+    /// service).
     pub fn would_cycle(&self, caller: usize, callee: usize) -> bool {
         let mut probe = callee;
         for _ in 0..IPC_SLOTS {
@@ -284,24 +346,25 @@ impl IpcState {
 
     // ── Callee side ───────────────────────────────────────────────────────────
 
-    /// `true` if a request is pending for this slot (`ipc.recv`).  Peek;
-    /// the request survives until [`IpcState::respond`] or the callee dies.
+    /// `true` if a request is pending for this slot (`ipc.recv`).  Peek; the
+    /// head request survives until [`IpcState::respond`] or the callee dies.
     pub fn recv_pending(&self, slot: usize) -> bool {
-        slot < IPC_SLOTS && self.mailboxes[slot].req_valid
+        slot < IPC_SLOTS && self.mailboxes[slot].head().is_some()
     }
 
-    /// Arg count of the pending request (`0` if none) — `ipc.argc`.
+    /// Arg count of the head request (`0` if none) — `ipc.argc`.
     pub fn argc(&self, slot: usize) -> usize {
         if slot >= IPC_SLOTS { return 0; }
-        let mb = &self.mailboxes[slot];
-        if mb.req_valid { mb.argc } else { 0 }
+        match self.mailboxes[slot].head() { Some(r) => r.argc, None => 0 }
     }
 
-    /// Arg `i` of the pending request; `0` if out of range — `ipc.arg`.
+    /// Arg `i` of the head request; `0` if out of range — `ipc.arg`.
     pub fn arg(&self, slot: usize, i: usize) -> i32 {
         if slot >= IPC_SLOTS { return 0; }
-        let mb = &self.mailboxes[slot];
-        if mb.req_valid && i < mb.argc { mb.args[i] } else { 0 }
+        match self.mailboxes[slot].head() {
+            Some(r) if i < r.argc => r.args[i],
+            _ => 0,
+        }
     }
 
     /// Copy the pending request's function name into `dst`; returns bytes
@@ -311,26 +374,24 @@ impl IpcState {
     /// layout changes.
     pub fn copy_func_name(&self, slot: usize, dst: &mut [u8]) -> i32 {
         if slot >= IPC_SLOTS { return -1; }
-        let mb = &self.mailboxes[slot];
-        if !mb.req_valid { return -1; }
+        let Some(mb) = self.mailboxes[slot].head() else { return -1; };
         let n = mb.func_len.min(dst.len());
         dst[..n].copy_from_slice(&mb.func_name[..n]);
         n as i32
     }
 
-    /// Complete the pending request in this slot with `result` and unblock
-    /// the caller.  Returns `0` on success, `-1` if no request is pending.
+    /// Answer the **head** request in this slot's queue with `result`, unblock
+    /// its caller and pop it — the next queued request (if any) becomes the one
+    /// to serve.  Returns `0` on success, `-1` if the queue is empty.
     ///
     /// A response that arrives *after* the caller was unblocked (timeout) or
-    /// killed is dropped: the mailbox is cleared, but the caller's blocked
+    /// killed is dropped: the request is popped, but the caller's blocked
     /// record is only touched while it is actually blocked on this callee.
     pub fn respond(&mut self, slot: usize, result: i64) -> i32 {
         if slot >= IPC_SLOTS { return -1; }
-        let mb = &mut self.mailboxes[slot];
-        if !mb.req_valid { return -1; }
-        mb.req_valid = false;
-        mb.result    = result;
-        let caller   = mb.caller_slot;
+        let q = &mut self.mailboxes[slot];
+        let Some(caller) = q.head().map(|r| r.caller_slot) else { return -1; };
+        q.pop();
         if caller < IPC_SLOTS {
             let b = &mut self.blocked[caller];
             if b.blocked && b.callee_slot == slot {
@@ -359,11 +420,12 @@ impl IpcState {
     /// A pool slot has died (`engine::destroy`).  Three cleanups, in order:
     ///
     /// 1. Callers blocked on the dead slot are unblocked with [`ERR_DEAD`].
-    /// 2. Requests the dead task sent *as a caller* are swept out of living
-    ///    callees' mailboxes — the dead slot may be reused, and a late
+    /// 2. Requests the dead task sent *as a caller* are swept out of every
+    ///    living callee's queue — the dead slot may be reused, and a late
     ///    `respond` must never touch the new occupant's blocked record.
     /// 3. The dead slot's own records are cleared (it may itself have been a
-    ///    blocked caller, and may have had an outstanding incoming request).
+    ///    blocked caller, and its queue may still hold requests nobody can
+    ///    answer now).
     pub fn cancel_waiters(&mut self, dead: usize) {
         for b in self.blocked.iter_mut() {
             if b.blocked && b.callee_slot == dead {
@@ -372,14 +434,12 @@ impl IpcState {
                 b.result  = 0;
             }
         }
-        for mb in self.mailboxes.iter_mut() {
-            if mb.req_valid && mb.caller_slot == dead {
-                *mb = IpcMailbox::blank();
-            }
+        for q in self.mailboxes.iter_mut() {
+            q.remove_caller(dead);
         }
         if dead < IPC_SLOTS {
             self.blocked[dead]   = IpcBlocked::blank();
-            self.mailboxes[dead] = IpcMailbox::blank();
+            self.mailboxes[dead] = IpcQueue::blank();
         }
     }
 
@@ -390,6 +450,7 @@ impl IpcState {
     /// the shell needs no further accessors; out-of-range slots read empty.
     pub fn dump(&self, slot: usize) -> SlotDump {
         let mut d = SlotDump {
+            queued:      0,
             req_valid:   false,
             caller_slot: usize::MAX,
             func_name:   [0u8; MAX_IPC_NAME],
@@ -402,8 +463,9 @@ impl IpcState {
             status:      OK,
         };
         if slot >= IPC_SLOTS { return d; }
-        let mb = &self.mailboxes[slot];
-        if mb.req_valid {
+        let q = &self.mailboxes[slot];
+        d.queued = q.len;
+        if let Some(mb) = q.head() {
             d.req_valid   = true;
             d.caller_slot = mb.caller_slot;
             d.func_name   = mb.func_name;
@@ -426,7 +488,10 @@ impl IpcState {
 /// shell command needs no further IPC accessors.
 #[derive(Clone, Copy)]
 pub struct SlotDump {
-    /// Mailbox: a request is outstanding.
+    /// Mailbox: requests outstanding.  `0` = idle, `1` = only the head below,
+    /// `>1` = that many queued behind it (E7 Sprint 1).
+    pub queued: usize,
+    /// Mailbox: a request is outstanding (the head — the one below).
     pub req_valid: bool,
     /// Mailbox: pool slot of the blocked caller.
     pub caller_slot: usize,

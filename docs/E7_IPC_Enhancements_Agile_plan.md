@@ -1,6 +1,8 @@
 # Epic E7 — IPC & Mailbox Enhancements
 
-> **Status:** Proposed (derived from a deferred-work audit, 2026-12-11).
+> **Status:** In progress — **Sprint 1 (request queues) complete 2026-12-14**;
+> work log: [E7_IPC_work.md](E7_IPC_work.md).
+> (Derived from a deferred-work audit, 2026-12-11.)
 > **Priority:** **P3 — RPC depth.**
 > **Consolidates deferred work from:** the IPC epic's "Future work (out of scope)"
 > list and its epic close-out. Source index:

@@ -14,7 +14,7 @@
 mod ipc;
 
 use ipc::{IpcState, OK, ERR_SELF, ERR_BUSY, ERR_ARGC, ERR_TIMEOUT, ERR_DEAD,
-          ERR_NO_TASK, ERR_CYCLE, MAX_IPC_ARGS, MAX_IPC_NAME, NO_DEADLINE};
+          ERR_NO_TASK, ERR_CYCLE, MAX_IPC_ARGS, MAX_IPC_NAME, MAX_IPC_QUEUE, NO_DEADLINE};
 
 const CALLER: usize = 0;
 const CALLEE: usize = 1;
@@ -79,20 +79,114 @@ fn self_call_rejected() {
 }
 
 #[test]
-fn busy_rejects_resubmit_while_request_outstanding() {
-    // With IPC_SLOTS == 2 there is only ever one caller, so the busy window
-    // is: the caller timed out (unblocked) but the callee hasn't responded
-    // yet — the request is still outstanding, so a fresh submit to the same
-    // callee hits ERR_BUSY until the callee responds to it.
+fn timed_out_request_no_longer_blocks_a_resubmit() {
+    // E7 Sprint 1: the queue absorbs the stale request instead of rejecting
+    // the retry with -5.  Withdrawing it from the callee altogether is
+    // Sprint 2 — until then it still occupies a queue slot, which `ipc dump`
+    // shows as depth.
     let mut s = IpcState::new();
     assert_eq!(s.submit(CALLER, CALLEE, b"add", &[1], 100), OK);
     s.expire(100);                   // caller unblocked with timeout…
     assert!(!s.is_blocked(CALLER));
-    assert!(s.recv_pending(CALLEE)); // …but the request is still outstanding.
-    assert_eq!(s.submit(CALLER, CALLEE, b"add", &[1], NO_DEADLINE), ERR_BUSY);
-    // Once the callee answers the stale request, submissions work again.
-    assert_eq!(s.respond(CALLEE, 1), OK);
+    let (st, _) = s.take_response(CALLER);
+    assert_eq!(st, ERR_TIMEOUT);    // …and the caller sees it.
+    assert!(s.recv_pending(CALLEE)); // but the request is still queued.
+    assert_eq!(s.dump(CALLEE).queued, 1);
+
+    // A retry now queues behind it rather than hitting ERR_BUSY.
     assert_eq!(s.submit(CALLER, CALLEE, b"add", &[1], NO_DEADLINE), OK);
+    assert_eq!(s.dump(CALLEE).queued, 2);
+    assert_eq!(s.respond(CALLEE, 1), OK); // answers the stale head
+    assert!(!s.is_blocked(CALLER));       // …the retry is still waiting
+    assert_eq!(s.dump(CALLEE).queued, 1);
+    assert_eq!(s.respond(CALLEE, 2), OK);
+    assert_eq!(s.dump(CALLEE).queued, 0);
+}
+
+// ── Request queues (E7 Sprint 1) ───────────────────────────────────────────────
+
+#[test]
+fn second_caller_queues_behind_the_first() {
+    // The headline: two callers can have a request in flight to one callee
+    // (this used to be -5 busy for the second).  Served FIFO.
+    const C: usize = 3;
+    let mut s = IpcState::new();
+    assert_eq!(s.submit(0, C, b"add", &[1], NO_DEADLINE), OK);
+    assert_eq!(s.submit(1, C, b"add", &[2], NO_DEADLINE), OK);
+    assert!(s.is_blocked(0) && s.is_blocked(1));
+    assert_eq!(s.dump(C).queued, 2);
+    assert_eq!(s.arg(C, 0), 1); // the head is the first caller's request
+
+    assert_eq!(s.respond(C, 10), OK);
+    assert!(!s.is_blocked(0));
+    assert!(s.is_blocked(1));            // still waiting, now at the head
+    let (st, r) = s.take_response(0);
+    assert_eq!((st, r), (OK, 10));
+
+    assert_eq!(s.arg(C, 0), 2); // slot 1's request is now the head
+    assert_eq!(s.respond(C, 20), OK);
+    let (st, r) = s.take_response(1);
+    assert_eq!((st, r), (OK, 20));
+    assert_eq!(s.dump(C).queued, 0);
+    assert!(!s.recv_pending(C));
+}
+
+#[test]
+fn queue_full_rejects_with_busy() {
+    // -5 survives, but only for a genuinely full queue: MAX_IPC_QUEUE
+    // *distinct* callers, not "any request outstanding".
+    const C: usize = 7;
+    let mut s = IpcState::new();
+    for caller in 0..MAX_IPC_QUEUE {
+        assert_eq!(s.submit(caller, C, b"add", &[], NO_DEADLINE), OK);
+    }
+    assert_eq!(s.dump(C).queued, MAX_IPC_QUEUE);
+    assert_eq!(s.submit(MAX_IPC_QUEUE, C, b"add", &[], NO_DEADLINE), ERR_BUSY);
+    assert_eq!(s.last_status(MAX_IPC_QUEUE), ERR_BUSY);
+    assert!(!s.is_blocked(MAX_IPC_QUEUE)); // the rejected caller keeps running
+
+    // Answering one frees a slot for the rejected caller.
+    assert_eq!(s.respond(C, 1), OK);
+    assert_eq!(s.submit(MAX_IPC_QUEUE, C, b"add", &[], NO_DEADLINE), OK);
+    assert_eq!(s.dump(C).queued, MAX_IPC_QUEUE);
+}
+
+#[test]
+fn dead_caller_is_swept_from_mid_queue() {
+    // cancel_waiters removes the dead caller's request wherever it sits, not
+    // just at the head — the survivors close up and still get answered.
+    const C: usize = 3;
+    let mut s = IpcState::new();
+    for (i, caller) in [0usize, 1, 2].into_iter().enumerate() {
+        assert_eq!(s.submit(caller, C, b"add", &[i as i32], NO_DEADLINE), OK);
+    }
+    assert_eq!(s.dump(C).queued, 3);
+    s.cancel_waiters(1); // the middle caller dies
+    assert_eq!(s.dump(C).queued, 2);
+    assert!(!s.is_blocked(1));
+    assert_eq!(s.arg(C, 0), 0); // head untouched — still caller 0's request
+    assert_eq!(s.respond(C, 10), OK);
+    assert_eq!(s.arg(C, 0), 2); // caller 2's request closed up to the head
+    assert_eq!(s.respond(C, 30), OK);
+    assert_eq!(s.dump(C).queued, 0);
+    // …and each answer went to the caller that asked for it.
+    let (st, r) = s.take_response(0);
+    assert_eq!((st, r), (OK, 10));
+    let (st, r) = s.take_response(2);
+    assert_eq!((st, r), (OK, 30));
+}
+
+#[test]
+fn queue_does_not_defeat_the_cycle_guard() {
+    // A service holding queued requests from A and B that calls A back is the
+    // A→B→A wedge: the guard still rejects it, because A is blocked on the
+    // service and that edge is what the walk follows.
+    const C: usize = 3;
+    let mut s = IpcState::new();
+    assert_eq!(s.submit(0, C, b"add", &[], NO_DEADLINE), OK); // A → C
+    assert_eq!(s.submit(1, C, b"add", &[], NO_DEADLINE), OK); // B → C (queued)
+    assert_eq!(s.submit(C, 0, b"sub", &[], NO_DEADLINE), ERR_CYCLE);
+    assert_eq!(s.dump(C).queued, 2); // both original requests intact
 }
 
 #[test]

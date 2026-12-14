@@ -227,9 +227,11 @@ launcher polish the work logs recorded as open. ~20 items, mostly features:
 The IPC epic closed with an explicit "future work (out of scope)" list, and the
 work log repeated it at epic close:
 
-- **Request queues** / multiple outstanding calls per callee — one request per
-  callee forever; `-5 busy` for a second caller (`IPC_Agile_plan.md:356`,
-  `ipc_work.md:46`, `:248`).
+- ~~**Request queues** / multiple outstanding calls per callee — one request per
+  callee forever; `-5 busy` for a second caller~~ — **done, E7 Sprint 1**
+  (`mailbox: N queued`, FIFO; `-5` now means *queue full*).
+  See [E7_IPC_work.md](E7_IPC_work.md).
+  (`IPC_Agile_plan.md:356`, `ipc_work.md:46`, `:248`).
 - **Timeout ≠ cancellation** — a timed-out request lingers in the callee mailbox
   until served or the caller dies; no withdrawal (`ipc_work.md:42`).
 - **Caller identity** in the mailbox (per-caller state, auth-style services)
