@@ -92,14 +92,35 @@ pub fn feed(sc: u8) {
     unsafe {
         // Modifier state — same rules as the old direct-read implementation.
         match sc {
-            0x2A | 0x36 => { SHIFT.store(true,  Ordering::Relaxed); return; }
-            0xAA | 0xB6 => { SHIFT.store(false, Ordering::Relaxed); return; }
-            0x1D      => { CTRL.store(true,  Ordering::Relaxed); return; }
-            0x9D      => { CTRL.store(false, Ordering::Relaxed); return; }
+            0x2A | 0x36 => { SHIFT.store(true,  Ordering::Relaxed); }
+            0xAA | 0xB6 => { SHIFT.store(false, Ordering::Relaxed); }
+            0x1D      => { CTRL.store(true,  Ordering::Relaxed); }
+            0x9D      => { CTRL.store(false, Ordering::Relaxed); }
             _ => {}
         }
         let shift = SHIFT.load(Ordering::Relaxed);
         let ctrl  = CTRL.load(Ordering::Relaxed);
+
+        // Routing-only keys (the modifiers and Escape): offered to the hook
+        // with the release marker on the break code, and never enqueued
+        // anywhere else — the shell has no use for them and `read_char` must
+        // not see them.  A focused task thus gets true press/release edges,
+        // which is what held bindings (Shift = run, Ctrl = fire) need.
+        let routed: Option<(u16, bool)> = match sc {
+            0x2A | 0x36 | 0xAA | 0xB6 => Some((KEY_LSHIFT, sc == 0xAA || sc == 0xB6)),
+            0x1D | 0x9D               => Some((KEY_LCTRL,  sc == 0x9D)),
+            0x38 | 0xB8               => Some((KEY_LALT,   sc == 0xB8)),
+            0x01 | 0x81               => Some((KEY_ESCAPE, sc == 0x81)),
+            _                         => None,
+        };
+        if let Some((code, rel)) = routed {
+            if let Some(hook) = ROUTE_KEY_HOOK {
+                let mods = (shift as u16) | ((ctrl as u16) << 1)
+                    | (if rel { KEY_RELEASE } else { 0 });
+                hook(code, mods);
+            }
+            return;
+        }
 
         if sc & 0x80 != 0 {
             // Key-release: the shell queues never see it (unchanged), but the
@@ -198,6 +219,15 @@ pub const KEY_LEFT: u16 = 0x8003;
 pub const KEY_RIGHT: u16 = 0x8004;
 pub const KEY_HOME: u16 = 0x8005;
 pub const KEY_END: u16 = 0x8006;
+
+/// Routing-only keys: the modifiers and Escape.  Their make and break are
+/// offered to the routing hook (the focused task gets true press/release
+/// edges; the gamepad layer ignores them — no button bit) and they never
+/// reach the shell queues or `read_char`.  Mirrored in `wasm/input.rs`.
+pub const KEY_ESCAPE: u16 = 27;
+pub const KEY_LCTRL: u16 = 0x8007;
+pub const KEY_LALT: u16 = 0x8008;
+pub const KEY_LSHIFT: u16 = 0x8009;
 
 /// Map a decoded [`Key`] to the DE-epic input event `(keycode, modifiers)`,
 /// or `None` for events that are never routed (Ctrl+C — kernel kill — and

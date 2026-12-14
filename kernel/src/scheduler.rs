@@ -44,6 +44,19 @@ pub fn run() -> ! {
         // last iteration are already queued (see drivers::mouse).
         crate::drivers::mouse::pump();
 
+        // ── Mouse fallback router (no-WM producer) ───────────────────────────
+        // Feed the cursor state to the input router: with no GUI task owning the
+        // screen the *focused* task still gets mouse moves/buttons (the same
+        // queue the WM pushes into when it runs).  Inert while `gui_active` —
+        // the WM pushes window-local coordinates itself, and double-routing
+        // would mix two coordinate frames in one task's queue.
+        {
+            let (mx, my, mb, _) = crate::drivers::mouse::state();
+            crate::wasm::input::route_mouse(
+                mx as u16, my as u16, mb, crate::vga::gui_active(),
+            );
+        }
+
         // ── IPC deadline pump ─────────────────────────────────────────────────
         // Unblock tasks whose `ipc.call` deadline has passed (IPC epic;
         // docs/IPC_Agile_plan.md).  Runs every iteration so a timed-out

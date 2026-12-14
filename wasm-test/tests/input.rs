@@ -230,3 +230,53 @@ fn key_enter_is_ascii_cr() {
     assert!(s.route_key(KEY_ENTER, 0));
     assert_eq!(s.pop(FOCUSED).unwrap().a, 13);
 }
+#[test]
+fn route_mouse_baseline_dedup_and_edges() {
+    let mut s = InputState::new();
+    s.set_focus(FOCUSED);
+
+    // First feed establishes the baseline: one move, no button edges.
+    s.route_mouse(100, 200, 0, false);
+    let e = s.pop(FOCUSED).expect("baseline move queued");
+    assert_eq!(e.kind, EV_MOUSE_MOVE);
+    assert_eq!((e.a, e.b), (100, 200));
+    assert_eq!(s.pop(FOCUSED), None);
+
+    // An identical sample is silent (idle cursor = no flood).
+    s.route_mouse(100, 200, 0, false);
+    assert_eq!(s.pop(FOCUSED), None);
+
+    // Position-only change: one move, no buttons.
+    s.route_mouse(101, 200, 0, false);
+    let e = s.pop(FOCUSED).unwrap();
+    assert_eq!((e.kind, e.a, e.b), (EV_MOUSE_MOVE, 101, 200));
+    assert_eq!(s.pop(FOCUSED), None);
+
+    // Button press then release: mask edges, move first when both change.
+    s.route_mouse(101, 200, 1, false);
+    let e = s.pop(FOCUSED).unwrap();
+    assert_eq!((e.kind, e.a, e.b), (EV_MOUSE_BUTTON, 1, 1));
+    s.route_mouse(102, 200, 0, false);
+    let e1 = s.pop(FOCUSED).unwrap();
+    assert_eq!((e1.kind, e1.a, e1.b), (EV_MOUSE_MOVE, 102, 200));
+    let e2 = s.pop(FOCUSED).unwrap();
+    assert_eq!((e2.kind, e2.a, e2.b), (EV_MOUSE_BUTTON, 1, 0));
+    assert_eq!(s.pop(FOCUSED), None);
+}
+
+#[test]
+fn route_mouse_gated_by_focus_and_gui_owner() {
+    // No focus: the router is inert (the shell keeps the mouse).
+    let mut s = InputState::new();
+    s.route_mouse(10, 20, 0, false);
+    for slot in 0..INPUT_SLOTS { assert_eq!(s.queued(slot), 0); }
+
+    // GUI owned (the WM runs and pushes window-local events): inert.
+    s.set_focus(FOCUSED);
+    s.route_mouse(10, 20, 0, true);
+    assert_eq!(s.pop(FOCUSED), None);
+
+    // Neither gate: live again.
+    s.route_mouse(10, 20, 0, false);
+    assert_eq!(s.pop(FOCUSED).unwrap().kind, EV_MOUSE_MOVE);
+}

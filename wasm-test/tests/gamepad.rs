@@ -15,7 +15,7 @@
 //! 4. the driver offers releases to the hook with the release marker, and
 //!    the bridge composition (route → apply) sets/clears bits correctly —
 //!    press only when focused, release always;
-//! 5. `input::route_key` never queues a release.
+//! 5. `input::route_key` queues a release only for a focused task.
 //!
 //! Run: cd wasm-test && cargo test --test gamepad
 
@@ -235,12 +235,14 @@ fn bridge_sets_bits_only_when_focused_and_clears_on_release() {
     assert_eq!(g.state(), BTN_A);
     assert_eq!(routed.pop(focused).unwrap().a, b'a' as u16);
 
-    // 'a' release (break 0x9E → keycode 0x61 + marker): bit cleared, and
-    // the release is never queued.
+    // 'a' release (break 0x9E → keycode 0x61 + marker): bit cleared, and the
+    // focused task receives the release edge (held bindings need it).
     let consumed = bridge(&mut g, &mut routed, b'a' as u16, REL_MASK);
     assert!(consumed);
     assert_eq!(g.state(), 0);
-    assert_eq!(routed.pop(focused), None, "releases are never queued");
+    let r = routed.pop(focused).expect("release queued for the focused task");
+    assert_eq!(r.a, b'a' as u16);
+    assert_eq!(r.b, REL_MASK);
 
     // Unfocused press: no bit, no queue (the shell keeps everything).
     routed.clear_focus_any();
@@ -258,19 +260,21 @@ fn bridge_sets_bits_only_when_focused_and_clears_on_release() {
 
 #[test]
 #[serial]
-fn route_key_never_queues_a_release() {
+fn route_key_queues_releases_only_when_focused() {
     let mut s = InputState::new();
     s.set_focus(1);
-    // A release event (marker in the modifier field) is consumed but never
-    // queued — with or without a focus.
+    // A focused task receives the release edge (held bindings need it to
+    // stop); it is consumed either way.
     assert!(s.route_key(13, MOD_RELEASE));
-    assert_eq!(s.queued(1), 0);
+    assert_eq!(s.queued(1), 1);
+    while s.pop(1).is_some() {}
     s.clear_focus_any();
+    // Unfocused: consumed, queued nowhere.
     assert!(s.route_key(13, MOD_RELEASE));
     for slot in 0..input::INPUT_SLOTS {
         assert_eq!(s.queued(slot), 0);
     }
-    // A normal press still queues.
+    // A normal press still queues when focused.
     s.set_focus(1);
     assert!(s.route_key(13, 0));
     assert_eq!(s.queued(1), 1);

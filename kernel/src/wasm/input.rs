@@ -88,6 +88,16 @@ pub const KEY_RIGHT: u16 = 0x8004;
 pub const KEY_HOME: u16 = 0x8005;
 #[allow(dead_code)]
 pub const KEY_END: u16 = 0x8006;
+/// Routing-only keys (the modifiers and Escape): the driver offers their make
+/// and break to the routing hook and never enqueues them for the shell.
+#[allow(dead_code)]
+pub const KEY_ESCAPE: u16 = 27;
+#[allow(dead_code)]
+pub const KEY_LCTRL: u16 = 0x8007;
+#[allow(dead_code)]
+pub const KEY_LALT: u16 = 0x8008;
+#[allow(dead_code)]
+pub const KEY_LSHIFT: u16 = 0x8009;
 
 /// Modifier bits in a key event's `b` field.
 #[allow(dead_code)] // decoded by consumers (WM/apps), not the kernel
@@ -96,10 +106,11 @@ pub const MOD_SHIFT: u16 = 1;
 pub const MOD_CTRL: u16 = 2;
 /// Marker bit in a key event's `b` field marking a key *release* (E2 epic,
 /// Sprint 0): the driver offers releases to the routing hook with this bit
-/// set so the gamepad layer can clear held bits.  Releases are never queued
-/// for tasks (the DE ABI has no release concept) and never reach the shell
-/// queues.  Mirrors `drivers::keyboard::KEY_RELEASE` and
-/// `wasm::gamepad::REL_MASK` (asserted equal host-side).
+/// set so the gamepad layer can clear held bits.  A focused task's queue
+/// receives the release (true press/release edges are what held bindings
+/// need); releases never reach the shell queues.  Mirrors
+/// `drivers::keyboard::KEY_RELEASE` and `wasm::gamepad::REL_MASK` (asserted
+/// equal host-side).
 pub const MOD_RELEASE: u16 = 0x8000;
 
 /// One queued input event.  `a`/`b` are 16-bit fields (keycode + modifiers,
@@ -167,6 +178,13 @@ pub struct InputState {
     queues: [EventQueue; INPUT_SLOTS],
     /// Focused engine pool handle, or `usize::MAX` when the shell keeps keys.
     focus: usize,
+    /// Last `(btn, x, y)` triple fed to [`InputState::route_mouse`], packed
+    /// `btn << 32 | x << 16 | y` — the change-dedup memory for the mouse
+    /// fallback router (an idle cursor must not flood the queue).
+    m_last: u64,
+    /// Whether [`InputState::route_mouse`] has seen a cursor yet (the first
+    /// feed establishes the baseline and emits no button edges).
+    m_have: bool,
 }
 
 impl InputState {
@@ -175,6 +193,8 @@ impl InputState {
         InputState {
             queues: [EventQueue::blank(); INPUT_SLOTS],
             focus:  usize::MAX,
+            m_last: 0,
+            m_have: false,
         }
     }
 
@@ -273,19 +293,69 @@ impl InputState {
     /// focus set, returns `false` and the caller enqueues to the shell as
     /// before.
     ///
+    /// A key *release* (`MOD_RELEASE` in `b`) is consumed either way — the
+    /// driver never shell-queues it — but a focused task's queue receives
+    /// it: true press/release edges are what held bindings (Shift = run,
+    /// Ctrl = fire) need to stop when the key is let go.
+    ///
     /// A *release* event (`MOD_RELEASE` in `b`, E2 epic Sprint 0) is never
     /// queued — it returns `true` (consumed) and the gamepad layer clears
     /// the held bit from it.
     pub fn route_key(&mut self, a: u16, b: u16) -> bool {
-        // E2 epic (Sprint 0): a release event (MOD_RELEASE in the modifier
-        // field) is never queued — the gamepad layer consumes it (via the
-        // engine's hook bridge) to clear the held bit.  Returning `true`
-        // keeps the driver from enqueueing it anywhere (it wouldn't anyway:
-        // releases return early in `feed`).
-        if b & MOD_RELEASE != 0 { return true; }
+        // A release event (MOD_RELEASE in the modifier field) is consumed
+        // either way — the driver never shell-queues it — but a focused task
+        // receives it: true press/release edges are what held bindings need.
+        if b & MOD_RELEASE != 0 {
+            if self.focus != usize::MAX {
+                self.push(self.focus, Event { kind: EV_KEY, a, b });
+            }
+            return true;
+        }
         if self.focus == usize::MAX { return false; }
         self.push(self.focus, Event { kind: EV_KEY, a, b });
         true
+    }
+
+    // ── Mouse fallback routing (the no-WM producer) ──────────────────────────
+
+    /// Feed one cursor sample (`x`, `y`, button mask) from the scheduler's
+    /// mouse pump to the focused task as content-local events — the same
+    /// queues the WM pushes into when it runs.  Absolute screen coordinates
+    /// are fine as "content-local" for delta consumers; the WM's
+    /// window-local translation only matters to windowed apps.
+    ///
+    /// Emits an [`EV_MOUSE_MOVE`] when `(x, y)` changed and an
+    /// [`EV_MOUSE_BUTTON`] edge (press mask with `b = 1`, release mask with
+    /// `b = 0`) when the mask changed, move first; an unchanged sample emits
+    /// nothing, so an idle cursor is silent.  Inert when `gui_owned` (the WM
+    /// is running and pushing window-local events itself — routing twice
+    /// would mix two coordinate frames in one queue) or when no task is
+    /// focused.  The first feed establishes the baseline and emits no button
+    /// edges.
+    pub fn route_mouse(&mut self, x: u16, y: u16, btn: u8, gui_owned: bool) {
+        if gui_owned || self.focus == usize::MAX { return; }
+        let seen = ((btn as u64) << 32) | ((x as u64) << 16) | (y as u64);
+        if self.m_have && self.m_last == seen { return; }
+        let first = !self.m_have;
+        let prev_btn = (self.m_last >> 32) as u8;
+        let moved = first
+            || ((self.m_last >> 16) as u16) != x
+            || (self.m_last as u16) != y;
+        self.m_last = seen;
+        self.m_have = true;
+        if moved {
+            self.push(self.focus, Event { kind: EV_MOUSE_MOVE, a: x, b: y });
+        }
+        if !first && prev_btn != btn {
+            let pressed  = btn & !prev_btn;
+            let released = prev_btn & !btn;
+            if pressed  != 0 {
+                self.push(self.focus, Event { kind: EV_MOUSE_BUTTON, a: pressed as u16, b: 1 });
+            }
+            if released != 0 {
+                self.push(self.focus, Event { kind: EV_MOUSE_BUTTON, a: released as u16, b: 0 });
+            }
+        }
     }
 }
 
@@ -363,4 +433,9 @@ pub fn slot_died(handle: usize) {
 #[allow(dead_code)]
 pub fn route_key(a: u16, b: u16) -> bool {
     unsafe { (*&raw mut STATE).route_key(a, b) }
+}
+
+/// See [`InputState::route_mouse`].
+pub fn route_mouse(x: u16, y: u16, btn: u8, gui_owned: bool) {
+    unsafe { (*&raw mut STATE).route_mouse(x, y, btn, gui_owned); }
 }

@@ -195,8 +195,9 @@ void I_PollInput(void);   // defined in the input section below
 
 void I_StartTic(void) {
     // Called at start of each game tic (NetUpdate runs it once per tic on the
-    // normal path).  Poll the gamepad API + the routed-mouse queue and post
-    // DOOM events — see the input section at the bottom of this file.
+    // normal path).  Poll the gamepad API + the routed input queue (raw keys +
+    // mouse) and post DOOM events — see the input section at the bottom of
+    // this file.
     I_PollInput();
 }
 
@@ -377,7 +378,7 @@ void I_Error(char* error, ...) {
     wasm_exit(1);
 }
 
-// ========== Input Implementation (E2 Sprint 2: gamepad API + routed mouse) ==========
+// ========== Input Implementation (E2 Sprint 2: gamepad + routed mouse + raw keys) ==========
 //
 // DOOM consumes input as *state*: G_Responder records ev_keydown/keyup into
 // gamekeydown[] and ev_mouse into mousebuttons/mousex/mousey, and the per-tic
@@ -391,26 +392,36 @@ void I_Error(char* error, ...) {
 //     m_misc.c), so menu rebinds keep working.  Mapping: d-pad = move,
 //     A = fire, B = use, START = enter (menu select), SELECT = escape
 //     (menu back).
-//   * input_next() — the DE focus queue (DE epic Sprint 4): kind 2 = mouse
-//     move with content-local x/y, kind 3 = mouse button (a = mask, bit0 L /
-//     bit1 R / bit2 M; b = up/down).  Moves accumulate into deltas — clamped
-//     per event so a cursor teleport (focus change, window warp) cannot spike
-//     the view — and buttons are held as state; one ev_mouse per poll carries
-//     both, in the encoding G_Responder's ev_mouse handler expects
-//     (data1 = button mask, data2/3 = move).  The mask bits already match
-//     DOOM's (data1&1/2/4).
+//   * input_next() — the DE focus queue (DE epic Sprint 4): kind 1 = a raw
+//     key (a = keycode, b = modifiers), kind 2 = mouse move with content-local
+//     x/y, kind 3 = mouse button (a = mask, bit0 L / bit1 R / bit2 M; b =
+//     up/down).  Moves accumulate into deltas — clamped per event so a cursor
+//     teleport (focus change, window warp) cannot spike the view — and buttons
+//     are held as state; one ev_mouse per poll carries both, in the encoding
+//     G_Responder's ev_mouse handler expects (data1 = button mask, data2/3 =
+//     move).  The mask bits already match DOOM's (data1&1/2/4).
+//
+// The kernel queues true press/release edges for the focused task, so a raw
+// key maps straight through: kind 1 with the release marker (bit15 of `b`) is
+// ev_keyup, without it ev_keydown.  The routing-only codes (Ctrl 0x8007, Alt
+// 0x8008, Shift 0x8009 — the kernel's modifier state, never chars) are posted
+// through DOOM's *runtime* binding variables, so the wiki defaults (Ctrl =
+// fire, Alt = strafe, Shift = run, Space = use, `,`/`.` = strafe left/right)
+// work and menu rebinds keep working; Escape (27) posts raw for the menus.
+// The gamepad path and the raw path can both post the same binding for one
+// physical key (arrows/WASD/Enter/Tab map to a gamepad bit *and* queue as a
+// raw key), which is harmless — both carry the same binding value.
 //
 // Both fns are non-blocking, and a task only sees input while its window is
 // focused — the kernel routes keys/mouse to the focused task and sets the
-// gamepad bits only then.  Raw kind-1 key events from input_next are
-// deliberately dropped: the gamepad API is the controller layer (E2's design
-// principle), and raw keycodes would need a second mapping table.
+// gamepad bits only then.
 
 extern void D_PostEvent (event_t* ev);
 
 // DOOM's key bindings are runtime variables (g_game.c; m_misc.c's
 // M_LoadDefaults sets the base values before the game loop runs).
 extern int key_up, key_down, key_left, key_right, key_fire, key_use;
+extern int key_strafe, key_speed, key_strafeleft, key_straferight;
 
 // Gamepad button bits — the kernel's canonical stdctl layout (gamepad.rs).
 #define GPBTN_A       (1<<0)
@@ -477,14 +488,43 @@ void I_PollInput(void) {
         }
     }
 
-    // --- routed mouse -> ev_mouse ------------------------------------------
+    // --- routed input (raw keys + mouse) ----------------------------------
     for (;;) {
         e = wasm_input_next();
         if (e == 0) break;           // queue empty (0 is not a valid pack)
         kind = (int)(e >> 32);
         a  = (int)((e >> 16) & 0xFFFF);
         bb = (int)(e & 0xFFFF);
-        if (kind == 2) {             // move: a = x, b = y (content-local)
+        if (kind == 1) {             // key: a = keycode, b = mods (bit15 = release)
+            int rel = bb & 0x8000;   // the kernel queues true release edges
+            int bind = 0;
+            // The wiki-default bindings the kernel's routing-only codes stand
+            // for (Ctrl/Alt/Shift never decode to chars); posted through the
+            // runtime variables so menu rebinds keep working.
+            switch (a) {
+                case 0x8007: bind = key_fire;         break;  // Ctrl  = fire
+                case 0x8008: bind = key_strafe;       break;  // Alt   = strafe
+                case 0x8009: bind = key_speed;        break;  // Shift = run
+                case ' ':    bind = key_use;          break;  // Space = use
+                case ',':    bind = key_strafeleft;   break;
+                case '.':    bind = key_straferight;  break;
+                // The kernel's arrow keycodes are 0x8001-4; DOOM's arrow
+                // constants are 0xAC-0xAF (doomdef.h).  gamekeydown[] has 256
+                // entries and G_Responder indexes it unchecked, so passing any
+                // keycode >= 0x100 through would write out of bounds — map the
+                // arrows and swallow Home/End (no DOOM key for them).
+                case 0x8001: bind = KEY_UPARROW;    break;
+                case 0x8002: bind = KEY_DOWNARROW;  break;
+                case 0x8003: bind = KEY_LEFTARROW;  break;
+                case 0x8004: bind = KEY_RIGHTARROW; break;
+                case 0x8005: case 0x8006: continue;
+                default: break;
+            }
+            ev.type = rel ? ev_keyup : ev_keydown;
+            ev.data1 = bind ? bind : a;
+            ev.data2 = 0;  ev.data3 = 0;
+            D_PostEvent(&ev);
+        } else if (kind == 2) {      // move: a = x, b = y (content-local)
             if (m_have) {
                 dx = a - m_x;
                 if (dx >  MOUSE_DELTA_CLAMP) dx =  MOUSE_DELTA_CLAMP;
