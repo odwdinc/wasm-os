@@ -641,6 +641,147 @@ function relocAddr(expr) {
   return s;
 }
 
+// ── WAV analysis (E3 audio epic) ───────────────────────────────────────────────
+//
+// Reads a RIFF/WAV — the file QEMU's `wav` audiodev writes when
+// MCP_QEMU_AUDIO_WAV is set — and reports what the audio epic needs to know:
+// is there sound at all and where it starts/stops (the silence-after-first-
+// transient question), whether the waveform is centred (DC offset), how loud
+// (peak/RMS), and the dominant pitch (Goertzel peak scan).  Pure Node, no deps;
+// decodes 8/16/32-bit PCM to a centered mono mixdown in [-1, 1].
+
+function decodeWavMono(buf) {
+  if (buf.length < 44) return null;
+  if (buf.toString('ascii', 0, 4) !== 'RIFF' || buf.toString('ascii', 8, 12) !== 'WAVE') return null;
+  let off = 12;
+  let fmt = null;
+  let data = null;
+  while (off + 8 <= buf.length) {
+    const id = buf.toString('ascii', off, off + 4);
+    const size = buf.readUInt32LE(off + 4);
+    const body = off + 8;
+    if (id === 'fmt ' && size >= 16) {
+      fmt = {
+        channels: buf.readUInt16LE(body + 2),
+        rate: buf.readUInt32LE(body + 4),
+        bits: buf.readUInt16LE(body + 14),
+      };
+    } else if (id === 'data') {
+      data = { off: body, size: Math.min(size, buf.length - body) };
+    }
+    off = body + size + (size & 1);
+  }
+  if (!fmt || !data || data.size <= 0 || fmt.bits !== 8 && fmt.bits !== 16 && fmt.bits !== 32) return null;
+  const bytesPer = fmt.bits / 8;
+  const frame = bytesPer * fmt.channels;
+  const frames = Math.floor(data.size / frame);
+  const mono = new Float64Array(frames);
+  for (let f = 0; f < frames; f++) {
+    let acc = 0;
+    for (let c = 0; c < fmt.channels; c++) {
+      const o = data.off + f * frame + c * bytesPer;
+      let v;
+      if (fmt.bits === 16) v = buf.readInt16LE(o) / 32768;
+      else if (fmt.bits === 8) v = (buf[o] - 128) / 128;
+      else v = buf.readInt32LE(o) / 2147483648;
+      acc += v;
+    }
+    mono[f] = acc / fmt.channels;
+  }
+  return { rate: fmt.rate, channels: fmt.channels, bits: fmt.bits, mono, frames };
+}
+
+// Goertzel magnitude of `x` at frequency `f` (tonal peak detection).
+function goertzel(x, f, rate) {
+  const n = x.length;
+  if (n < 2) return 0;
+  const coef = 2 * Math.cos((2 * Math.PI * f) / rate);
+  let q1 = 0;
+  let q2 = 0;
+  for (let i = 0; i < n; i++) {
+    const q0 = coef * q1 - q2 + x[i];
+    q2 = q1;
+    q1 = q0;
+  }
+  return Math.sqrt(Math.max(0, q1 * q1 + q2 * q2 - coef * q1 * q2));
+}
+
+function analyzeWavFile(path) {
+  const buf = fs.readFileSync(path);
+  const wav = decodeWavMono(buf);
+  if (!wav) return `not a readable 8/16/32-bit PCM WAV: ${path} (${buf.length} bytes)`;
+  const { rate, mono, frames, channels, bits } = wav;
+  const dur = frames / rate;
+  let sum = 0;
+  let peak = 0;
+  let sq = 0;
+  for (let i = 0; i < frames; i++) {
+    const v = mono[i];
+    sum += v;
+    const a = Math.abs(v);
+    if (a > peak) peak = a;
+    sq += v * v;
+  }
+  const dc = frames ? sum / frames : 0;
+  const rms = frames ? Math.sqrt(sq / frames) : 0;
+
+  // 50 ms windows: where is there sound, and does it stop after a transient?
+  const winSec = 0.05;
+  const win = Math.max(1, Math.floor(rate * winSec));
+  const nWin = Math.floor(frames / win);
+  const audible = [];
+  for (let w = 0; w < nWin; w++) {
+    let s = 0;
+    for (let i = 0; i < win; i++) {
+      const v = mono[w * win + i];
+      s += v * v;
+    }
+    audible.push(Math.sqrt(s / win) > 0.01); // ~-40 dBFS
+  }
+  const nAud = audible.filter(Boolean).length;
+  const firstAud = audible.indexOf(true);
+  const lastAud = audible.lastIndexOf(true);
+
+  // Pitch: Goertzel peak scan over the audible span (whole file if all silent).
+  // Coarse 5%-spaced log scan to locate the peak, then a fine sweep at one
+  // resolution bin (rate/segLen) around it — the coarse pass alone is ~10% off,
+  // too coarse to tell 440 from 441.5.
+  const lo = firstAud >= 0 ? firstAud * win : 0;
+  const hi = lastAud >= 0 ? Math.min((lastAud + 1) * win, frames) : frames;
+  const seg = mono.subarray(lo, hi);
+  const tops = [];
+  for (let f = 40; f <= 8000; f = f * 1.05) tops.push({ f: Math.round(f), m: goertzel(seg, f, rate) });
+  tops.sort((a, b) => b.m - a.m);
+  if (tops.length && tops[0].m > 0) {
+    const step = Math.max(1, Math.round(rate / Math.max(1, seg.length)));
+    let bf = tops[0].f;
+    let bm = tops[0].m;
+    for (let f = Math.max(20, Math.round(tops[0].f * 0.97)); f <= Math.round(tops[0].f * 1.03); f += step) {
+      const m = goertzel(seg, f, rate);
+      if (m > bm) { bm = m; bf = f; }
+    }
+    tops[0] = { f: bf, m: bm };
+  }
+
+  const lines = [];
+  lines.push(`wav: ${path} (${buf.length} bytes)`);
+  lines.push(`format: ${rate} Hz, ${channels} ch, ${bits} bit, ${dur.toFixed(2)} s (${frames} frames)`);
+  lines.push(`level: peak ${peak.toFixed(3)}  rms ${rms.toFixed(3)}  dc offset ${dc.toFixed(4)}  (full-scale 1.0)`);
+  lines.push(`silence: ${nWin - nAud}/${nWin} windows (${winSec * 1000} ms) below -40 dBFS`);
+  if (firstAud < 0) {
+    lines.push('verdict: ALL SILENCE — the device never played audible audio');
+  } else {
+    const t0 = (firstAud * win) / rate;
+    const t1 = ((lastAud + 1) * win) / rate;
+    lines.push(`onset: audible ${t0.toFixed(2)}s .. ${t1.toFixed(2)}s of ${dur.toFixed(2)}s` +
+      (lastAud < nWin - 1 ? '  -> SILENT AFTER TRANSIENT (drops out before end)' : '  -> audible to end'));
+  }
+  if (tops.length && tops[0].m > 0) {
+    lines.push(`pitch (Goertzel): ${tops[0].f} Hz; runners-up ${tops[1] ? tops[1].f : '-'} / ${tops[2] ? tops[2].f : '-'} Hz`);
+  }
+  return lines.join('\n');
+}
+
 // ── MCP helpers ────────────────────────────────────────────────────────────────
 
 const text = (s) => ({ content: [{ type: 'text', text: String(s) }] });
@@ -683,11 +824,12 @@ const TOOLS = [
   },
   {
     name: 'serial_read',
-    description: 'Return serial output captured since the last read (clear=true resets the buffer without returning it).',
+    description: 'Return serial output captured since the last read (clear=true resets the buffer without returning it). tail_chars=N returns only the LAST N chars of the pending output (still consumes the buffer) — use it to avoid drowning in a huge boot/log flood when you only care about the tail.',
     inputSchema: {
       type: 'object',
       properties: {
         clear: { type: 'boolean', description: 'Clear buffer and return nothing' },
+        tail_chars: { type: 'number', description: 'Return only the last N chars of the pending output (buffer still cleared)' },
       },
     },
   },
@@ -922,6 +1064,58 @@ const TOOLS = [
       required: ['command'],
     },
   },
+  {
+    name: 'audio_analysis',
+    description: 'Analyze a captured WAV (the QEMU `wav` audiodev file set via MCP_QEMU_AUDIO_WAV, or an explicit path): format, peak/RMS/DC offset, per-50ms-window silence map (onset + whether audio drops out after a transient), and dominant pitch via a Goertzel peak scan. Reads the file off disk, so it works while or after QEMU runs (qemu_stop flushes the wav).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'WAV file to analyze (default: the MCP_QEMU_AUDIO_WAV capture path)' },
+      },
+    },
+  },
+  {
+    name: 'hmp',
+    description: 'Run a QEMU HMP monitor command over the monitor socket — the GDB-independent escape hatch: memory examine ("x/16x 0x8000000000"), "info registers", "info status", "stop"/"cont". Returns the echoed monitor output. Use instead of gdb_cmd while the GDB/MI channel is down; halt ("stop") first for a stable memory read.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        command: { type: 'string', description: 'HMP command, e.g. "x/16x 0x8000000000" or "info registers"' },
+        timeout_ms: { type: 'number', description: 'Wait for the (qemu) prompt up to this many ms (default 4000)' },
+      },
+      required: ['command'],
+    },
+  },
+  {
+    name: 'guest_reset',
+    description: 'Reboot the guest in place via QMP system_reset, keeping the MCP session (serial/monitor/QMP sockets and the GDB attach) alive — faster than qemu_stop + qemu_start for iteration loops.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'serial_grep',
+    description: 'Regex-filter the pending serial buffer and return the matching lines (read-only; does not clear the buffer). Finds one error line in a large flood without pulling the whole buffer.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        pattern: { type: 'string', description: 'Regular expression matched against each line' },
+        ignore_case: { type: 'boolean', description: 'Case-insensitive match (default false)' },
+      },
+      required: ['pattern'],
+    },
+  },
+  {
+    name: 'serial_wait',
+    description: 'Block until a regex appears in the pending serial buffer (polls every 100ms up to timeout_ms), then return the matching line with context. Read-only (does not clear). Use to wait for "SELFTEST PASS" / a panic / a trap line instead of polling serial_read.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        pattern: { type: 'string', description: 'Regular expression to wait for' },
+        timeout_ms: { type: 'number', description: 'Give up after this many ms (default 10000)' },
+        ignore_case: { type: 'boolean', description: 'Case-insensitive match (default false)' },
+      },
+      required: ['pattern'],
+    },
+  },
 ];
 
 // ── Tool implementation ────────────────────────────────────────────────────────
@@ -961,7 +1155,12 @@ async function callTool(name, args) {
       if (args.clear) { serialLogBuf = ''; return text('(cleared)'); }
       const out = serialLogBuf;
       serialLogBuf = '';
-      return text(out || '(no new serial output)');
+      if (!out) return text('(no new serial output)');
+      const n = Number(args.tail_chars);
+      if (Number.isFinite(n) && n > 0 && out.length > n) {
+        return text(`(showing last ${n} of ${out.length} chars)\n` + out.slice(-n));
+      }
+      return text(out);
     }
 
     case 'gdb_cmd': {
@@ -1307,6 +1506,55 @@ for n in names + counters:
       if (args.arguments && typeof args.arguments === 'object') cmd.arguments = args.arguments;
       const r = await qmpExec(cmd, 10000);
       return text(JSON.stringify(r, null, 2));
+    }
+
+    case 'audio_analysis': {
+      const p = args.path || AUDIO_WAV;
+      if (!p) return errText('no WAV configured — set MCP_QEMU_AUDIO_WAV when starting QEMU, or pass path=');
+      if (!fs.existsSync(p)) return errText(`no such WAV: ${p} (is MCP_QEMU_AUDIO_WAV set and QEMU started?)`);
+      let out = analyzeWavFile(p);
+      if (qemuProc && !qemuProc.killed) out += '\n(note: QEMU still running — the wav may be incomplete; qemu_stop flushes it)';
+      return text(out);
+    }
+
+    case 'hmp': {
+      if (!monitorClient || monitorClient.destroyed) return errText('no monitor client — call qemu_start first');
+      const t = Number(args.timeout_ms);
+      const out = await monitorCmd(String(args.command), Number.isFinite(t) && t > 0 ? t : 4000);
+      return text(out.trim() || '(no monitor output)');
+    }
+
+    case 'guest_reset': {
+      if (!qmpClient || qmpClient.destroyed) return errText('QMP not connected — call qemu_start first');
+      const r = await qmpExec({ execute: 'system_reset' }, 5000);
+      return text(`system_reset issued (${JSON.stringify(r)}) — guest rebooting; serial/monitor/QMP/GDB stay attached`);
+    }
+
+    case 'serial_grep': {
+      let re;
+      try { re = new RegExp(String(args.pattern), args.ignore_case ? 'i' : ''); }
+      catch (e) { return errText(`bad pattern: ${e.message}`); }
+      const lines = serialLogBuf.split('\n').filter((l) => re.test(l));
+      if (!lines.length) return text(`(no pending line matches /${args.pattern}/)`);
+      return text(lines.join('\n'));
+    }
+
+    case 'serial_wait': {
+      let re;
+      try { re = new RegExp(String(args.pattern), args.ignore_case ? 'i' : ''); }
+      catch (e) { return errText(`bad pattern: ${e.message}`); }
+      const t0 = Date.now();
+      const timeout = Number(args.timeout_ms) > 0 ? Number(args.timeout_ms) : 10000;
+      while (Date.now() - t0 < timeout) {
+        const lines = serialLogBuf.split('\n');
+        const idx = lines.findIndex((l) => re.test(l));
+        if (idx >= 0) {
+          const ctx = lines.slice(Math.max(0, idx - 2), idx + 3).join('\n');
+          return text(`matched /${args.pattern}/ after ${Date.now() - t0}ms:\n${ctx}`);
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      return text(`TIMEOUT after ${timeout}ms waiting for /${args.pattern}/; pending tail:\n` + serialLogBuf.slice(-500));
     }
 
     default:
