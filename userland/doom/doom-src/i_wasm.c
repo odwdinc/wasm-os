@@ -55,14 +55,6 @@ extern int wasm_gamepad_state(void);
 __attribute__((import_module("env"), import_name("input_next")))
 extern long long wasm_input_next(void);
 
-// E3/E2: launch-arg self-focus (the nes-wasm / gb-wasm convention) so
-// `task-run doom.wasm keyboard` routes keys+mouse to this task.
-__attribute__((import_module("env"), import_name("task_self")))
-extern int wasm_task_self(void);
-
-__attribute__((import_module("env"), import_name("input_focus")))
-extern int wasm_input_focus(int handle);
-
 // ========== Global State ==========
 static byte* screen_buffer = NULL;
 static int screen_width = 640;
@@ -542,19 +534,6 @@ void I_Init(void) {
     // Initialize platform
     I_InitGraphics();
     I_InitSound();
-
-    // `task-run doom.wasm keyboard` makes this task own keyboard+mouse, the
-    // same launch-arg convention nes-wasm and gb-wasm use.  The WM icon path
-    // already auto-focuses; this makes the task-run path reachable too.
-    extern int myargc;
-    extern char** myargv;
-    int i;
-    for (i = 1; i < myargc; i++) {
-        if (myargv[i] && !strcmp(myargv[i], "keyboard")) {
-            wasm_input_focus(wasm_task_self());
-            break;
-        }
-    }
 }
 
 ticcmd_t* I_BaseTiccmd(void) {
@@ -572,11 +551,32 @@ void I_WaitVBL(int count) {
     }
 }
 
-// ========== Sound: implemented in i_sound.c (E3 epic, Sprint 4) ==========
-// The sfx mixer (I_StartSound / I_SoundIsPlaying / I_StopSound /
-// I_UpdateSoundParams / I_GetSfxLumpNum / I_UpdateSound / I_SubmitSound)
-// lives in i_sound.c now; the stubs that used to be here are removed so the
-// two do not collide at link time.  The music stubs below stay.
+// ========== Sound stubs (already partially implemented) ==========
+int I_GetSfxLumpNum(sfxinfo_t* sfxinfo) {
+    // Return lump number for sound effect
+    // Not implemented - no sound
+    (void)sfxinfo;
+    return 0;
+}
+
+int I_StartSound(int id, int vol, int sep, int pitch, int priority) {
+    // No sound implementation
+    (void)id; (void)vol; (void)sep; (void)pitch; (void)priority;
+    return 0;  // Return sound handle
+}
+
+int I_SoundIsPlaying(int handle) {
+    return 0;
+}
+
+void I_StopSound(int handle) {
+    // No-op
+}
+
+void I_UpdateSoundParams(int handle, int vol, int sep, int pitch) {
+    // No-op
+    (void)handle; (void)vol; (void)sep; (void)pitch;
+}
 
 // ========== Music stubs ==========
 int I_RegisterSong(void* data) {
@@ -645,9 +645,26 @@ void WI_Drawer(void) {
     // Draw intermission
 }
 
-// ========== Sound: implemented in i_sound.c (E3 epic, Sprint 4) ==========
-// I_InitSound / I_ShutdownSound / I_SetChannels / I_UpdateSound /
-// I_SubmitSound moved to i_sound.c with the mixer.
+// ========== Sound Implementation (Stub) ==========
+void I_InitSound(void) {
+    // No sound in initial port
+}
+
+void I_ShutdownSound(void) {
+    // No-op
+}
+
+void I_SetChannels(void) {
+    // No-op
+}
+
+void I_UpdateSound(void) {
+    // No-op
+}
+
+void I_SubmitSound(void) {
+    // No-op - submit sound for playback
+}
 
 // ========== File I/O (Overrides stdio) ==========
 void* I_OpenFile(const char* name) {
