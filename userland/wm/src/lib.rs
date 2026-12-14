@@ -1045,7 +1045,7 @@ fn selftest(w: i32, h: i32) {
     check(s.open_menu == wm_core::BAR_FILE, b"menu open");
     let dr = dropdown_rect(wm_core::BAR_FILE);
     check(
-        dr.x == 32 && dr.y == MENUBAR_H && dr.w == 12 * 8 + 16,
+        dr.x == 32 && dr.y == MENUBAR_H && dr.w == 13 * 8 + 16,
         b"dropdown geometry",
     );
     // Hover row 0 (New Window) and paint: the highlight inverts.
@@ -1094,8 +1094,8 @@ fn selftest(w: i32, h: i32) {
     let dr = dropdown_rect(wm_core::BAR_FILE);
     s.press(
         dr.x + 20,
-        dr.y + wm_core::DROP_PAD + 2 * wm_core::DROP_ROW_H + 4,
-    ); // row 2: Test Alert
+        dr.y + wm_core::DROP_PAD + 3 * wm_core::DROP_ROW_H + 4,
+    ); // row 3: Test Alert (Refresh Icons took row 2 in E6)
     check(
         s.alert.map_or(false, |a| a.kind == wm_core::AlertKind::Confirm),
         b"test alert open",
@@ -1841,6 +1841,13 @@ pub extern "C" fn main() {
         if let Some(handle) = state.take_kill() {
             unsafe { task_kill(handle as i32) };
         }
+        // E6 (plan 6.14): File ▸ Refresh Icons — rebuild the icon grid from
+        // the FAT root so apps added since boot appear without a reboot.
+        if state.take_icon_refresh() {
+            state.clear_icons();
+            discover_icons(&mut state);
+        }
+
         // E6 epic: execute a confirmed power intent (the Apple menu's alerts).
         // Neither host fn returns — the machine halts (shutdown) or resets
         // (reboot); the serial line is the last word if it somehow doesn't.

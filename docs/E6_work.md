@@ -22,10 +22,36 @@ speaker volume, date & time, appearance (themes), and network/TCP-IP (display on
 - `lib.rs` — externs for the new host fns; `fill_desktop` uses `fb_pattern` when the pattern is on; `sync_settings` pushes the three live knobs and refreshes the clock/IP rows with change-damage; power intents execute after the frame (`wm: shutting down` / `wm: restarting` on serial, then the host call).
 - The Demo window is gone: bare `wm` defaults to `Layout::Desktop`.
 
+## Plan Sprint 1 — launcher correctness (6.13 + 6.14, same day)
+
+The epic plan (`docs/E6_Desktop_Completeness_Agile_plan.md`) Sprint 1 is the two
+smallest highest-value items:
+
+- **6.13 launch args.**  Desktop-launched apps got `argc=0`, and the kernel
+  zero-pads entry params, so `fib`/`arith` computed on `n = 0`.  The plan proposed a
+  WM-side sentinel arg; the codebase already had a better convention — `collatz.wat`
+  treats entry param 0 as "no arg" and defaults to 27.  `fib` (→ 10) and `arith`
+  (→ 5) now do the same, so no WM or kernel change was needed and explicit args still
+  win (`run fib.wasm 20` → 6765).  Trade-off, accepted with collatz: `run fib.wasm 0`
+  means "default", not `fib(0)`.
+- **6.14 Refresh Icons.**  `File ▸ Refresh Icons` (row 2; Test Alert moved to row 3)
+  records an `icon_refresh` intent in the pure model; `lib.rs` clears the grid and
+  re-runs `discover_icons` (same intent pattern as `pending_power`).  Live-verified:
+  click → menu closes → grid re-renders, WM alive.
+
+The menu change broke two things the sweep caught, both now fixed: the WM selftest
+opens Test Alert by **row index** (row 2) and panicked on `s.alert.unwrap()` when the
+row became Refresh Icons — the silent panic handler makes that trap look like a WM
+crash, not a stale test; and its dropdown-width golden check.  Both updated, plus the
+host tests (`wm_core` 101/101: File geometry 4 rows, hover rows, one-shot intent test).
+
 ## Verification (MCP QEMU, KVM)
 
 - Host suite: `wm_core` 100/100, `sys` 10/10, `keyboard_routing` 8/8; the `qemu_test_*`
   failures are the pre-existing sandbox Eof artifact (shell-launched QEMU, no SDL display).
+- Sprint 1: `run fib.wasm` → **55** and `run arith.wasm` → 15/22/336/42 (defaults, was
+  1 / zeros), `run fib.wasm 20` → **6765** (explicit arg wins); `wm selftest` and `wm de`
+  re-pass at 99/99 after the Test Alert row moved; File ▸ Refresh Icons clicked live.
 - `run pattern.wasm` → **PATTERN PASS**; `wm selftest` → **SELFTEST PASS**; `wm de` → **DE_SELFTEST PASS**; WM 98/98 fns JIT-compiled, zero rejects.
 - Live under injected PS/2 packets (`mouse <dx> <dy> <btn>`): bare desktop (no Demo window);
   Apple menu with the 5 items; System Settings window with all 7 rows, live RTC clock

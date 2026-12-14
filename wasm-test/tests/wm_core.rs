@@ -481,13 +481,14 @@ fn menu_bar_hit_rects() {
 #[test]
 fn menu_dropdown_geometry() {
     let f = dropdown_rect(BAR_FILE);
-    assert_eq!(f, Rect::new(32, MENUBAR_H, 12 * 8 + 16, 3 * 16 + 16)); // "Close Window" widest; 3 rows
+    assert_eq!(f, Rect::new(32, MENUBAR_H, 13 * 8 + 16, 4 * 16 + 16)); // "Refresh Icons" widest; 4 rows
     let e = dropdown_rect(BAR_EDIT);
     assert_eq!(e, Rect::new(112, MENUBAR_H, 5 * 8 + 16, 3 * 16 + 16));
     let a = dropdown_rect(BAR_APPLE);
     assert_eq!(a, Rect::new(0, MENUBAR_H, 15 * 8 + 16, 5 * 16 + 16)); // E6: 5 items, "System Settings" widest
-    assert_eq!(drop_row_rect(BAR_FILE, 0), Some(Rect::new(32, MENUBAR_H + 8, 112, 16)));
-    assert_eq!(drop_row_rect(BAR_FILE, 3), None); // 3 rows: 0,1,2 valid
+    assert_eq!(drop_row_rect(BAR_FILE, 0), Some(Rect::new(32, MENUBAR_H + 8, 120, 16)));
+    assert_eq!(drop_row_rect(BAR_FILE, 3), Some(Rect::new(32, MENUBAR_H + 8 + 48, 120, 16)));
+    assert_eq!(drop_row_rect(BAR_FILE, 4), None); // 4 rows: 0..3 valid
 }
 
 #[test]
@@ -515,9 +516,11 @@ fn menu_hover_rows_and_padding() {
     assert_eq!(s.hover_item, 0);
     s.move_to(d.x + 20, d.y + 8 + 16 + 4); // row 1
     assert_eq!(s.hover_item, 1);
-    s.move_to(d.x + 20, d.y + 8 + 32 + 4); // row 2 (Test Alert)
+    s.move_to(d.x + 20, d.y + 8 + 32 + 4); // row 2 (Refresh Icons)
     assert_eq!(s.hover_item, 2);
-    s.move_to(d.x + 20, d.y + 8 + 48 + 4); // bottom padding
+    s.move_to(d.x + 20, d.y + 8 + 48 + 4); // row 3 (Test Alert)
+    assert_eq!(s.hover_item, 3);
+    s.move_to(d.x + 20, d.y + 8 + 64 + 4); // bottom padding
     assert_eq!(s.hover_item, MENU_NONE);
     s.move_to(900, 600); // desktop
     assert_eq!(s.hover_item, MENU_NONE);
@@ -541,6 +544,20 @@ fn menu_actions_new_and_close_window() {
     let w = s.windows[2].unwrap();
     let step = MENUBAR_H + 32 + 2 * 24;
     assert_eq!((w.x, w.y), (step, step));
+}
+
+#[test]
+fn refresh_icons_records_intent_once() {
+    let mut s = WmState::new(1280, 720);
+    s.press(60, 12); // File open
+    let d = dropdown_rect(BAR_FILE);
+    s.press(d.x + 20, d.y + 8 + 32 + 4); // row 2 = Refresh Icons
+    assert_eq!(s.open_menu, MENU_NONE);
+    assert!(s.icon_refresh);
+    // The intent is one-shot: taking it clears it (lib.rs re-scans after).
+    assert!(s.take_icon_refresh());
+    assert!(!s.take_icon_refresh());
+    assert!(!s.icon_refresh);
 }
 
 #[test]
@@ -686,10 +703,10 @@ fn menu_alert_triggers() {
     assert_eq!(n, 1);
     s.press(btns[0].x + 5, btns[0].y + 5);
     assert_eq!(s.alert_result, ALERT_OK);
-    // File ▸ Test Alert (row 2) → Confirm alert.
+    // File ▸ Test Alert (row 3; Refresh Icons took row 2 in E6) → Confirm alert.
     s.press(60, 12);
     let f = dropdown_rect(BAR_FILE);
-    s.press(f.x + 20, f.y + DROP_PAD + 2 * DROP_ROW_H + 4); // row 2: Test Alert
+    s.press(f.x + 20, f.y + DROP_PAD + 3 * DROP_ROW_H + 4); // row 3: Test Alert
     assert_eq!(s.alert.map(|a| a.kind), Some(AlertKind::Confirm));
     // Dismiss via Cancel to exercise both branches end-to-end.
     let (btns, n) = alert_button_rects(AlertKind::Confirm, s.alert.unwrap().rect);

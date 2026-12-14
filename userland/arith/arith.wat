@@ -30,7 +30,12 @@
   )
 
   ;; Entry point: exercise all four functions and print each result.
+  ;; A desktop icon click (or a bare `run`) zero-pads the param, so 0 means
+  ;; "no arg" — default to 5, the convention collatz.wat already uses.
   (func (export "main") (param $n i32)
+    (if (i32.eqz (local.get $n))
+      (then (local.set $n (i32.const 5)))
+    )
     (call $print_int (call $add      (local.get $n) (i32.const 10)))
     (call $print_int (call $mul_add  (local.get $n) (i32.const 3) (i32.const 7)))
     (call $print_int (call $bitops   (local.get $n)))

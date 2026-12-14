@@ -152,6 +152,11 @@ pub enum MenuAction {
     NewWindow,
     /// Close the frontmost window.
     CloseWindow,
+    /// File ▸ Refresh Icons — re-run `fs_list` and rebuild the icon grid so
+    /// `.wasm` files added since boot appear without a reboot (E6, plan 6.14).
+    /// The rescan is host I/O, so the action only records the intent; `lib.rs`
+    /// executes it (same pattern as [`WmState::pending_power`]).
+    RefreshIcons,
     /// Apple ▸ About This WM — opens the info alert (Sprint 5).
     About,
     /// File ▸ Test Alert — opens the OK/Cancel confirm alert (Sprint 5).
@@ -290,6 +295,7 @@ pub fn menu_items(menu: u32) -> &'static [MenuItem] {
         BAR_FILE => &[
             MenuItem { action: MenuAction::NewWindow, label: b"New Window", enabled: true },
             MenuItem { action: MenuAction::CloseWindow, label: b"Close Window", enabled: true },
+            MenuItem { action: MenuAction::RefreshIcons, label: b"Refresh Icons", enabled: true },
             MenuItem { action: MenuAction::AlertTest, label: b"Test Alert", enabled: true },
         ],
         BAR_EDIT => &[
@@ -2052,6 +2058,9 @@ pub struct WmState {
     /// Power action awaiting execution: a `ConfirmShutdown`/`ConfirmRestart`
     /// alert's OK records one; `lib.rs` runs it via `sys.shutdown`/`sys.reboot`.
     pub pending_power: Option<PowerAction>,
+    /// Icon-rescan intent (File ▸ Refresh Icons, E6 plan 6.14): `lib.rs`
+    /// clears the grid and re-runs `discover_icons` when this is set.
+    pub icon_refresh: bool,
 }
 
 impl WmState {
@@ -2090,12 +2099,18 @@ impl WmState {
             kill_confirm: NO_HANDLE,
             settings: SettingsView::new(),
             pending_power: None,
+            icon_refresh: false,
         }
     }
 
     /// Take the recorded power intent (executed by `lib.rs`), leaving `None`.
     pub fn take_power(&mut self) -> Option<PowerAction> {
         self.pending_power.take()
+    }
+
+    /// Take the recorded icon-rescan intent (executed by `lib.rs`).
+    pub fn take_icon_refresh(&mut self) -> bool {
+        core::mem::replace(&mut self.icon_refresh, false)
     }
 
     /// Feed a raw `env.mouse_state` reading into the cursor.  Adds the old and
@@ -3069,6 +3084,8 @@ impl WmState {
             }
             MenuAction::Shutdown => self.open_alert(AlertKind::ConfirmShutdown),
             MenuAction::Restart => self.open_alert(AlertKind::ConfirmRestart),
+            // The rescan is host I/O (`fs_list`), so only the intent is pure.
+            MenuAction::RefreshIcons => self.icon_refresh = true,
         }
     }
 

@@ -17,7 +17,12 @@
   )
 
   ;; Entry point: compute fib(n) and print the result.
+  ;; A desktop icon click (or a bare `run`) zero-pads the param, so 0 means
+  ;; "no arg" — default to 10, the convention collatz.wat already uses.
   (func (export "main") (param $n i32)
+    (if (i32.eqz (local.get $n))
+      (then (local.set $n (i32.const 10)))
+    )
     (call $print_int (call $fib (local.get $n)))
   )
 )
