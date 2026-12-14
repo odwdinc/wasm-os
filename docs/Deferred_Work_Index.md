@@ -151,16 +151,23 @@ functions). Today's windows are kernel-mediated (surfaces, capture rings, input
 queues), and GUI apps are attached through a **manual `GUI_APPS` table** — adding
 a framebuffer app is still a WM source edit.
 
-- Real app↔WM window protocol / client SDK (`WM_Agile_plan.md:593`,
-  `DE_Agile_plan.md:565`).
+- ~~Real app↔WM window protocol / client SDK (`WM_Agile_plan.md:593`,
+  `DE_Agile_plan.md:565`).~~ **Spec written, E4 Sprint 1** — see
+  [E4_Window_server_protocol.md](E4_Window_server_protocol.md). The protocol is
+  three planes (declare / frames / events) over *existing* primitives, and the
+  plan's "IPC for control **and events**" is wrong for events: IPC is blocking
+  request/response, events are unidirectional and lossy-tolerant. The core needs
+  **zero new IPC**; the request plane is specified but deferred.
 - `GUI_APPS` is still the manual table; no discovery or auto-attach
-  (`de_work.md:749`, `architecture.md:345`).
+  (`de_work.md:749`, `architecture.md:345`). **The spec retires it** via a new
+  `env.win_list` — the WM discovers windowed tasks instead of matching names.
 - Surface-pool budget question for any app larger than 640×400 (`AGENTS.md:97`).
 - Per-task blocking keyboard input (`read_line` semantics inside a task) needs
   the fiber-switch machinery re-applied to keyboard waits
   (`DE_Agile_plan.md:555`, `:569`).
 
 → Full plan: [E4_Window_Server_SDK_Agile_plan.md](E4_Window_Server_SDK_Agile_plan.md)
+→ Protocol spec (Sprint 1): [E4_Window_server_protocol.md](E4_Window_server_protocol.md)
 
 ---
 

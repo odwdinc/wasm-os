@@ -41,7 +41,7 @@ Design documents, agile plans and work logs.  Index:
 
 | Doc | Contents |
 |---|---|
-| `E4_Window_Server_SDK_Agile_plan.md` | Window server & client SDK (app↔WM protocol) |
+| `E4_Window_Server_SDK_Agile_plan.md`, `E4_Window_server_protocol.md` | Window server & client SDK (app↔WM protocol) + the Sprint-1 protocol spec |
 | `E5_Robustness_Known_Issues_Agile_plan.md` | Open anomalies and unresolved bugs |
 | `E6_Desktop_Completeness_Agile_plan.md` | Desktop completeness (cursor theming, …) |
 | `E7_IPC_Enhancements_Agile_plan.md`, `E7_IPC_work.md` | IPC & mailbox enhancements + work log |

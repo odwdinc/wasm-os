@@ -1,6 +1,9 @@
 # Epic E4 — Window Server & Client SDK (App↔WM Protocol)
 
-> **Status:** Proposed (derived from a deferred-work audit, 2026-12-11).
+> **Status:** In progress — **Sprint 1 (protocol spec) complete 2026-12-14**;
+> the spec is [E4_Window_server_protocol.md](E4_Window_server_protocol.md) and is
+> **proposed, not implemented** (no code has changed for it yet).
+> (Derived from a deferred-work audit, 2026-12-11.)
 > **Priority:** **P2 — architectural unification.**
 > **Consolidates deferred work from:** the WM and DE "out of scope (later epics)"
 > lists — both name this as *"the big follow-on epic"* / *"the natural next epic."*
@@ -65,18 +68,27 @@ desktop a platform rather than a demo.
 
 ## Proposed scope
 
-### Sprint 1 — Window-server protocol design
+### Sprint 1 — Window-server protocol design ✅ **done 2026-12-14**
+→ **[E4_Window_server_protocol.md](E4_Window_server_protocol.md)** is the spec.
+
 - Define the **app↔WM protocol**: how an app declares a window (size, title,
   content type), how it pushes frames (surface write + version bump), how it
   receives events (keyboard, mouse, focus, resize, close), and how it signals
   lifecycle (ready, exited).
-- Decide the transport: reuse the **IPC mailbox** (E7) for control/events, and the
-  **surface pool** for frame data (already the fastest path — a redirected
-  `fb_blit` is a ~48×-cheaper memcpy into BSS).
+- ~~Decide the transport: reuse the **IPC mailbox** (E7) for control/events, and
+  the **surface pool** for frame data~~. **Decided: three planes, and the core
+  needs no IPC.** The plan's premise was half wrong — IPC is *blocking
+  request/response*, which fits neither 60 Hz app→WM frames (already a ~48×
+  -cheaper redirected memcpy) nor unidirectional lossy-tolerant WM→app events.
+  Frames ride the **surface pool**, events ride the **existing input queues**
+  (three new kind codes cost *nothing* in the kernel — `input_push` has no kind
+  whitelist), and declaration is three new host fns. The IPC **request** plane is
+  specified but deferred, so no blocking call ever enters an app's frame loop.
 - Write the protocol down (this doc becomes the spec) and a **client SDK** shape:
   a small userland crate (`userland/wm_sdk` or similar) that apps link, wrapping
   the host fns into ergonomic calls (`win.create`, `win.push_frame`,
-  `win.next_event`, `win.close`).
+  `win.next_event`, `win.close`). — Shape specified in §8; the crate is
+  Sprint 3's.
 
 ### Sprint 2 — Kernel window-server host fns
 - Add/reshape host fns so an app can: create/destroy a window, attach a content
