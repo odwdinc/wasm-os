@@ -57,6 +57,18 @@ extern "C" {
     fn func_call_count() -> i64;
 }
 
+// E3 epic (Sprint 4): the audio host API lives under its own wasm import
+// module (`register_host("audio", …)` in the kernel; a plain `extern "C"`
+// block imports under "env").  The import name is the symbol name, hence
+// `play` — the same import gb-wasm uses.
+#[link(wasm_import_module = "audio")]
+extern "C" {
+    /// `audio.play(ptr, len, rate)` — copy `len` little-endian i16 mono samples
+    /// from linear memory into the kernel PCM ring; returns the count queued,
+    /// or -1 for a bad pointer/length.
+    fn play(ptr: i32, len: i32, rate: i32) -> i32;
+}
+
 struct Printer;
 
 impl uWrite for Printer {
@@ -192,11 +204,82 @@ impl Screen for WasmScreen {
     }
 }
 
-// ── NoAudio ───────────────────────────────────────────────────────────────────
-struct NoAudio;
+// ── Audio (E3 epic, Sprint 4): APU → kernel PCM ring ──────────────────────────
+//
+// runes' 2A03 APU runs inside the bus tick: `Apu::tick()` queues one i16
+// sample every CPU_FREQ/AUDIO_SAMPLE_FREQ ≈ 41 CPU cycles, at 44 100 Hz.
+// The samples used to go to a `NoAudio` stub; they now land in a fixed
+// `static mut` ring that the frame loop drains once per presented frame with
+// a single `audio.play` host call — the drain-once-per-frame discipline
+// gb-wasm uses for its APU stream.
+//
+// Why a static and not a speaker field: `APU::new` takes `&'a mut dyn
+// Speaker` and the APU lives for the whole run, so the main loop cannot
+// borrow the speaker back (the same reason `GOLDEN_*_SEEN` are statics —
+// `&mut dyn Screen` has no downcast either).  Single-threaded (one task, one
+// fiber), so the ring needs no synchronization.
+//
+// Sizing: one NTSC frame ≈ 29 780 CPU cycles ≈ 734 samples at 44.1 kHz, so
+// 2048 samples is ~2.8 frames of headroom; a full ring drops new samples.
+// The kernel's own ring is 8192 samples (≈186 ms) and drains at the rate the
+// APU produces, so occupancy stays near zero in steady state.
 
-impl Speaker for NoAudio {
-    fn queue(&mut self, _sample: i16) {}
+const AUDIO_RING_SAMPLES: usize = 2048;
+
+static mut AUDIO_RING: [i16; AUDIO_RING_SAMPLES] = [0; AUDIO_RING_SAMPLES];
+static mut AUDIO_RING_LEN: usize = 0;
+
+// TEMP DIAG (E3 Sprint 4 bring-up): where does the sample chain break?
+// `q` = APU queue() calls, `d` = drain_audio() play() calls, `p` = samples
+// the kernel accepted.  Reported in the 30-frame line; remove once the
+// silence-after-first-transient question is answered.
+static mut AUDIO_Q: u32 = 0;
+static mut AUDIO_D: u32 = 0;
+static mut AUDIO_P: u32 = 0;
+/// Last 16 samples the APU queued — a window into the actual output
+/// (constant DC vs quiet music vs full-scale) at report time.
+static mut AUDIO_LAST16: [i16; 16] = [0; 16];
+static mut AUDIO_LAST16_I: u32 = 0;
+
+/// The runes `Speaker`: the APU's sample sink.  Queued samples accumulate in
+/// `AUDIO_RING` until the frame loop drains them.
+struct PcmSpeaker;
+
+impl Speaker for PcmSpeaker {
+    #[inline]
+    fn queue(&mut self, sample: i16) {
+        unsafe {
+            AUDIO_Q += 1;
+            let i = (*&raw mut AUDIO_LAST16_I) as usize;
+            (*&raw mut AUDIO_LAST16)[i] = sample;
+            (*&raw mut AUDIO_LAST16_I) = (i as u32 + 1) & 15;
+            if AUDIO_RING_LEN < AUDIO_RING_SAMPLES {
+                AUDIO_RING[AUDIO_RING_LEN] = sample;
+                AUDIO_RING_LEN += 1;
+            }
+        }
+    }
+}
+
+/// Drain the APU's queued samples into the kernel PCM ring — once per
+/// presented frame, one `audio.play` host call.  No-op when the frame queued
+/// nothing (e.g. before the first sample).  The rate is runes' own
+/// `AUDIO_SAMPLE_FREQ`, so the pitch is exact by construction.
+unsafe fn drain_audio() {
+    let n = AUDIO_RING_LEN;
+    if n == 0 {
+        return;
+    }
+    let ptr = core::ptr::addr_of!(AUDIO_RING).cast::<i16>() as i32;
+    let ret = play(ptr, n as i32, runes::apu::AUDIO_SAMPLE_FREQ as i32);
+    AUDIO_RING_LEN = 0;
+    AUDIO_D += 1;
+    if ret > 0 {
+        AUDIO_P += ret as u32;
+    }
+    if AUDIO_D <= 3 {
+        dbg_printf!("[nes] drain#{} n={} ret={}\n", unsafe { AUDIO_D }, n as i32, ret);
+    }
 }
 
 // ── GamepadPoller (E2 epic, Sprint 1) ─────────────────────────────────────────
@@ -392,7 +475,9 @@ pub extern "C" fn main() {
     let mapper = RefMapper::new(&mut *mapper_box as &mut dyn Mapper);
 
     let mut screen  = WasmScreen::new();
-    let mut speaker = NoAudio;
+    // E3 Sprint 4: the APU's samples go to the kernel PCM ring via the
+    // static ring in `PcmSpeaker` (drained once per frame below).
+    let mut speaker = PcmSpeaker;
 
     let mut cpu = CPU::new(CPUMemory::new(&mapper, Some(&p1ctl), None));
     let mut ppu = PPU::new(PPUMemory::new(&mapper), &mut screen);
@@ -435,6 +520,10 @@ pub extern "C" fn main() {
             cpu.step();
         }
         frame_counter = unsafe { FRAME_COUNT };
+
+        // E3 Sprint 4: drain this frame's APU samples into the kernel PCM ring
+        // (one `audio.play` host call per frame; see `drain_audio`).
+        unsafe { drain_audio() };
 
         // Golden frame-12 checksum: the one-line regression assertion.
         // GOLDEN_*_SEEN were captured inside Screen::frame() before the spin
@@ -480,10 +569,33 @@ pub extern "C" fn main() {
             let miss = unsafe { jit_miss_count() };
 
             dbg_printf!(
-                "[nes] frame={} ms/frame={} ops/frame={} ops/sec={} blit={}us/f icalls={} miss={} (target 16ms)\n",
+                "[nes] frame={} ms/frame={} ops/frame={} ops/sec={} blit={}us/f icalls={} miss={} aud_q={} aud_d={} aud_p={} (target 16ms)\n",
                 frame_counter as i32, ms_per_frame, ops_per_frame as i32, ops_per_sec as i32,
-                blit_per_frame as i32, icalls_delta as i32, miss as i32
+                blit_per_frame as i32, icalls_delta as i32, miss as i32,
+                unsafe { AUDIO_Q }, unsafe { AUDIO_D }, unsafe { AUDIO_P }
             );
+            // TEMP DIAG: the APU's last 16 queued samples — is the output a
+            // constant DC, quiet music, or full-scale?
+            unsafe {
+                let mut line = [0i16; 16];
+                for i in 0..16 { line[i] = AUDIO_LAST16[i]; }
+                for i in 0..16 {
+                    dbg_printf!("{}{}", line[i], if i == 15 { "\n" } else { " " });
+                }
+                // The forced-pulse1 poke that used to live here was a false
+                // lead: `write_reg4(0x0F)` puts `0x0F & 7 = 7` in the period's
+                // high bits, so period = 0x7F2 = 2034 → 1789773/(16·2035) =
+                // **55 Hz**, not the 880 Hz its comment claimed.  Re-poked every
+                // 30 frames with a 254-quarter-frame length it was a near-
+                // continuous 55 Hz drone that masked whatever the ROM was
+                // playing — and it *did* reach the speaker, which is what
+                // proved the APU → ring → SB16 path end-to-end.
+                // TEMP DIAG: which channels the ROM has enabled (0x4015 length
+                // flags — bit0 pulse1, bit1 pulse2, bit2 triangle, bit3 noise,
+                // bit4 dmc).  All-zero means the ROM never wrote 0x4015.
+                dbg_printf!("[nes] apu_status={} (dec; bit0 p1 1 p2 2 tri 4 noise 8 dmc 16)\n",
+                    apu.read_status() as i32);
+            }
 
             last_report_frame = frame_counter;
             last_report_time  = now;
