@@ -247,8 +247,13 @@ work log repeated it at epic close:
 - ~~**Caller identity** in the mailbox (per-caller state, auth-style services)~~
   — **done, E7 Sprint 3** (`ipc.caller` names the peeked request's caller).
   (`IPC_Agile_plan.md:357`).
-- **Parsed-`Module` caching** in `Instance` — the callee module is re-parsed from
-  raw bytes on every `ipc.call` (`IPC_Agile_plan.md:358`, `:188`).
+- ~~**Parsed-`Module` caching** in `Instance`~~ — **dropped, E7 Sprint 4, closed
+  by measurement.** `Module` is zero-allocation (all ten fields are borrowed
+  slices), so the "re-parse per call" leaks nothing; and `load` + `find_export`
+  costs **~1 µs and is flat in module size** (935 KB → 1.09 µs, 51 KB → 0.71 µs),
+  i.e. O(sections), not O(module). Caching it needs a self-referential struct for
+  a 0.006%-of-a-frame saving. (`IPC_Agile_plan.md:358`, `:188`; measured in
+  [E7_IPC_work.md](E7_IPC_work.md) § Sprint 4.)
 - **IPC over the `net` stack** for host↔guest tooling — deferred to an unnamed
   "separate epic" (`IPC_Agile_plan.md:359`).
 - No dedicated async send/recv API (async is only an accident of `timeout_ms ≤ 0`

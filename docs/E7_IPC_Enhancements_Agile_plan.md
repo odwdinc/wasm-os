@@ -1,7 +1,8 @@
 # Epic E7 — IPC & Mailbox Enhancements
 
 > **Status:** In progress — **Sprints 1 (request queues), 2 (cancellation &
-> timeout withdrawal) and 3 (caller identity) complete 2026-12-14**; work log:
+> timeout withdrawal) and 3 (caller identity) complete 2026-12-14**; Sprint 4
+> (module caching) **closed by measurement — no code**; work log:
 > [E7_IPC_work.md](E7_IPC_work.md).
 > (Derived from a deferred-work audit, 2026-12-11.)
 > **Priority:** **P3 — RPC depth.**
@@ -50,7 +51,7 @@ companion to E4** — a multi-app window server wants exactly these features.
 | 7.1 | ~~Request queues / multiple outstanding calls per callee~~ **done, E7 Sprint 1** | `IPC_Agile_plan.md:356`, `ipc_work.md:46`, `:248` | ~~One request per callee forever; a second caller gets `-5 busy`~~ | "With `MAX_INSTANCES = 2` the window is tiny; a request queue is a documented future sprint" |
 | 7.2 | ~~Timeout ≠ cancellation (no withdrawal)~~ **done, E7 Sprint 2** | `ipc_work.md:42` | ~~A timed-out request stays in the callee mailbox until served or the caller dies~~ | Deferred to "future work" |
 | 7.3 | ~~Caller identity in the mailbox~~ **done, E7 Sprint 3** | `IPC_Agile_plan.md:357`, `ipc_work.md:248` | ~~Mailboxes don't record who called~~ (`ipc.caller`) | "Future work" |
-| 7.4 | Parsed-`Module` caching in `Instance` | `IPC_Agile_plan.md:358`, `:188` | The callee module is re-parsed from raw bytes on every `ipc.call` | "Later optimization" — consciously left undone |
+| 7.4 | ~~Parsed-`Module` caching in `Instance`~~ **dropped, E7 Sprint 4** | `IPC_Agile_plan.md:358`, `:188` | ~~The callee module is re-parsed from raw bytes on every `ipc.call`~~ **Measured: ~1 µs, zero allocation — see § Sprint 4 below. Not worth caching.** | "Later optimization" — consciously left undone; **measurement says leave it undone** |
 | 7.5 | IPC over the `net` stack (host↔guest tooling) | `IPC_Agile_plan.md:359` | No network-carried IPC | Deferred to an unnamed "separate epic" |
 | 7.6 | Dedicated async send/recv API | `IPC_Agile_plan.md:91` | Async is only an accident of `timeout_ms ≤ 0` + poll; no first-class async API | Async messaging was rejected as the primary model; "stays available by simply never blocking" |
 | 7.7 | Cycle detection (`-9`) E2E-unexercised | `ipc_work.md:225` | The A→B→A cycle guard has never been exercised end-to-end — unit tests only | "Not reachable E2E with the current userland (only `ipc_cli` calls, and its callee name is fixed)" |
@@ -88,10 +89,19 @@ constraint, not the slot count.
   services and reply to a specific caller.
 - Expose it to the callee (e.g. an `ipc.caller` host fn).
 
-### Sprint 4 — Module caching
-- Cache the **parsed `Module`** in `Instance` so `ipc.call` doesn't re-parse the
+### Sprint 4 — Module caching ✅ **closed by measurement, no code**
+- ~~Cache the **parsed `Module`** in `Instance` so `ipc.call` doesn't re-parse the
   callee's bytes on every request (item 7.4). This is a pure win — measure the
-  per-call cost before/after.
+  per-call cost before/after.~~
+- **Measured, and it is not a win.** See [E7_IPC_work.md](E7_IPC_work.md)
+  § Sprint 4. The premise fails twice: `Module` is **zero-allocation** (every
+  field is a borrowed `Option<&'a [u8]>`), so there is no per-call heap leak to
+  fix; and `load()` + `find_export()` costs **~1 µs** and is *flat in module
+  size* (935 KB → 1.09 µs, 51 KB → 0.71 µs, debug build), i.e. O(sections), not
+  O(module). That is 0.006% of one 16 ms frame, on a path that runs once per
+  *blocking RPC*. Caching it would also need a self-referential struct
+  (`Module<'a>` borrowing `Instance<'a>::bytes`), which Rust forbids without
+  unsafe gymnastics. **Dropped.**
 
 ### Sprint 5 — Async API & limits (optional)
 - Add a first-class **async** send/recv pair (non-blocking submit + poll for
@@ -114,7 +124,9 @@ constraint, not the slot count.
    `-5 busy`).
 2. A timed-out request is withdrawn; it does not block the callee.
 3. A callee can identify its caller and reply to a specific caller.
-4. `ipc.call` no longer re-parses the callee module per call (measured).
+4. ~~`ipc.call` no longer re-parses the callee module per call (measured).~~
+   **Closed by measurement — the re-parse costs ~1 µs and allocates nothing, so
+   there is nothing to win.** See § Sprint 4.
 5. The cycle guard is exercised end-to-end by a real userland scenario.
 6. Regression sweep green (`qemu_test_ipc`, the error matrix, `ipc dump`).
 

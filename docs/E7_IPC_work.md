@@ -214,3 +214,64 @@ handle, and nothing reports "who is calling me".
 Module caching (7.4) — `ipc.call` re-parses the callee's module from raw bytes on
 every call.  A pure win, and the first item in this epic that is *performance*
 rather than semantics.
+
+---
+
+## Sprint 4 — Module caching: **closed by measurement, no code** (2026-12-14)
+
+**Not done — deliberately.** Item 7.4 said to cache the parsed `Module` in
+`Instance` and called it *"a pure win"*.  Measured first, as the plan instructed,
+and **it is not a win.** The plan's premise fails twice.
+
+### The measurement
+
+`load()` + `find_export()` — exactly what `host_ipc_call` does at
+`engine.rs:1783-1788` to validate the export before blocking — over 200 iterations
+per module, host-side debug build (the kernel builds `opt-level = 2`, so these
+numbers are the *pessimistic* case):
+
+| Module | Size | µs per `load` + `find_export` |
+|---|---|---|
+| `test.wasm` | 935 413 B | **1.093** |
+| `doom.wasm` | 347 757 B | **0.907** |
+| `gb.wasm` | 122 156 B | **0.871** |
+| `wm.wasm` | 50 929 B | **0.708** |
+
+**The cost is flat in module size** — a 935 KB module parses in barely more time
+than a 51 KB one.  That is the decisive number: `load()` scans *section headers*
+and `find_export()` walks the *export section*, so both are O(sections + exports),
+not O(module).  A cache could not make this meaningfully faster, because the work
+being cached is already proportional to something tiny.
+
+### Why there is nothing to cache anyway
+
+`Module` is **zero-allocation**.  Every one of its ten fields is an
+`Option<&'a [u8]>` borrowed straight out of the byte buffer, and `loader.rs` says
+so at the top of the file: *"No heap allocation is performed."*  So the "re-parse
+per call" does **not** leak — unlike the `compile_jit` scratch buffer DE Sprint 5
+found walking the bump heap 512 KiB per spawn, there is no monotonic-heap growth
+here to reclaim.  The item's implied memory win does not exist.
+
+And a cache would cost more than it saves: `Module<'a>` borrows from
+`Instance<'a>::bytes`, so storing one *inside* `Instance` is a self-referential
+struct — forbidden by Rust without `unsafe` or an `ouroboros`-style wrapper, on a
+path that runs **once per blocking RPC** and currently costs ~1 µs (0.006% of a
+16 ms frame).
+
+### What this says about the backlog
+
+Second time an epic plan's stated premise did not survive contact with the code —
+E4's *"reuse the IPC mailbox for control **and events**"* was the other
+([E4_Window_server_protocol.md](E4_Window_server_protocol.md) §0).  Worth
+measuring before building for the rest of the deferred items.
+
+### What is left in this epic
+
+- **7.5** IPC over the `net` stack (optional, larger — decide if it belongs here).
+- **7.6** First-class async send/recv (optional).
+- **7.7** Cycle guard E2E-unexercised — unit-tested only; needs a three-app
+  userland that can build A→B→A.
+- **7.8** `MAX_IPC_ARGS` / `MAX_IPC_NAME` not configurable.
+- **7.9** Foreground `run` modules excluded from IPC — by design.
+
+Sprints 1–3 are the ones E4 needed, and they are done.
