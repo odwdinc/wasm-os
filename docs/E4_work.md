@@ -144,3 +144,69 @@ delivers the kernel plane and a probe that proves it.
 - **Sprint 4** — the WM consumes `win_list` and `GUI_APPS` (`userland/wm/src/core.rs:873`)
   is retired; the surface-pool budget question (4 × 640×400×4) is settled or
   raised with a clear error.
+
+---
+
+## Sprint 4 (first half) — window discovery (2026-12-14)
+
+**Done for `nes`; `GUI_APPS` is reduced, not yet retired.** The discovery
+mechanism is generic — what remains is migrating the last two apps.
+
+### The design problem this had to solve
+
+`GUI_APPS` supplies two facts the WM needs *before* the app runs: "is this a GUI
+app" and "what is its native size." An app can only declare itself once it is
+**running**, so self-declaration is inherently late. The resolution is that the
+WM does not have to decide at launch:
+
+- Every spawned task gets a window either way (`complete_spawn`), and a console
+  window is the default.
+- `discover_gui` runs each frame and **promotes** a window to GUI when its task
+  appears in `win_list` with a surface.
+- A console app never calls `win_open`, never appears in `win_list`, and keeps
+  its terminal window.
+
+So GUI-ness became a property the **app declares** rather than one the WM looks
+up. The cost is a one-to-two-frame delay before promotion, which is invisible
+next to the JIT compile the app is doing anyway.
+
+### What changed
+
+- **`userland/wm/src/lib.rs`** — `discover_gui()`, called each frame after
+  `scan_tasks`. Polls `win_list`, and for each windowed task whose window is not
+  already surface-backed, `mark_gui(wi, surf, nw, nh)` plus a damage rect so the
+  promotion paints that frame. Idempotent, so the per-frame poll is cheap.
+- **`userland/nes-wasm/src/lib.rs`** — `declare_window()`: `win_present()` first
+  (no desktop → no-op, keeping `task-run nes.wasm` byte-for-byte unchanged), then
+  `win_open(256, 240)`. Called beside the existing `enable_keyboard_mode()`
+  startup hook. On failure it prints one line rather than failing silently.
+- **`userland/wm/src/core.rs`** — `nes` removed from `GUI_APPS`; the const is
+  re-documented as a **fallback** for apps that have not migrated. `doom` (C) and
+  `gb` remain.
+
+### Verification (MCP QEMU, KVM)
+
+- **`task-run nes.wasm`** — golden frame-12 exact (`nz=32272 cks=17e70da5`),
+  157/157, `ops/frame=0`. `win_present()` returns 0, so `declare_window()`
+  no-ops and the global blit path is untouched.
+- **Icon-click launch under the WM** — live-verified with injected PS/2 input:
+  click the `nes` icon → the task spawns, self-attaches, and `discover_gui`
+  promotes its window. Screenshot shows SMB3 compositing inside a window titled
+  `nes`, **with `nes` absent from `GUI_APPS`**. Frame 2130 at 18–19 ms/frame,
+  `ops/frame=0`, and **`blit=15–16 µs/f`** — the redirected-surface memcpy path,
+  against ~26 µs/f on the global path under `task-run`. The blit getting
+  *cheaper* is the independent confirmation that the redirect is active.
+- `SELFTEST PASS`, `DE_SELFTEST PASS` with `discover_gui` in the frame loop.
+- Host suite green; `tests/wm_core.rs::gui_native_size_known_and_unknown`
+  updated to assert `nes` now reports `None` — the test encoded the old
+  name-matching contract, so it had to change with it.
+
+### What is left in Sprint 4
+
+- Migrate **`gb`** (Rust — same shape as `nes`) and **`doom`** (C, via the
+  `doom-src/i_wasm.c` platform shim), then delete `GUI_APPS` and
+  `gui_native_size` outright. That is the point E4's success criterion 4 is met.
+- The surface-pool budget question (4 × 640×400×4 ≈ 3.9 MiB BSS) — settle or
+  raise with a clear error.
+- **Not verified:** the promotion path under a *console* app that happens to
+  call `win_open` and fail, and two GUI apps competing for the 4 surface slots.

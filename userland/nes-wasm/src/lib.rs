@@ -44,6 +44,12 @@ extern "C" {
     fn args_get(ptr: i32, cap: i32) -> i32;
     fn task_self() -> i32;
     fn input_focus(handle: i32) -> i32;
+    // E4 epic (Sprint 4): the window protocol's declare plane.  `win_present`
+    // says whether a desktop exists; `win_open` self-attaches a surface at this
+    // app's *native* size so the WM can discover it (`env.win_list`) instead of
+    // matching names against a hardcoded table.
+    fn win_present() -> i32;
+    fn win_open(w: i32, h: i32) -> i32;
 
     fn fb_blit(ptr: i32, width: i32, height: i32);
     fn fb_blit_us() -> i64;
@@ -320,6 +326,28 @@ fn enable_keyboard_mode() {
     }
 }
 
+/// E4 epic (Sprint 4): declare this app's window to the desktop.
+///
+/// With a window server present, `win_open` self-attaches a surface at the
+/// NES's native 256×240 and the WM discovers it by polling `env.win_list` — no
+/// WM source edit needed to window an app.  **With no desktop it returns -1 and
+/// this is a no-op**, so `task-run nes.wasm` keeps the plain global `fb_blit`
+/// path byte-for-byte: the frame-12 golden checksum is unaffected either way.
+fn declare_window() {
+    const W: i32 = 256;
+    const H: i32 = 240;
+    if unsafe { win_present() } == 0 {
+        return; // no window server — render to the framebuffer directly
+    }
+    let surf = unsafe { win_open(W, H) };
+    if surf < 0 {
+        // Pool full, or called from a context that cannot own a surface.  The
+        // task keeps running; it just cannot render windowed.
+        let msg = b"[nes] win_open failed, rendering globally\n";
+        unsafe { print(msg.as_ptr() as i32, msg.len() as i32) };
+    }
+}
+
 // ── SimpleCart (copied from runes/src/bin.rs) ─────────────────────────────────
 struct SimpleCart {
     chr_rom: Vec<u8>,
@@ -467,6 +495,9 @@ pub extern "C" fn main() {
     // without the WM.  A no-op without the arg (the WM manages focus) and
     // under the synchronous `run` context.
     enable_keyboard_mode();
+    // E4 epic (Sprint 4): declare the window so the WM discovers it.  No-op
+    // with no desktop, which is what keeps `task-run nes.wasm` unchanged.
+    declare_window();
 
     // Declare poller before p1ctl (p1ctl borrows poller).
     let poller = GamepadPoller;

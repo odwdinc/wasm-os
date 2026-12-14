@@ -1068,7 +1068,11 @@ fn console_reset_on_window_reuse() {
 
 #[test]
 fn gui_native_size_known_and_unknown() {
-    assert_eq!(gui_native_size(b"nes"), Some((256, 240)));
+    // E4 epic (Sprint 4): `nes` migrated to self-declaring its window
+    // (`env.win_open` → discovered via `env.win_list`), so it is no longer in
+    // the WM's fallback table.  It must now report `None` here — the table is
+    // only for apps that have *not* migrated.
+    assert_eq!(gui_native_size(b"nes"), None);
     assert_eq!(gui_native_size(b"doom"), Some((640, 400)));
     assert_eq!(gui_native_size(b"gb"), Some((160, 144)));
     // Console apps get no surface — they stay terminal windows.  There is

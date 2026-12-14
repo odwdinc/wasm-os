@@ -115,12 +115,18 @@ desktop a platform rather than a demo.
   probe) to the new protocol end-to-end as the reference implementation.
 - Verify events route correctly (focus, resize, close) and frames composite.
 
-### Sprint 4 — Auto-discovery (retire the manual table)
-- Replace the hardcoded `GUI_APPS` table with **discovery**: the WM attaches a
+### Sprint 4 — Auto-discovery (retire the manual table) ◐ **half done 2026-12-14**
+- ~~Replace the hardcoded `GUI_APPS` table with **discovery**: the WM attaches a
   surface to any task that declares a window via the new protocol (item 4.2).
-  This removes the "adding a framebuffer app is a WM edit" wart.
+  This removes the "adding a framebuffer app is a WM edit" wart.~~
+  **Mechanism landed.** `discover_gui()` polls `win_list` each frame and promotes
+  a task's window to GUI when it appears with a surface, so GUI-ness is declared
+  by the *app* rather than looked up by name.  **`nes` migrated and is gone from
+  `GUI_APPS`**, live-verified by injected icon-click.  **Remaining:** migrate
+  `gb` (Rust) and `doom` (C), then delete `GUI_APPS` + `gui_native_size` — that
+  is where criterion 4 is actually met.
 - Resolve the surface-pool budget question (item 4.3): either grow the pool, make
-  it on-demand, or define a max content size with a clear error.
+  it on-demand, or define a max content size with a clear error.  **Still open.**
 
 ### Sprint 5 — Blocking input (optional, bigger)
 - Re-apply the fiber-switch machinery to keyboard waits so a task can

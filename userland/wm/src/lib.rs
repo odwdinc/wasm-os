@@ -57,6 +57,11 @@ extern "C" {
     fn win_attach(handle: i32, w: i32, h: i32) -> i32;
     fn win_blit(surf: i32, dx: i32, dy: i32, dw: i32, dh: i32) -> i32;
     fn win_version(surf: i32) -> i32;
+    /// E4 epic (Sprint 4): enumerate windowed tasks — 16-byte records
+    /// `handle u32 | surf u32 | native_w u16 | native_h u16`.  This is how the
+    /// WM learns an app declared its own window, instead of matching app names
+    /// against a hardcoded table.  Returns the record count.
+    fn win_list(dst: i32, cap: i32) -> i32;
     // DE epic (Sprint 4): route keys to the focused task + push mouse events.
     fn input_focus(handle: i32) -> i32;
     fn input_push(handle: i32, kind: i32, a: i32, b: i32) -> i32;
@@ -731,6 +736,48 @@ fn sync_gui_frames(s: &mut WmState) {
             if let Some(win) = s.windows[i] {
                 s.dirty.add(win.content());
             }
+        }
+    }
+}
+
+/// E4 epic (Sprint 4): **window discovery.**  An app declares its own window
+/// with `env.win_open` (self-attach), so the WM no longer needs to know app
+/// names or their native sizes — `win_list` reports whoever has attached a
+/// surface.  Promote each such task's window to a GUI window.
+///
+/// Idempotent: a window already backed by a live surface is skipped, so this is
+/// cheap enough to run every frame.  A console app never appears in `win_list`
+/// and keeps its Sprint-2 terminal window, which is what makes GUI-ness a
+/// property the *app* declares rather than one the WM looks up.
+fn discover_gui(s: &mut WmState) {
+    const REC: usize = 16;
+    const CAP: usize = 8; // == MAX_INSTANCES; extra records are simply not read
+    let mut buf = [0u8; REC * CAP];
+    let n = unsafe { win_list(buf.as_mut_ptr() as i32, CAP as i32) };
+    if n <= 0 {
+        return;
+    }
+    for i in 0..(n as usize).min(CAP) {
+        let r = &buf[i * REC..][..REC];
+        let handle = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
+        let surf   = u32::from_le_bytes([r[4], r[5], r[6], r[7]]) as i32;
+        let nw = i16::from_le_bytes([r[8], r[9]])   as i32;
+        let nh = i16::from_le_bytes([r[10], r[11]]) as i32;
+        if nw <= 0 || nh <= 0 {
+            continue;
+        }
+        // The window for this task, if the WM opened one.
+        let Some(wi) = s.windows.iter().position(|w| {
+            w.as_ref().map_or(false, |w| w.task == Some(handle))
+        }) else { continue; };
+        if s.gui[wi].has_surface() {
+            continue; // already compositing it
+        }
+        s.mark_gui(wi, surf, nw, nh);
+        // Force a repaint so the promoted window is drawn this frame rather
+        // than waiting for the app's first version bump.
+        if let Some(win) = s.windows[wi] {
+            s.dirty.add(win.content());
         }
     }
 }
@@ -1717,6 +1764,10 @@ pub extern "C" fn main() {
         // `task_list` snapshot also feeds the task manager's rows.
         drain_consoles(&mut state);
         scan_tasks(&mut state);
+        // E4 epic (Sprint 4): window discovery — promote any task that declared
+        // its own window (`env.win_open`) to a GUI window.  Apps absent from
+        // the old hardcoded table get windowed with no WM source edit.
+        discover_gui(&mut state);
         sync_focus(&state);
         // DE epic (Sprint 3): poll GUI surface versions — a new app frame lives
         // in the surface, not the framebuffer, so damage the window to force a

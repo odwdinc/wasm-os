@@ -866,12 +866,18 @@ impl Cursor {
 
 // ── DE epic (Sprint 3): GUI window surfaces ───────────────────────────────────
 
-/// Known GUI apps and their native render size.  An icon whose name matches
-/// gets a window surface (`env.win_attach`) at launch; every other task-bound
-/// app stays a Sprint-2 console window.  Sizes match what each app blits:
-/// NES 256×240, DOOM 640×400 (internal 320×200 scaled 2×), GB 160×144.
+/// **Fallback** GUI apps and their native render size, for apps that have not
+/// yet declared their own window.  An icon whose name matches gets a surface
+/// (`env.win_attach`) at launch; every other task-bound app stays a Sprint-2
+/// console window.
+///
+/// **E4 epic (Sprint 4): this table is on its way out.**  An app now declares
+/// its window itself with `env.win_open`, and the WM discovers it by polling
+/// `env.win_list` (`discover_gui` in `lib.rs`) — so adding a framebuffer app is
+/// no longer a WM source edit.  `nes` has migrated and is gone from the table;
+/// `doom` (C) and `gb` remain until they self-declare, at which point this whole
+/// const and `gui_native_size` can be deleted.
 const GUI_APPS: &[(&[u8], i32, i32)] = &[
-    (b"nes", 256, 240),
     (b"doom", 640, 400),
     (b"gb", 160, 144),
 ];
