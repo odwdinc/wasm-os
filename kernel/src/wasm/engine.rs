@@ -2926,9 +2926,10 @@ pub fn destroy(handle: usize) {
         // E1 1.14: reclaim the slot's JIT code region.  Same ordering rule as
         // the arena above — the instance is dropped first and its JIT_CTX
         // snapshot cleared (above), so nothing live references the region
-        // afterwards.  Code that spilled into the shared tail is *not*
-        // reclaimed (partial reclaim — the accepted graceful-fallback
-        // trade-off, exactly like an overflowed arena allocation).
+        // afterwards.  The tail's top block goes back too when it belongs to
+        // this slot (`jit_tail_reclaim`); a spill buried under a live slot's
+        // block stays lost (partial reclaim, the accepted trade-off).
+        crate::jit::jit_tail_reclaim(handle);
         crate::jit::jit_region_reset(handle);
         SLOT_MEM[handle].fill(0);
         // A killed task may have been frozen mid-flight by the watchdog;

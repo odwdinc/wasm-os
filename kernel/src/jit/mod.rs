@@ -110,10 +110,16 @@ pub static mut JIT_BUF: JitBuf = JitBuf([0u8; JIT_BUF_SIZE]);
 static mut JIT_REGION_NEXT: [usize; JIT_NUM_REGIONS] = [0; JIT_NUM_REGIONS];
 
 /// Fill offset into the shared tail (the bytes past
-/// `JIT_NUM_REGIONS * JIT_REGION_SIZE`).  Monotonic — the tail is the
-/// graceful-fallback pool, never reclaimed (like the global heap an arena
-/// allocation falls through to).
+/// `JIT_NUM_REGIONS * JIT_REGION_SIZE`).  Monotonic except for the top block:
+/// [`jit_tail_reclaim`] hands a dead owner's block back, so repeated launches
+/// of a tail-spilling module do not accumulate.  Buried spills stay lost.
 static mut JIT_TAIL_NEXT: usize = 0;
+
+/// Per-slot tail block: the tail cursor at this life's *first* tail spill
+/// (`mark`) and after its *last* (`end`); `usize::MAX` = no spill this life.
+/// Lets [`jit_tail_reclaim`] hand the top-most tail block back on task death.
+static mut JIT_TAIL_MARK: [usize; JIT_NUM_REGIONS] = [usize::MAX; JIT_NUM_REGIONS];
+static mut JIT_TAIL_END: [usize; JIT_NUM_REGIONS] = [usize::MAX; JIT_NUM_REGIONS];
 
 /// Slot whose region currently serves [`jit_alloc`], or `usize::MAX` for none
 /// (e.g. the synchronous shell `run` context, which is not a task slot).  Set
@@ -178,7 +184,13 @@ pub fn jit_alloc(len: usize) -> Option<*mut u8> {
         if end > tail_size {
             return None; // truly exhausted: region full AND tail full
         }
+        if owner < JIT_NUM_REGIONS && JIT_TAIL_MARK[owner] == usize::MAX {
+            JIT_TAIL_MARK[owner] = JIT_TAIL_NEXT;   // first spill this life
+        }
         JIT_TAIL_NEXT = end;
+        if owner < JIT_NUM_REGIONS {
+            JIT_TAIL_END[owner] = JIT_TAIL_NEXT;
+        }
         Some((tail_base + aligned) as *mut u8)
     }
 }
@@ -211,7 +223,29 @@ pub fn jit_buf_base() -> usize {
 /// region).  Mirrors `allocator::arena_reset`.  The shared tail is *not* reset.
 pub fn jit_region_reset(slot: usize) {
     if slot < JIT_NUM_REGIONS {
-        unsafe { JIT_REGION_NEXT[slot] = 0; }
+        unsafe {
+            JIT_REGION_NEXT[slot] = 0;
+            JIT_TAIL_MARK[slot] = usize::MAX;
+            JIT_TAIL_END[slot] = usize::MAX;
+        }
+    }
+}
+
+/// Hand the shared tail's top-most block back when it belongs to `slot`:
+/// repeated launches of a tail-spilling module (doom spills ~3.4 MiB per run
+/// against an 8 MiB tail) then cost one block instead of one block per launch.
+/// Only the top block is reclaimable — a spill buried under a still-live
+/// slot's allocation stays lost, the partial-reclaim trade-off.  Call before
+/// [`jit_region_reset`], which clears the records; safe when the slot never
+/// spilled into the tail (no-op).
+pub fn jit_tail_reclaim(slot: usize) {
+    if slot >= JIT_NUM_REGIONS {
+        return;
+    }
+    unsafe {
+        if JIT_TAIL_END[slot] != usize::MAX && JIT_TAIL_NEXT == JIT_TAIL_END[slot] {
+            JIT_TAIL_NEXT = JIT_TAIL_MARK[slot];
+        }
     }
 }
 
