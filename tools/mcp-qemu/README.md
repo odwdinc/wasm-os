@@ -24,9 +24,11 @@ The launched QEMU is headless (`-display none`, serial, HMP monitor, and QMP on
 unix sockets under `target/x86_64-unknown-none/debug/`), uses the debug
 `kernel-bios.img`, and attaches `disk.img` (repo root) as virtio-blk when
 present.  It picks `accel=kvm` when `/dev/kvm` exists, else falls back to TCG,
-and passes **`-cpu host`** (KVM) / **`-cpu max`** (TCG) so the guest's CPUID
+passes **`-cpu host`** (KVM) / **`-cpu max`** (TCG) so the guest's CPUID
 matches what the CPU can actually execute — QEMU's default `qemu64` model
-under-reports SSE4.1 even under KVM, which broke the JIT's CPUID gate.
+under-reports SSE4.1 even under KVM, which broke the JIT's CPUID gate — and
+gives the guest **1 GiB** (the 8-slot task pool puts BSS at ~319 MiB; 512 MiB
+no longer fits).
 
 Setting `MCP_QEMU_AUDIO_WAV=<file>` gives QEMU an SB16 with that WAV backend,
 so guest audio is captured for `audio_analysis` (E3 epic).

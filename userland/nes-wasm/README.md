@@ -29,6 +29,11 @@ ROM: `data/game.nes` (Super Mario Bros. 3) on the FAT disk.
 - `runes`' `InputPoller` is `GamepadPoller`: one `gamepad_state()` call whose
   bit layout is `stdctl`'s `1<<n` — identical to the host API's, so `poll()`
   is the bitmask itself.  START advances the SMB3 title→player-select menu.
+- **It declares its own window** (E4 Sprint 4): `declare_window()` calls
+  `win_present()` and then `win_open(256, 240)`, so the WM composites nes inside
+  a window with no `GUI_APPS` entry on the WM's side.  With no desktop running
+  `win_present()` returns 0 and nes keeps the global framebuffer path — hence
+  the `task-run nes.wasm` behaviour above is unchanged.
 
 Plan: [`docs/E2_Input_Playability_Agile_plan.md`](../../docs/E2_Input_Playability_Agile_plan.md)
 Sprint 1.

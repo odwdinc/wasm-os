@@ -35,5 +35,10 @@ ROM: `data/game.gb` (Pokémon Red) on the FAT disk.
   146.5 Hz music) in a QEMU WAV capture — see
   [`docs/E3_Audio_work.md`](../../docs/E3_Audio_work.md) § Sprint 3.
 - All functions JIT-compiled (zero rejects); renders the animated title screen.
+- **It declares its own window** (E4 Sprint 4): `declare_window()` calls
+  `win_present()` and then `win_open(160, 144)` (the DMG's native resolution),
+  so the WM composites gb inside a window with no `GUI_APPS` entry on the WM's
+  side.  With no desktop running `win_present()` returns 0 and gb keeps the
+  global framebuffer path.
 - Frame pacing only takes effect for tasks the *scheduler* runs — under the
   synchronous `run` the emulator runs at its natural speed.

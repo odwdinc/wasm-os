@@ -9,7 +9,8 @@ runner <kernel-elf> [--run]
 ```
 
 Creates `kernel-bios.img` next to the kernel ELF and prints its path; with
-`--run` it launches `qemu-system-x86_64` on that image (512 MiB, serial →
+`--run` it launches `qemu-system-x86_64` on that image (**1 GiB** — the task
+pool's BSS is ~319 MiB, matching `tools/run-qemu.sh` and the MCP rig; serial →
 stdio, no-reboot).
 
 This crate opts out of the parent workspace (`[workspace]` in its manifest)

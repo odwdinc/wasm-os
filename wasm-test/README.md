@@ -18,7 +18,7 @@ cannot run.
 | File | What it covers |
 |---|---|
 | `userland.rs` | Runs userland modules host-side via `run_app` and asserts output (hello, greet, fib) |
-| `qemu.rs` | Drives a real QEMU session: shell/task output for hello, arith, collatz, counter, fib, primes; `httpd` end-to-end over TCP; `qemu_test_de` (WM selftests, kill → relaunch, GUI-stomp guard); `qemu_test_jit_traps` (trap fixtures); `qemu_test_jit_coverage` (known-good modules compile N/N with zero rejects); `qemu_test_f32` |
+| `qemu.rs` | Drives a real QEMU session: shell/task output for hello, arith, collatz, counter, fib, primes; `httpd` end-to-end over TCP; `qemu_test_ipc` (the error matrix, the queue, and the A→B→A cycle guard via `ipc_cycle.wasm`); `qemu_test_de` (WM selftests, kill → relaunch, and the GUI-stomp guard — its subject is `userland/test/stomp.wasm`, a fixture that never declares a window *by construction*, so it cannot be invalidated by an app later adopting `win_open`); `qemu_test_jit_traps` (trap fixtures); `qemu_test_jit_coverage` (known-good modules compile N/N with zero rejects); `qemu_test_f32` |
 | `console.rs`, `input.rs`, `keyboard.rs`, `keyboard_routing.rs`, `mouse.rs`, `gamepad.rs`, `audio.rs`, `surface.rs`, `ipc.rs` | DE-epic / E2-epic host-side unit tests of the kernel's pure cores (capture rings, input queues + focus, routing priority, gamepad state, audio ring, surface pool, mailbox RPC) |
 | `wm_core.rs` | WM core model: window hit-testing, resize, cursor shapes, task-manager view; also mirrors the kernel's `EV_*` constants and key codes to prove they agree |
 | `gb_padmap.rs` | Game Boy joypad mapping (stdctl → gb bits) |
@@ -33,4 +33,9 @@ cannot run.
   both.
 - QEMU-dependent tests use the MCP QEMU rig (`tools/mcp-qemu/`) when timing or
   golden-frame claims matter; a sandboxed shell QEMU drops to TCG and is ~10×
-  slower, so treat its timings as meaningless.
+  slower, so treat its timings as meaningless.  **Inside a sandbox the whole
+  `qemu.rs` suite fails with `Error: Eof` in under a second** — QEMU cannot open
+  its audio socket (`Failed to connect to PipeWire instance: Operation not
+  permitted`) and exits at spawn, before any guest code runs.  That is
+  environmental, not a regression: run the other `--test <name>` targets for
+  real and replay the QEMU scenarios by hand over the MCP serial console.

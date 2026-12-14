@@ -1,7 +1,7 @@
 # doom — DOOM port
 
 id Software's shareware DOOM source (`doom-src/`) compiled to WebAssembly and
-run as a userland task.  **448/448 functions JIT-compiled, zero rejects**;
+run as a userland task.  **562/562 functions JIT-compiled, zero rejects**;
 attract mode cycles `TITLEPIC → HELP2 → CREDIT` at 640×400 on the framebuffer,
 and it is **playable** (keyboard + mouse via the gamepad host API, E2 epic).
 
@@ -17,11 +17,14 @@ stack slot (DOOM's functions declare up to 1089 locals vs the kernel JIT's
 `MAX_LOCALS = 128`, and 212 of 617 functions were rejected), and keeps one
 private copy of every static-inline stdlib stub per translation unit (function
 count past `MAX_FUNCS`).  `-O2` inlines those away and register-allocates the
-locals: 448 functions, zero rejects.
+locals, which is what keeps the module compiling clean (zero rejects at the
+current 562 functions).
 
 `stub-headers/` provides the platform shims (`alloca.h`, `math.h`, …) and
 `doom-src/i_wasm.c` is the platform shim itself: input via the gamepad API +
-`input_next`, framebuffer via `env.fb_blit`, files via `env.fs_*`.
+`input_next`, framebuffer via `env.fb_blit`, files via `env.fs_*`, and window
+declaration via `win_present`/`win_open` (E4 Sprint 4) from `I_InitGraphics`, so
+the WM composites DOOM inside a window with no `GUI_APPS` entry on the WM's side.
 
 ## Run
 

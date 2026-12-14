@@ -26,7 +26,9 @@ fn main() {
             .arg("-drive")
             .arg(format!("format=raw,file={}", disk_image.display()))
             .arg("-m")
-            .arg("512M")
+            // 1G, not 512M: DE Sprint 0 grew the task pool to 8 slots and BSS
+            // to ~319 MiB, so tools/run-qemu.sh and the MCP rig both need 1 GiB.
+            .arg("1G")
             .arg("-serial")
             .arg("stdio")
             .arg("-no-reboot")

@@ -37,14 +37,19 @@ Design documents, agile plans and work logs.  Index:
 | `E3_Audio_Agile_plan.md`, `E3_Audio_work.md` | E3 audio epic plan + work log (SB16, WAV captures) |
 | `E3_sb16_voice_bug_handoff.md` | Handoff note for the SB16 voice bug |
 
-## Proposed epics (E4–E8)
+## Window & IPC epics (E4 / E7 — done)
 
 | Doc | Contents |
 |---|---|
-| `E4_Window_Server_SDK_Agile_plan.md`, `E4_Window_server_protocol.md`, `E4_work.md` | Window server & client SDK (app↔WM protocol) + protocol spec + work log |
+| `E4_Window_Server_SDK_Agile_plan.md`, `E4_Window_server_protocol.md`, `E4_work.md` | Window protocol (app↔WM): the declare plane's host fns, the surface/frames plane, the event plane, protocol spec + work log.  Sprint 3's shared SDK crate was measured and deferred |
+| `E7_IPC_Enhancements_Agile_plan.md`, `E7_IPC_work.md` | IPC & mailbox enhancements: FIFO queue, timeout withdrawal, caller identity, cycle guard E2E + work log.  Sprint 4's module caching was measured and dropped |
+
+## Proposed epics (E5 / E6 / E8)
+
+| Doc | Contents |
+|---|---|
 | `E5_Robustness_Known_Issues_Agile_plan.md` | Open anomalies and unresolved bugs |
 | `E6_Desktop_Completeness_Agile_plan.md` | Desktop completeness (cursor theming, …) |
-| `E7_IPC_Enhancements_Agile_plan.md`, `E7_IPC_work.md` | IPC & mailbox enhancements + work log |
 | `E8_WASM_Runtime_Completeness_Agile_plan.md` | WASM spec & runtime completeness |
 
 ## Misc

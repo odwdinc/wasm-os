@@ -23,8 +23,8 @@ directly with `cargo build --package kernel`.
 ## Notes
 
 - The host-function registry lives in `wasm/engine.rs::init_host_fns`;
-  capacity is `MAX_HOST_FUNCS = 96` (currently 77 registered: 50 `env`,
-  6 `audio`, 14 `net`, 7 `ipc`).  Full table in the [root README](../README.md#host-functions).
+  capacity is `MAX_HOST_FUNCS = 96` (currently 81 registered: 53 `env`,
+  6 `audio`, 14 `net`, 8 `ipc`).  Full table in the [root README](../README.md#host-functions).
 - `MAX_INSTANCES = 8` task-pool slots; every per-slot static (console rings,
   input queues, IPC mailboxes, exit codes) is asserted `== MAX_INSTANCES` in
   `init_host_fns`.

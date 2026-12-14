@@ -24,9 +24,22 @@ on top of it.
 `task_spawn`/`task_kill`/`task_list`/`task_self`/`task_exit_code` (desktop +
 task manager), `fs_list` (desktop icons), `console_read` (console windows),
 `input_focus`/`input_push`/`input_next` (input routing), `win_attach`/
-`win_blit`/`win_version` (GUI-window surfaces).
+`win_blit`/`win_version` (GUI-window surfaces), `win_list` (window discovery).
 
 ## Notes
+
+- **GUI-ness is declared by the app, not looked up by the WM.**  There is no
+  `GUI_APPS` table any more (E4 Sprint 4 deleted it along with
+  `gui_native_size`).  A framebuffer app calls `win_present()` then `win_open(w,
+  h)` to attach its own surface, and `discover_gui()` polls `win_list` each frame
+  and *promotes* that task's window once a surface appears — a frame or two
+  after launch, invisible next to the app's own JIT compile.  A console app never
+  declares and keeps its terminal window for good.  So adding a framebuffer app
+  needs **no WM source edit**.
+- **The WM only windows tasks it spawns.**  `scan_tasks` detects task death and
+  feeds the task manager; it never opens a window for a task that appeared on its
+  own.  `task-run nes.wasm` while the WM runs therefore shows no window — the app
+  attaches a surface nobody composites, so it is invisible (desktop intact).
 
 - **Damage-only redraw**: a *full* desktop repaint does not fit the 16 ms frame
   budget (measured 16210 µs for icons + 2 windows under KVM); the WM redraws

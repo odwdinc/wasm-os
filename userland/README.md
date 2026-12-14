@@ -25,12 +25,13 @@ Both types are embedded into the FAT volume `disk.img` at build time: `tools/bui
 | `asm/src/lib.rs` | → `asm.wasm` | In-OS WAT assembler: `asm foo.wat` assembles and writes `foo.wasm` |
 | `wm/` | → `wm.wasm` | Desktop window manager (Rust): menu bar, windows, cursor, alerts; `task-run wm.wasm` (GUI mode needs the task context — `run` can't spawn apps) |
 | `ipc_srv/`, `ipc_cli/` | → `ipc_srv.wasm`, `ipc_cli.wasm` | First live cross-task RPC pair (IPC epic): callee polls `ipc.recv`/`ipc.respond`, caller blocks in `ipc.call` |
+| `ipc_cycle/` | → `ipc_cycle.wasm` | The A→B→A cycle-guard fixture (E7 item 7.7): a callee that calls back into its blocked caller, so `ipc.call` returns `-9` |
 | `kbdtest/` | → `kbdtest.wasm` | Console echo probe: prints both keyboard and mouse events the WM routes to the focused task |
 | `gb-wasm/gb.wasm` | → `gb-wasm/gb.wasm` | Game Boy emulator (Rust, `rgy`); renders via the framebuffer and the gamepad API, with E3 audio through `audio.play` |
 | `nes-wasm/nes.wasm` | → `nes-wasm/nes.wasm` | NES emulator (Rust); golden frame-12 checksum, `task-run nes.wasm keyboard` for focused-keyboard mode |
 | `doom/` | → `doom.wasm` | DOOM (C sources under `doom-src/`, built via stub headers); needs `data/doom.wad` on the FAT disk — supply a shareware WAD before `tools/pack-fs.sh` |
 | `test/src/lib.rs` | → `test.wasm` | Integration-test module (interpreter/JIT assertions); `hang.wasm` is a deliberate-hang variant |
-| `test/*.wat` | → `test/*.wasm` | Regression fixtures: traps (`trap*.wat`), div edge (`div_edge.wat`), f32 (`f32.wat`), popcnt, shadow (`shadow.wat`), DE/gamepad/audio/surface probes, exit codes |
+| `test/*.wat` | → `test/*.wasm` | Regression fixtures: traps (`trap*.wat`), div edge (`div_edge.wat`), f32 (`f32.wat`), popcnt, shadow (`shadow.wat`), DE/gamepad/audio/surface/win probes, exit codes, and `stomp.wat` — a blitter that never declares a window, kept unwindowed *by construction* so the GUI-stomp guard always has a subject |
 | `arith/arith.wat` | → `arith.wasm` | Arithmetic operations demo |
 
 Each substantial app (`wm`, `nes-wasm`, `gb-wasm`, `doom`, `asm`, `ipc_srv`,
@@ -220,6 +221,9 @@ All imports are resolved by `(module, name)` at instantiation time.
 | `"env"."win_attach"` | `(param i32 i32 i32) → i32` | `(handle, w, h)` — claim a 640×400 surface slot and redirect the task's `fb_blit` into it; returns surface index ≥ 0 or -1 |
 | `"env"."win_blit"` | `(param i32 i32 i32 i32 i32) → i32` | `(surf, dx, dy, dw, dh)` — nearest-neighbour scale the whole surface into the framebuffer rect |
 | `"env"."win_version"` | `(param i32) → i32` | The surface's update counter; 0 when out of range |
+| `"env"."win_present"` | `() → i32` | 1 if a desktop is running and self-attaching would be composited, else 0 |
+| `"env"."win_open"` | `(param i32 i32) → i32` | `(w, h)` — self-attach a surface; returns the index ≥ 0, or -1 no server / bad dims, -2 pool full, -3 not a task slot |
+| `"env"."win_list"` | `(param i32 i32) → i32` | Copy up to `cap` 16-byte `(handle, surf, native_w, native_h)` records; returns the count |
 | `"env"."gamepad_state"` | `() → i32` | Held controller-button bitmask (canonical `stdctl` layout: A=1<<0 … RIGHT=1<<7) |
 | `"env"."gamepad_held"` | `(param i32) → i32` | 1 if the given single button bit is held, else 0; -1 when the argument is not a single button bit |
 | `"env"."gamepad_present"` | `() → i32` | The connected-button mask (0 = no controller) |
@@ -260,13 +264,14 @@ Non-blocking by design: `accept` returns -1 and `recv` returns -1 (or `udp_recv`
 
 | Import | Signature | Description |
 |---|---|---|
-| `"ipc"."call"` | `(param i32 i32 i32 i32 i32 i32 i32) → i64` | Blocking RPC `(callee_name_ptr, callee_name_len, func_name_ptr, func_name_len, args_ptr, argc, timeout_ms)`; returns the callee's result or a negative error code (-1 no task, -2 self, -3 timeout, -4 callee died, -5 mailbox busy, -6 bad ptr, -7 argc, -8 not exported, -9 call cycle, -10 foreground context) |
+| `"ipc"."call"` | `(param i32 i32 i32 i32 i32 i32 i32) → i64` | Blocking RPC `(callee_name_ptr, callee_name_len, func_name_ptr, func_name_len, args_ptr, argc, timeout_ms)`; returns the callee's result or a negative error code (-1 no task, -2 self, -3 timeout, -4 callee died, -5 callee queue full (4 deep), -6 bad ptr, -7 argc, -8 not exported, -9 call cycle, -10 foreground context) |
 | `"ipc"."status"` | `() → i32` | Last `ipc.call` status for this task: 0 = ok, negative = error code |
 | `"ipc"."recv"` | `() → i32` | 1 if a request is pending for this task, 0 if none (peek, non-blocking) |
 | `"ipc"."argc"` | `() → i32` | Arg count of the pending request |
 | `"ipc"."arg"` | `(param i32) → i32` | Arg `i` of the pending request |
 | `"ipc"."func_name"` | `(param i32 i32) → i32` | Copy the pending request's function name into callee memory (dst, cap); returns bytes copied, -1 if none |
 | `"ipc"."respond"` | `(param i64) → i32` | Complete the pending request with `result` and unblock the caller; 0 on success, -1 if none |
+| `"ipc"."caller"` | `() → i32` | The pool slot of the task whose request this task last *peeked*, or -1 if none — lets a service tell *who* asked |
 
 ---
 

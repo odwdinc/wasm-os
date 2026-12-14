@@ -43,7 +43,9 @@ Beyond the core runtime, these epics are complete:
 
 - **WM epic** — a desktop window manager (`userland/wm`): menu bar, windows with drag/resize/zoom, mouse cursor, modal alerts; PS/2 mouse + keyboard, golden-pixel selftest.
 - **IPC epic** — inter-task RPC (`ipc.call`/`ipc.respond` over kernel mailboxes): blocking caller, poll/`respond` callee, `ipc dump` shell command; [`docs/IPC_Agile_plan.md`](docs/IPC_Agile_plan.md).
-- **DE epic** — Desktop Environment: desktop icons with click-to-launch, console windows with captured output, GUI windows via a kernel **surface pool** (nes/doom/gb render scaled inside windows with zero app changes), input routing & focus, task manager; [`docs/DE_Agile_plan.md`](docs/DE_Agile_plan.md).
+- **DE epic** — Desktop Environment: desktop icons with click-to-launch, console windows with captured output, GUI windows via a kernel **surface pool**, input routing & focus, task manager; [`docs/DE_Agile_plan.md`](docs/DE_Agile_plan.md).
+- **E4 epic** — the window protocol: an app **declares** its own window (`win_present`/`win_open`, discovered by the WM through `win_list`), frames go through the surface pool, events through the per-task input queues.  Retired the WM's `GUI_APPS` table — a new framebuffer app needs no WM source edit; [`docs/E4_Window_server_protocol.md`](docs/E4_Window_server_protocol.md).  (Sprint 3's shared SDK crate was measured and deferred: it saves ~12 lines in two Rust apps and cannot help DOOM.)
+- **E7 epic** — IPC enhancements: the callee mailbox is a FIFO **queue** (4 deep) so several callers can be in flight, a timeout **withdraws** the request, and `ipc.caller` tells a service *who* asked; [`docs/E7_IPC_Enhancements_Agile_plan.md`](docs/E7_IPC_Enhancements_Agile_plan.md).  (Sprint 4's module caching was measured and dropped: `load` + `find_export` costs ~1 µs and is flat in module size.)
 - **E2 epic** — input playability: the **gamepad host API** (canonical `stdctl` button mask) fed by keyboard routing, raw scancodes and injection; NES (`task-run nes.wasm keyboard`), DOOM (playable under `task-run`, keyboard + mouse) and Game Boy (`rgy`) all consume it.
 - **E3 epic** — audio: PC-speaker tones (`audio.tone`) and a pull-based PCM ring (`audio.play`) drained at 44.1 kHz into an SB16; Game Boy music verified in a QEMU WAV capture; [`docs/E3_Audio_work.md`](docs/E3_Audio_work.md).
 
@@ -228,6 +230,9 @@ Compile with `wat2wasm`, place under `userland/`, run `tools/wasm-pack.sh`.
 | `"env"."win_attach"` | `(param i32 i32 i32) → i32` | `(handle, w, h)` — claim a 640×400 surface slot and redirect the task's `fb_blit` into it; returns surface index ≥ 0 or -1 |
 | `"env"."win_blit"` | `(param i32 i32 i32 i32 i32) → i32` | `(surf, dx, dy, dw, dh)` — nearest-neighbour scale the whole surface into the framebuffer rect, clipped |
 | `"env"."win_version"` | `(param i32) → i32` | The surface's update counter (bumped on every redirected blit); 0 when out of range |
+| `"env"."win_present"` | `() → i32` | 1 if a desktop (WM) is running and self-attaching would be composited, else 0 — an app calls this first and falls back to the global framebuffer path when it returns 0 |
+| `"env"."win_open"` | `(param i32 i32) → i32` | `(w, h)` — self-attach a surface for the calling task; returns the surface index ≥ 0, or -1 no server / bad dims, -2 pool full, -3 not a task slot (foreground `run`) |
+| `"env"."win_list"` | `(param i32 i32) → i32` | Copy up to `cap` 16-byte window records `(handle, surf, native_w, native_h)` into caller memory; returns the count.  Window discovery — this is what let the WM retire its `GUI_APPS` table |
 
 **Gamepad host functions (registered under `"env"`):**
 
@@ -271,13 +276,14 @@ Compile with `wat2wasm`, place under `userland/`, run `tools/wasm-pack.sh`.
 
 | Import | Signature | Description |
 |---|---|---|
-| `"ipc"."call"` | `(param i32 i32 i32 i32 i32 i32 i32) → i64` | Blocking RPC `(callee_name_ptr, callee_name_len, func_name_ptr, func_name_len, args_ptr, argc, timeout_ms)`; returns the callee's result or a negative error code (-1 no task, -2 self, -3 timeout, -4 callee died, -5 mailbox busy, -6 bad ptr, -7 argc, -8 not exported, -9 call cycle, -10 foreground context) |
+| `"ipc"."call"` | `(param i32 i32 i32 i32 i32 i32 i32) → i64` | Blocking RPC `(callee_name_ptr, callee_name_len, func_name_ptr, func_name_len, args_ptr, argc, timeout_ms)`; returns the callee's result or a negative error code (-1 no task, -2 self, -3 timeout, -4 callee died, -5 callee queue full (4 deep), -6 bad ptr, -7 argc, -8 not exported, -9 call cycle, -10 foreground context) |
 | `"ipc"."status"` | `() → i32` | Last `ipc.call` status for this task: 0 = ok, negative = error code |
 | `"ipc"."recv"` | `() → i32` | 1 if a request is pending for this task, 0 if none (peek, non-blocking) |
 | `"ipc"."argc"` | `() → i32` | Arg count of the pending request |
 | `"ipc"."arg"` | `(param i32) → i32` | Arg `i` of the pending request |
 | `"ipc"."func_name"` | `(param i32 i32) → i32` | Copy the pending request's function name into callee memory (dst, cap); returns bytes copied, -1 if none |
 | `"ipc"."respond"` | `(param i64) → i32` | Complete the pending request with `result` and unblock the caller; 0 on success, -1 if none |
+| `"ipc"."caller"` | `() → i32` | The pool slot of the task whose request this task last *peeked* (`recv`/`argc`/`arg`/`func_name`), or -1 if nothing is peeked or that request has left the queue — lets a service tell *who* asked |
 
 ---
 
@@ -350,7 +356,9 @@ See [docs/wasm-runtime.md](docs/wasm-runtime.md) for the complete opcode table.
 | E1 | JIT correctness: trap loudly, CPU-capability gate, code reclamation — see [docs/E1_JIT_Correctness_Agile_plan.md](docs/E1_JIT_Correctness_Agile_plan.md) | Done |
 | E2 | Input playability: gamepad API, NES/DOOM/GB input — see [docs/E2_Input_Playability_Agile_plan.md](docs/E2_Input_Playability_Agile_plan.md) | Done |
 | E3 | Audio: PC-speaker tones + PCM ring → SB16 — see [docs/E3_Audio_work.md](docs/E3_Audio_work.md) | Done |
-| E4–E8 | Window server & SDK, robustness, desktop completeness, IPC enhancements, runtime completeness — proposed | Next |
+| E4 | Window protocol: apps declare their own window, `win_list` discovery, three planes (declare/frames/events) — see [docs/E4_Window_server_protocol.md](docs/E4_Window_server_protocol.md) | Done (Sprint 3's SDK crate measured and deferred) |
+| E7 | IPC enhancements: queue, timeout withdrawal, caller identity, cycle guard E2E — see [docs/E7_IPC_Enhancements_Agile_plan.md](docs/E7_IPC_Enhancements_Agile_plan.md) | Done (Sprint 4's module caching measured and dropped) |
+| E5, E6, E8 | Robustness & known issues, desktop completeness, WASM runtime completeness — proposed | Next |
 
 ---
 
