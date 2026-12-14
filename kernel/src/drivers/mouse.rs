@@ -162,11 +162,34 @@ pub fn clamp_pos(x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
     (x.clamp(0, xmax), y.clamp(0, ymax))
 }
 
+/// Cursor-speed bounds (percent) — the settings window steps by 25 inside
+/// these, and `sys.mouse_speed` clamps to them.
+pub const MOUSE_SPEED_MIN: i32 = 25;
+pub const MOUSE_SPEED_MAX: i32 = 400;
+pub const MOUSE_SPEED_DEFAULT: i32 = 100;
+
+/// Set the cursor movement scale (percent, clamped to
+/// [`MOUSE_SPEED_MIN`]..=[`MOUSE_SPEED_MAX`]).
+pub fn set_speed(pct: i32) {
+    unsafe {
+        MOUSE_SPEED = pct.clamp(MOUSE_SPEED_MIN, MOUSE_SPEED_MAX);
+    }
+}
+
+/// The current cursor movement scale (percent).
+pub fn speed() -> i32 {
+    unsafe { MOUSE_SPEED }
+}
+
 // ── Driver state (kernel context only) ───────────────────────────────────────
 
 /// Cursor position in absolute framebuffer pixels, clamped to the screen.
 static mut CURSOR_X: i32 = 0;
 static mut CURSOR_Y: i32 = 0;
+/// Cursor movement speed, percent (E6 epic): packet deltas are scaled by
+/// this in [`process_packet`].  100 = wire speed; the settings window drives
+/// it through `sys.mouse_speed`.
+static mut MOUSE_SPEED: i32 = MOUSE_SPEED_DEFAULT;
 /// Button mask from the newest packet (bit0 L, bit1 R, bit2 M).
 static mut BUTTONS: u8 = 0;
 /// Valid packets applied since boot.
@@ -332,6 +355,13 @@ pub fn pump() {
         //    in the 8042 buffer were decoded as keyboard scancodes (garbage
         //    on the console with a real mouse).
         drain_keyboard();
+
+        // 5. E6 epic: keyboard auto-repeat — stamp the tick count, then re-fire
+        //    a held key when due (a no-op unless a key is held and repeat is
+        //    on).  Outside the IRQ-off window: `feed` may call the routing
+        //    hook, and a repeat is timer-driven, not ISR-driven.
+        crate::drivers::keyboard::set_now(crate::drivers::pit::ticks());
+        crate::drivers::keyboard::pump_repeat();
     }
 }
 
@@ -393,7 +423,14 @@ fn process_packet(pkt: [u8; 3]) {
     let (w, h) = screen_dims();
     unsafe {
         // Wire convention: +dy = UP; framebuffer y grows DOWN — flip on apply.
-        let (nx, ny) = clamp_pos(CURSOR_X + p.dx as i32, CURSOR_Y - p.dy as i32, w, h);
+        // E6 epic: scale both axes by the cursor speed (percent).
+        let sp = MOUSE_SPEED;
+        let (nx, ny) = clamp_pos(
+            CURSOR_X + p.dx as i32 * sp / 100,
+            CURSOR_Y - p.dy as i32 * sp / 100,
+            w,
+            h,
+        );
         CURSOR_X = nx;
         CURSOR_Y = ny;
         BUTTONS = p.buttons;

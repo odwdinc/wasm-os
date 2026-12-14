@@ -65,6 +65,34 @@ extern "C" {
     // DE epic (Sprint 4): route keys to the focused task + push mouse events.
     fn input_focus(handle: i32) -> i32;
     fn input_push(handle: i32, kind: i32, a: i32, b: i32) -> i32;
+    // E6 epic: desktop dither pattern — a 2×2 checkerboard fill of fg/bg.
+    fn fb_pattern(x: i32, y: i32, w: i32, h: i32, fg: i32, bg: i32);
+}
+
+// E6 epic: the system control plane (power, cursor speed, key repeat, clock).
+// `reboot`/`shutdown` never return — the kernel halts or resets the machine.
+#[link(wasm_import_module = "sys")]
+extern "C" {
+    fn reboot();
+    fn shutdown();
+    /// Set (pct < 0: read) the cursor speed percent; returns the applied value.
+    fn mouse_speed(pct: i32) -> i32;
+    /// Set (ms < 0: read) the key-repeat interval; returns the applied value.
+    fn key_repeat(ms: i32) -> i32;
+    /// Packed wall-clock: see `host_sys_now` in the kernel.
+    fn now() -> i64;
+}
+
+// E6 epic: speaker volume (the audio module apps already use).
+#[link(wasm_import_module = "audio")]
+extern "C" {
+    fn volume(pct: i32) -> i32;
+}
+
+// E6 epic: the network display row (kernel IP, 0 = none).
+#[link(wasm_import_module = "net")]
+extern "C" {
+    fn get_ip() -> i32;
 }
 
 // ── Colors & layout ────────────────────────────────────────────────────────────
@@ -180,9 +208,24 @@ fn draw_glyph5x7(x: i32, y: i32, glyph: &[u8; 7], scale: i32, color: u32) {
 
 // ── Drawing ────────────────────────────────────────────────────────────────────
 
-/// Fill the whole screen with the desktop color.
-fn draw_desktop(w: i32, h: i32) {
-    unsafe { fb_rect(0, 0, w, h, DESKTOP_GRAY as i32) };
+/// Fill a desktop-colored rect (E6: the settings' pattern row switches it to
+/// the theme's 2×2 dither).  One helper so the full-screen fill and the damage
+/// path's partial restore can never disagree about what "the desktop" looks
+/// like.
+fn fill_desktop(s: &WmState, x: i32, y: i32, w: i32, h: i32) {
+    let pal = unsafe { draw::PAL };
+    unsafe {
+        if s.settings.pattern {
+            fb_pattern(x, y, w, h, pal.dither as i32, pal.desktop as i32);
+        } else {
+            fb_rect(x, y, w, h, pal.desktop as i32);
+        }
+    }
+}
+
+/// Fill the whole screen with the desktop.
+fn draw_desktop(s: &WmState) {
+    fill_desktop(s, 0, 0, s.screen_w, s.screen_h);
 }
 
 /// Draw one `scale`×`scale` block per set bit of an 8-bit-wide bitmap, as
@@ -211,12 +254,13 @@ fn draw_bitmap(x: i32, y: i32, bitmap: &[u8], scale: i32, color: u32) {
 /// View item this way — the old hand-placed `fb_text` calls were exactly the
 /// kind of duplicate that rots).
 fn draw_menubar(w: i32) {
-    unsafe { fb_rect(0, 0, w, MENUBAR_H, MENUBAR_BG as i32) };
+    let pal = unsafe { draw::PAL };
+    unsafe { fb_rect(0, 0, w, MENUBAR_H, pal.bar_bg as i32) };
     let ty = (MENUBAR_H - 8 * MENU_SCALE) / 2; // center 16 px text in the 24 px bar
     for item in wm_core::BAR_ITEMS.iter() {
         if item.glyph {
             // The apple bitmap is inset 8 px inside its (wider) hit rect.
-            draw_bitmap(item.x + 8, ty, &APPLE_GLYPH, MENU_SCALE, MENUBAR_FG);
+            draw_bitmap(item.x + 8, ty, &APPLE_GLYPH, MENU_SCALE, pal.bar_fg);
         } else {
             let label = item.label;
             unsafe {
@@ -225,8 +269,8 @@ fn draw_menubar(w: i32) {
                     ty,
                     label.as_ptr() as i32,
                     label.len() as i32,
-                    MENUBAR_FG as i32,
-                    MENUBAR_BG as i32,
+                    pal.bar_fg as i32,
+                    pal.bar_bg as i32,
                     MENU_SCALE,
                 );
             }
@@ -267,7 +311,8 @@ fn draw_one_icon(s: &WmState, i: usize) {
     let tile_x = cell.x + (ICON_CELL_W - ICON_TILE) / 2;
     let tile_y = cell.y + 4;
     let pressed = s.pressed_icon == i as u32;
-    let bg = if pressed { HI_BG } else { ic.color };
+    let pal = unsafe { draw::PAL };
+    let bg = if pressed { pal.hi_bg } else { ic.color };
     unsafe {
         // Tile background.
         fb_rect(tile_x, tile_y, ICON_TILE, ICON_TILE, bg as i32);
@@ -293,7 +338,7 @@ fn draw_one_icon(s: &WmState, i: usize) {
             name.as_ptr() as i32,
             nl as i32,
             ICON_LABEL_FG as i32,
-            DESKTOP_GRAY as i32,
+            pal.desktop as i32,
             1,
         );
     }
@@ -322,9 +367,10 @@ fn draw_menu(s: &WmState) {
         return;
     }
     let r = dropdown_rect(menu);
+    let pal = unsafe { draw::PAL };
     unsafe {
-        fb_rect(r.x, r.y, r.w, r.h, draw::WIN_LINE as i32);
-        fb_rect(r.x + 1, r.y + 1, r.w - 2, r.h - 2, draw::WIN_BG as i32);
+        fb_rect(r.x, r.y, r.w, r.h, pal.win_line as i32);
+        fb_rect(r.x + 1, r.y + 1, r.w - 2, r.h - 2, pal.win_bg as i32);
         for (i, it) in menu_items(menu).iter().enumerate() {
             let row = match wm_core::drop_row_rect(menu, i as u32) {
                 Some(r) => r,
@@ -332,15 +378,15 @@ fn draw_menu(s: &WmState) {
             };
             let hovered = s.hover_item == i as u32;
             let (bg, fg) = if hovered {
-                (HI_BG, HI_FG)
+                (pal.hi_bg, pal.hi_fg)
             } else if it.enabled {
-                (draw::WIN_BG, draw::WIN_FG)
+                (pal.win_bg, pal.win_fg)
             } else {
-                (draw::WIN_BG, DISABLED_FG)
+                (pal.win_bg, pal.disabled_fg)
             };
             if hovered {
                 // Inverted row, inset by the panel border.
-                fb_rect(row.x + 1, row.y, row.w - 2, row.h, HI_BG as i32);
+                fb_rect(row.x + 1, row.y, row.w - 2, row.h, pal.hi_bg as i32);
             }
             fb_text(
                 row.x + wm_core::DROP_TEXT_PAD,
@@ -366,14 +412,15 @@ fn draw_alert(s: &WmState) {
         None => return,
     };
     let r = a.rect;
+    let pal = unsafe { draw::PAL };
     unsafe {
         // Shadow: offset down-right by [`wm_core::ALERT_SHADOW_PX`], dark.
         // Drawn first so the panel covers everything except the offset edge.
         let sh = wm_core::ALERT_SHADOW_PX;
-        fb_rect(r.x + sh, r.y + sh, r.w, r.h, ALERT_SHADOW as i32);
+        fb_rect(r.x + sh, r.y + sh, r.w, r.h, pal.shadow as i32);
         // Panel: 1 px border + white interior.
-        fb_rect(r.x, r.y, r.w, r.h, draw::WIN_LINE as i32);
-        fb_rect(r.x + 1, r.y + 1, r.w - 2, r.h - 2, draw::WIN_BG as i32);
+        fb_rect(r.x, r.y, r.w, r.h, pal.win_line as i32);
+        fb_rect(r.x + 1, r.y + 1, r.w - 2, r.h - 2, pal.win_bg as i32);
 
         // Message lines, centered horizontally.  Each kind carries its own
         // static text; scale 1 (8 px) glyphs, spaced down from the top.
@@ -382,7 +429,7 @@ fn draw_alert(s: &WmState) {
         for i in 0..n {
             let ln = lines[i];
             let tx = r.x + (r.w - ln.len() as i32 * 8) / 2;
-            fb_text(tx, y, ln.as_ptr() as i32, ln.len() as i32, draw::WIN_FG as i32, draw::WIN_BG as i32, 1);
+            fb_text(tx, y, ln.as_ptr() as i32, ln.len() as i32, pal.win_fg as i32, pal.win_bg as i32, 1);
             y += 16;
         }
 
@@ -391,12 +438,12 @@ fn draw_alert(s: &WmState) {
             let b = a.buttons[i];
             let label: &[u8] = if i == 0 { b"OK" } else { b"Cancel" };
             let (bg, fg) = if i == 0 {
-                (HI_BG, HI_FG)
+                (pal.hi_bg, pal.hi_fg)
             } else {
-                (draw::WIN_BG, draw::WIN_FG)
+                (pal.win_bg, pal.win_fg)
             };
             // 1 px border, then fill interior with bg.
-            fb_rect(b.x, b.y, b.w, b.h, draw::WIN_LINE as i32);
+            fb_rect(b.x, b.y, b.w, b.h, pal.win_line as i32);
             fb_rect(b.x + 1, b.y + 1, b.w - 2, b.h - 2, bg as i32);
             let tx = b.x + (b.w - label.len() as i32 * 8) / 2;
             let ty = b.y + (b.h - 8) / 2;
@@ -440,6 +487,16 @@ fn alert_lines(kind: wm_core::AlertKind) -> (&'static [&'static [u8]], usize) {
             &[b"Surface pool full" as &[u8], b"app cannot window" as &[u8]],
             2,
         ),
+        // E6: the Apple menu's power rows.  OK records the intent; `lib.rs`
+        // runs it via `sys.shutdown` / `sys.reboot` (neither returns).
+        wm_core::AlertKind::ConfirmShutdown => (
+            &[b"Shut down the system?" as &[u8], b"OK to power off" as &[u8]],
+            2,
+        ),
+        wm_core::AlertKind::ConfirmRestart => (
+            &[b"Restart the system?" as &[u8], b"OK to reboot" as &[u8]],
+            2,
+        ),
     }
 }
 
@@ -478,7 +535,7 @@ fn restore_rect(r: Rect, w: i32, h: i32, s: &WmState) {
     }
     let desk_top = r.y.max(MENUBAR_H);
     if r.bottom() > desk_top {
-        unsafe { fb_rect(r.x, desk_top, r.w, r.bottom() - desk_top, DESKTOP_GRAY as i32) };
+        fill_desktop(s, r.x, desk_top, r.w, r.bottom() - desk_top);
     }
     if r.y < MENUBAR_H {
         draw_menubar(w);
@@ -511,14 +568,20 @@ fn paint_windows(s: &WmState) {
                     None
                 };
                 // DE epic (Sprint 5): a system window renders the task list
-                // instead of a console or a surface.
+                // instead of a console or a surface.  E6: the settings window
+                // renders its control rows the same way.
                 let tm = if win.kind == wm_core::WindowKind::System {
                     Some(&s.tasks)
                 } else {
                     None
                 };
+                let st = if win.kind == wm_core::WindowKind::Settings {
+                    Some(&s.settings)
+                } else {
+                    None
+                };
                 let focused = s.focus_idx == i as u32;
-                draw::draw_window(&win, con, gui, tm, focused);
+                draw::draw_window(&win, con, gui, tm, st, focused);
                 // DE epic (Sprint 3): composite the app's surface into the
                 // aspect-correct sub-rect (letterboxed).  The window layer is
                 // repainted wholesale on damage, so re-compositing here keeps the
@@ -539,7 +602,7 @@ fn paint_windows(s: &WmState) {
 /// open alert, cursor.  The alert sits above windows and menus (top of the
 /// z-order), the cursor above everything.
 fn paint_all(s: &WmState) {
-    draw_desktop(s.screen_w, s.screen_h);
+    draw_desktop(s);
     draw_menubar(s.screen_w);
     draw_icons(s); // DE epic: desktop icons sit on the desktop, under windows
     paint_windows(s);
@@ -696,6 +759,41 @@ fn sync_focus(s: &WmState) {
     }
 }
 
+/// E6 epic: the host half of the settings window.  While it is open: push the
+/// kernel-side values (the setters clamp and are idempotent — cheaper than
+/// tracking diffs), refresh the two display rows, and damage a row only when
+/// its text changed.  The desktop-wide values (pattern, theme) need no host
+/// call — the draw path reads them from `state.settings`, and
+/// [`WmState::st_press`] already damaged the screen for them.
+fn sync_settings(s: &mut WmState) {
+    if s.settings_slot().is_none() {
+        return; // closed: nothing to push, nothing to refresh
+    }
+    let Some(c) = s.st_content() else { return };
+    unsafe {
+        mouse_speed(s.settings.mouse_speed);
+        key_repeat(s.settings.repeat_ms as i32);
+        volume(s.settings.volume as i32);
+    }
+    let mut buf = [0u8; 24];
+    let n = unsafe { wm_core::fmt_clock(&mut buf, now()) };
+    if &s.settings.clock[..s.settings.clock_len as usize] != &buf[..n] {
+        s.settings.clock[..n].copy_from_slice(&buf[..n]);
+        s.settings.clock_len = n as u8;
+        if let Some(r) = wm_core::st_row_rect(c, wm_core::ST_CLOCK) {
+            s.dirty.add(r);
+        }
+    }
+    let n = wm_core::fmt_net(&mut buf, unsafe { get_ip() } as u32);
+    if &s.settings.net[..s.settings.net_len as usize] != &buf[..n] {
+        s.settings.net[..n].copy_from_slice(&buf[..n]);
+        s.settings.net_len = n as u8;
+        if let Some(r) = wm_core::st_row_rect(c, wm_core::ST_NET) {
+            s.dirty.add(r);
+        }
+    }
+}
+
 /// Deliver this frame's mouse events to the focused app (DE epic, Sprint 4).
 ///
 /// The core decides *what* to send ([`WmState::app_mouse`] — capture rules,
@@ -784,13 +882,14 @@ fn discover_gui(s: &mut WmState) {
 
 // ── Launch argument ────────────────────────────────────────────────────────────
 
-/// `wm` → one demo window; `wm N` → N cascaded windows; `wm selftest` → the
+/// `wm` → the bare desktop (E6: the old demo window is gone — icons, menu
+/// bar, nothing else); `wm N` → N cascaded windows; `wm selftest` → the
 /// deterministic golden-pixel run.  Args arrive NUL-separated via `args_get`.
 fn arg_mode() -> Layout {
     let mut buf = [0u8; 64];
     let n = unsafe { args_get(buf.as_mut_ptr() as i32, buf.len() as i32) };
     if n <= 0 {
-        return Layout::Demo;
+        return Layout::Desktop;
     }
     let n = (n as usize).min(buf.len());
     for tok in buf[..n].split(|&b| b == 0) {
@@ -809,7 +908,7 @@ fn arg_mode() -> Layout {
             }
         }
     }
-    Layout::Demo
+    Layout::Desktop
 }
 
 fn parse_uint(b: &[u8]) -> Option<u32> {
@@ -1669,6 +1768,9 @@ pub extern "C" fn main() {
     let mut state = WmState::new(w, h);
     state.layout(mode);
     discover_icons(&mut state); // DE epic: one icon per `.wasm` app on disk
+    // E6: publish the theme's palette before the first frame (the static
+    // already holds Classic; this keeps the two in step by construction).
+    unsafe { draw::PAL = state.settings.theme().palette() };
     paint_all(&mut state);
     // Present the opening frame: draws went to the back buffer (GUI mode), so
     // without this the desktop would not appear until the first damage redraw.
@@ -1739,6 +1841,20 @@ pub extern "C" fn main() {
         if let Some(handle) = state.take_kill() {
             unsafe { task_kill(handle as i32) };
         }
+        // E6 epic: execute a confirmed power intent (the Apple menu's alerts).
+        // Neither host fn returns — the machine halts (shutdown) or resets
+        // (reboot); the serial line is the last word if it somehow doesn't.
+        if let Some(act) = state.take_power() {
+            let msg: &[u8] = match act {
+                wm_core::PowerAction::Shutdown => b"wm: shutting down\n",
+                wm_core::PowerAction::Restart => b"wm: restarting\n",
+            };
+            unsafe { print(msg.as_ptr() as i32, msg.len() as i32) };
+            match act {
+                wm_core::PowerAction::Shutdown => unsafe { shutdown() },
+                wm_core::PowerAction::Restart => unsafe { reboot() },
+            }
+        }
 
         // DE epic (Sprint 2): drain console rings into scrollbacks, stamp exit
         // banners for tasks that dropped out of `task_list`, and mirror focus
@@ -1755,6 +1871,11 @@ pub extern "C" fn main() {
         // in the surface, not the framebuffer, so damage the window to force a
         // re-composite.
         sync_gui_frames(&mut state);
+        // E6: settings window — push kernel-side values, refresh its display
+        // rows.  Then republish the palette: a theme change lands mid-frame (a
+        // settings press), and this frame's damage redraw must use the new one.
+        sync_settings(&mut state);
+        unsafe { draw::PAL = state.settings.theme().palette() };
 
         if !state.dirty.is_empty() {
             // Damage redraw: restore each dirty rect's underlying desktop /

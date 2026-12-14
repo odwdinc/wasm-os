@@ -9,20 +9,27 @@
 //! buttons.  Immediate mode via `fb_rect`/`fb_text` only.
 //! (The optional 2 px drop shadow is a stretch item — skipped.)
 use crate::wm_core::{
-    format_exit_banner, fmt_u32, letterbox_rect, ConsoleView, GuiView, Rect, TaskManagerView,
-    Window, FOCUS_NONE, LINE_MAX, TITLEBAR_H, TM_COL_ID, TM_COL_NAME, TM_COL_STATE, TM_COL_UP,
-    TM_COL_WIN, TM_HDR_H, TM_HEADERS, TM_ROW_H, tm_kill_btn, tm_refresh_btn, tm_row_rect,
+    format_exit_banner, fmt_u32, letterbox_rect, theme_name, ConsoleView, GuiView, Palette, Rect,
+    SettingsView, TaskManagerView, Theme, Window, FOCUS_NONE, LINE_MAX, ST_CLOCK, ST_MOUSE,
+    ST_PATTERN, ST_REPEAT, ST_ROWS, ST_THEME, ST_VOLUME, ST_ROW_H, TITLEBAR_H,
+    TM_COL_ID, TM_COL_NAME, TM_COL_STATE, TM_COL_UP, TM_COL_WIN, TM_HDR_H, TM_HEADERS, TM_ROW_H,
+    st_minus_btn, st_plus_btn, st_row_rect, st_toggle_btn, tm_kill_btn, tm_refresh_btn, tm_row_rect,
 };
-// Inverted-video highlight + disabled grey: the same pair the menu hover, the
-// alert's default button and the dropdown's disabled items use (crate-root
-// constants, so every highlight in the WM looks identical).
-use crate::{DISABLED_FG, HI_BG, HI_FG};
 
 extern "C" {
     fn fb_rect(x: i32, y: i32, w: i32, h: i32, rgb: i32);
     fn fb_text(x: i32, y: i32, ptr: i32, len: i32, fg: i32, bg: i32, scale: i32);
 }
 
+/// The palette every draw site reads (E6 themes).  `lib.rs` sets it once per
+/// frame from the settings' theme before any drawing; single-threaded wasm, and
+/// the whole draw path is already `unsafe`.  Initialized to Classic so a draw
+/// before the first frame still renders the pre-E6 look.
+pub static mut PAL: Palette = Theme::Classic.palette();
+
+// The constants below are the **Classic** palette values, kept because the
+// selftests assert golden pixels against them and the default theme *is*
+// Classic — they must not drift from `Theme::Classic::palette()`.
 /// Border / box ring — black.
 pub const WIN_LINE: u32 = 0x00_00_00;
 /// Title bar and content — white.
@@ -44,41 +51,46 @@ pub const CON_PAD: i32 = 4;
 /// `gui` is the window's GUI surface state (DE epic, Sprint 3) — `Some` wins
 /// over `con`, since a GUI window renders neither scrollback nor its name;
 /// `tm` is the task-list model of a **system** window (DE epic, Sprint 5) and
-/// wins over both — a system window is never a console or GUI window;
+/// `settings` the control model of a **settings** window (E6 epic) — both win
+/// over `con`/`gui`, since neither is ever a console or GUI window;
 /// `focused` shades the title bar (DE epic, Sprint 2).
 pub fn draw_window(
     win: &Window,
     con: Option<&ConsoleView>,
     gui: Option<&GuiView>,
     tm: Option<&TaskManagerView>,
+    settings: Option<&SettingsView>,
     focused: bool,
 ) {
     let (x, y, w, h) = (win.x, win.y, win.w, win.h);
     unsafe {
         // Border: black frame, white interior.
-        fb_rect(x, y, w, h, WIN_LINE as i32);
-        fb_rect(x + 1, y + 1, w - 2, h - 2, WIN_BG as i32);
+        fb_rect(x, y, w, h, PAL.win_line as i32);
+        fb_rect(x + 1, y + 1, w - 2, h - 2, PAL.win_bg as i32);
         // Title bar (drag handle): shaded grey when focused.
-        let bar = if focused { FOCUS_BAR } else { WIN_BG };
+        let bar = if focused { PAL.focus_bar } else { PAL.win_bg };
         fb_rect(x + 1, y + 1, w - 2, TITLEBAR_H - 1, bar as i32);
         // Separator under the title bar.
-        fb_rect(x + 1, y + TITLEBAR_H - 1, w - 2, 1, WIN_LINE as i32);
+        fb_rect(x + 1, y + TITLEBAR_H - 1, w - 2, 1, PAL.win_line as i32);
         // Close box (left) and zoom box (right): black ring, bar-coloured centre.
         let cb = win.close_box();
-        fb_rect(cb.x, cb.y, cb.w, cb.h, WIN_LINE as i32);
+        fb_rect(cb.x, cb.y, cb.w, cb.h, PAL.win_line as i32);
         fb_rect(cb.x + 2, cb.y + 2, cb.w - 4, cb.h - 4, bar as i32);
         let zb = win.zoom_box();
-        fb_rect(zb.x, zb.y, zb.w, zb.h, WIN_LINE as i32);
+        fb_rect(zb.x, zb.y, zb.w, zb.h, PAL.win_line as i32);
         fb_rect(zb.x + 2, zb.y + 2, zb.w - 4, zb.h - 4, bar as i32);
         // Title centred in the bar (8 px glyphs, scale 1, 24 px bar).
         let t = win.title();
         if !t.is_empty() {
             let tx = x + (w - t.len() as i32 * 8) / 2;
-            fb_text(tx, y + 8, t.as_ptr() as i32, t.len() as i32, WIN_FG as i32, bar as i32, 1);
+            fb_text(tx, y + 8, t.as_ptr() as i32, t.len() as i32, PAL.win_fg as i32, bar as i32, 1);
         }
         if let Some(tm) = tm {
             // System window (DE epic, Sprint 5): the task list.
             draw_task_manager(win, tm);
+        } else if let Some(st) = settings {
+            // Settings window (E6 epic): the control rows.
+            draw_settings(win, st);
         } else {
             match (gui, con) {
                 // GUI surface window (DE epic, Sprint 3): the content area is the
@@ -91,7 +103,7 @@ pub fn draw_window(
                     let cy = y + TITLEBAR_H + (h - TITLEBAR_H) / 2;
                     if !t.is_empty() {
                         let tx = x + (w - t.len() as i32 * 8) / 2;
-                        fb_text(tx, cy - 4, t.as_ptr() as i32, t.len() as i32, WIN_FG as i32, WIN_BG as i32, 1);
+                        fb_text(tx, cy - 4, t.as_ptr() as i32, t.len() as i32, PAL.win_fg as i32, PAL.win_bg as i32, 1);
                     }
                 }
                 (None, Some(con)) => draw_console(win, con),
@@ -118,7 +130,7 @@ fn draw_gui(win: &Window, g: &GuiView) {
             fill_letterbox_bars(c, letterbox_rect(c, g.native_w, g.native_h));
             return;
         }
-        fb_rect(c.x, c.y, c.w, c.h, WIN_BG as i32);
+        fb_rect(c.x, c.y, c.w, c.h, PAL.win_bg as i32);
         let mut buf = [0u8; LINE_MAX];
         let n = format_exit_banner(&mut buf, g.exit_code);
         // `fb_text` clips to the *screen* only, so an over-long banner would
@@ -132,7 +144,7 @@ fn draw_gui(win: &Window, g: &GuiView) {
         let row = 8; // 8×8 font, scale 1
         let x = c.x + (c.w - n as i32 * row) / 2;
         let y = c.y + (c.h - row) / 2;
-        fb_text(x, y, buf.as_ptr() as i32, n as i32, WIN_FG as i32, WIN_BG as i32, 1);
+        fb_text(x, y, buf.as_ptr() as i32, n as i32, PAL.win_fg as i32, PAL.win_bg as i32, 1);
     }
 }
 
@@ -144,16 +156,16 @@ fn draw_gui(win: &Window, g: &GuiView) {
 fn fill_letterbox_bars(c: Rect, lb: Rect) {
     unsafe {
         if lb.y > c.y {
-            fb_rect(c.x, c.y, c.w, lb.y - c.y, CON_BG as i32);
+            fb_rect(c.x, c.y, c.w, lb.y - c.y, PAL.con_bg as i32);
         }
         if c.bottom() > lb.bottom() {
-            fb_rect(c.x, lb.bottom(), c.w, c.bottom() - lb.bottom(), CON_BG as i32);
+            fb_rect(c.x, lb.bottom(), c.w, c.bottom() - lb.bottom(), PAL.con_bg as i32);
         }
         if lb.x > c.x {
-            fb_rect(c.x, lb.y, lb.x - c.x, lb.h, CON_BG as i32);
+            fb_rect(c.x, lb.y, lb.x - c.x, lb.h, PAL.con_bg as i32);
         }
         if c.right() > lb.right() {
-            fb_rect(lb.right(), lb.y, c.right() - lb.right(), lb.h, CON_BG as i32);
+            fb_rect(lb.right(), lb.y, c.right() - lb.right(), lb.h, PAL.con_bg as i32);
         }
     }
 }
@@ -165,7 +177,7 @@ fn draw_console(win: &Window, con: &ConsoleView) {
     unsafe {
         let c = win.content();
         // Black terminal background (text area + button strip).
-        fb_rect(c.x, c.y, c.w, c.h, CON_BG as i32);
+        fb_rect(c.x, c.y, c.w, c.h, PAL.con_bg as i32);
         let ta = win.console_text_area();
         let row = 8; // 8×8 font, scale 1
         let vis = (ta.h / row) as u32;
@@ -186,9 +198,9 @@ fn draw_console(win: &Window, con: &ConsoleView) {
             loop {
                 if let Some(line) = con.line_at(j) {
                     let (fg, bg) = if con.exited && j == con.count - 1 {
-                        (CON_BG as i32, WIN_BG as i32) // banner: black on white
+                        (PAL.con_bg as i32, PAL.win_bg as i32) // banner: black on white
                     } else {
-                        (CON_FG as i32, CON_BG as i32)
+                        (PAL.con_fg as i32, PAL.con_bg as i32)
                     };
                     let txt = line.text();
                     let n = txt.len().min(avail);
@@ -217,8 +229,8 @@ fn draw_console(win: &Window, con: &ConsoleView) {
                     yy,
                     con.partial.as_ptr() as i32,
                     n as i32,
-                    CON_FG as i32,
-                    CON_BG as i32,
+                    PAL.con_fg as i32,
+                    PAL.con_bg as i32,
                     1,
                 );
                 cur_x = ta.x + CON_PAD + n as i32 * row;
@@ -234,18 +246,18 @@ fn draw_console(win: &Window, con: &ConsoleView) {
         if have_cur {
             // Clamp inside the text area so a long line can't bleed out.
             let cx = cur_x.min(ta.right() - row);
-            fb_rect(cx, cur_y, row, row, CON_FG as i32);
+            fb_rect(cx, cur_y, row, row, PAL.con_fg as i32);
         }
 
         // Scroll buttons: "^" up, "v" down — grey fill, white glyph.
         let ub = win.scroll_up_btn();
         let db = win.scroll_down_btn();
-        fb_rect(ub.x, ub.y, ub.w, ub.h, BTN_BG as i32);
-        fb_rect(db.x, db.y, db.w, db.h, BTN_BG as i32);
+        fb_rect(ub.x, ub.y, ub.w, ub.h, PAL.btn_bg as i32);
+        fb_rect(db.x, db.y, db.w, db.h, PAL.btn_bg as i32);
         let up = b"^";
         let dn = b"v";
-        fb_text(ub.x + 2, ub.y + 2, up.as_ptr() as i32, 1, WIN_BG as i32, BTN_BG as i32, 1);
-        fb_text(db.x + 2, db.y + 2, dn.as_ptr() as i32, 1, WIN_BG as i32, BTN_BG as i32, 1);
+        fb_text(ub.x + 2, ub.y + 2, up.as_ptr() as i32, 1, PAL.win_bg as i32, PAL.btn_bg as i32, 1);
+        fb_text(db.x + 2, db.y + 2, dn.as_ptr() as i32, 1, PAL.win_bg as i32, PAL.btn_bg as i32, 1);
     }
 }
 /// Task-manager window content (DE epic, Sprint 5): a column header over a
@@ -265,12 +277,12 @@ fn draw_task_manager(win: &Window, tm: &TaskManagerView) {
                 c.y + (TM_HDR_H - 8) / 2,
                 label.as_ptr() as i32,
                 label.len() as i32,
-                WIN_FG as i32,
-                WIN_BG as i32,
+                PAL.win_fg as i32,
+                PAL.win_bg as i32,
                 1,
             );
         }
-        fb_rect(c.x + 1, c.y + TM_HDR_H - 1, c.w - 2, 1, WIN_LINE as i32);
+        fb_rect(c.x + 1, c.y + TM_HDR_H - 1, c.w - 2, 1, PAL.win_line as i32);
 
         let mut num = [0u8; 12];
         for i in 0..tm.n_rows {
@@ -282,10 +294,10 @@ fn draw_task_manager(win: &Window, tm: &TaskManagerView) {
             // Selected row: inverted video (the System-1 highlight), inset by the
             // window's 1 px border exactly like the menu's hovered row.
             let (bg, fg) = if tm.selected == i {
-                fb_rect(row.x + 1, row.y, row.w - 2, row.h, HI_BG as i32);
-                (HI_BG as i32, HI_FG as i32)
+                fb_rect(row.x + 1, row.y, row.w - 2, row.h, PAL.hi_bg as i32);
+                (PAL.hi_bg as i32, PAL.hi_fg as i32)
             } else {
-                (WIN_BG as i32, WIN_FG as i32)
+                (PAL.win_bg as i32, PAL.win_fg as i32)
             };
             let ty = row.y + (TM_ROW_H - 8) / 2;
             // ID — the engine pool handle (the currency task_kill uses).
@@ -319,8 +331,8 @@ fn draw_task_manager(win: &Window, tm: &TaskManagerView) {
                 c.y + TM_HDR_H + TM_ROW_H,
                 msg.as_ptr() as i32,
                 msg.len() as i32,
-                DISABLED_FG as i32,
-                WIN_BG as i32,
+                PAL.disabled_fg as i32,
+                PAL.win_bg as i32,
                 1,
             );
         }
@@ -332,20 +344,122 @@ fn draw_task_manager(win: &Window, tm: &TaskManagerView) {
         draw_tm_button(
             tm_kill_btn(c),
             b"Kill",
-            if armed { HI_BG } else { WIN_BG },
-            if armed { HI_FG } else { DISABLED_FG },
+            if armed { PAL.hi_bg } else { PAL.win_bg },
+            if armed { PAL.hi_fg } else { PAL.disabled_fg },
         );
-        draw_tm_button(tm_refresh_btn(c), b"Refresh", WIN_BG, WIN_FG);
+        draw_tm_button(tm_refresh_btn(c), b"Refresh", PAL.win_bg, PAL.win_fg);
     }
 }
 
 /// One task-manager button: 1 px black ring, filled interior, centred label.
+/// Also the settings window's −/+ and toggle buttons (E6) — same look.
 fn draw_tm_button(r: Rect, label: &[u8], fill: u32, fg: u32) {
     unsafe {
-        fb_rect(r.x, r.y, r.w, r.h, WIN_LINE as i32);
+        fb_rect(r.x, r.y, r.w, r.h, PAL.win_line as i32);
         fb_rect(r.x + 1, r.y + 1, r.w - 2, r.h - 2, fill as i32);
         let tx = r.x + (r.w - label.len() as i32 * 8) / 2;
         let ty = r.y + (r.h - 8) / 2;
         fb_text(tx, ty, label.as_ptr() as i32, label.len() as i32, fg as i32, fill as i32, 1);
+    }
+}
+
+/// Settings window content (E6 epic): one row per control — label left,
+/// value right — with −/+ or toggle buttons on the editable rows and plain
+/// text on the two display rows (clock, network).  Every rect comes from the
+/// `st_*` geometry helpers, so what is drawn and what [`Window::hit`] reports
+/// cannot disagree (the same discipline as the task manager).
+fn draw_settings(win: &Window, sv: &SettingsView) {
+    unsafe {
+        let c = win.content();
+        for i in 0..ST_ROWS {
+            let Some(row) = st_row_rect(c, i) else { continue };
+            let ty = row.y + (ST_ROW_H - 8) / 2;
+            let label: &[u8] = match i {
+                ST_PATTERN => b"Desktop pattern",
+                ST_MOUSE => b"Mouse speed",
+                ST_REPEAT => b"Key repeat",
+                ST_VOLUME => b"Speaker volume",
+                ST_CLOCK => b"Date & time",
+                ST_THEME => b"Theme",
+                _ => b"Network",
+            };
+            fb_text(
+                row.x + 8,
+                ty,
+                label.as_ptr() as i32,
+                label.len() as i32,
+                PAL.win_fg as i32,
+                PAL.win_bg as i32,
+                1,
+            );
+            match i {
+                ST_PATTERN => {
+                    // The toggle *is* the value: Solid / Dither.
+                    let name: &[u8] = if sv.pattern { b"Dither" } else { b"Solid" };
+                    draw_tm_button(st_toggle_btn(c, i), name, PAL.win_bg, PAL.win_fg);
+                }
+                ST_MOUSE | ST_REPEAT | ST_VOLUME | ST_THEME => {
+                    // Value text, right-aligned just left of the −/+ pair.
+                    // (`fmt_u32` writes into its own 12-byte buffer.)
+                    let mut num = [0u8; 12];
+                    let n: usize = match i {
+                        ST_MOUSE => {
+                            let n = fmt_u32(&mut num, sv.mouse_speed as u32);
+                            num[n] = b'%';
+                            n + 1
+                        }
+                        ST_REPEAT => {
+                            if sv.repeat_ms == 0 {
+                                num[..3].copy_from_slice(b"off");
+                                3
+                            } else {
+                                let n = fmt_u32(&mut num, sv.repeat_ms);
+                                num[n] = b' ';
+                                num[n + 1] = b'm';
+                                num[n + 2] = b's';
+                                n + 3
+                            }
+                        }
+                        ST_VOLUME => fmt_u32(&mut num, sv.volume),
+                        _ => {
+                            let name = theme_name(sv.theme());
+                            num[..name.len()].copy_from_slice(name);
+                            name.len()
+                        }
+                    };
+                    let right = st_minus_btn(c, i).x - 8;
+                    fb_text(
+                        right - n as i32 * 8,
+                        ty,
+                        num.as_ptr() as i32,
+                        n as i32,
+                        PAL.win_fg as i32,
+                        PAL.win_bg as i32,
+                        1,
+                    );
+                    draw_tm_button(st_minus_btn(c, i), b"-", PAL.win_bg, PAL.win_fg);
+                    draw_tm_button(st_plus_btn(c, i), b"+", PAL.win_bg, PAL.win_fg);
+                }
+                // Display rows: the text `lib.rs` fills from `sys.now` /
+                // `net.get_ip`, right-aligned to the row's inner edge.
+                _ => {
+                    let txt = if i == ST_CLOCK {
+                        &sv.clock[..sv.clock_len as usize]
+                    } else {
+                        &sv.net[..sv.net_len as usize]
+                    };
+                    let right = c.right() - 8;
+                    fb_text(
+                        right - txt.len() as i32 * 8,
+                        ty,
+                        txt.as_ptr() as i32,
+                        txt.len() as i32,
+                        PAL.win_fg as i32,
+                        PAL.win_bg as i32,
+                        1,
+                    );
+                }
+            }
+        }
     }
 }

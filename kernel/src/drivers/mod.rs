@@ -3,6 +3,8 @@ pub mod keyboard;
 pub mod mouse;
 pub mod netstack;
 pub mod pit;
+pub mod power;
+pub mod rtc;
 pub mod sb16;
 pub mod serial;
 pub mod virtio_blk;

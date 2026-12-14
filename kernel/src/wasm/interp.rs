@@ -701,7 +701,15 @@ impl<'a> Interpreter<'a> {
             // completion atomically: it makes no host calls, never yields, and
             // already publishes the whole-module `JIT_FN_TABLE` / `JIT_CTRL`
             // globals, so two concurrent compiles could not coexist anyway.
-            const MAX_FN_BYTES: usize = 512 * 1024;
+            //
+            // 1 MiB, raised from 512 KiB in E6: the WM's `main` (the whole
+            // frame loop) crossed 512 KiB of emitted code once the settings
+            // window and power intents landed, and a rejected entry silently
+            // drops the module to the interpreter.  The cap is a CodeBuf
+            // overflow valve, not a correctness boundary — a function that
+            // fills it is still rejected loudly, and jit_alloc spills a
+            // >1 MiB region gracefully to the shared tail (E1 1.14).
+            const MAX_FN_BYTES: usize = 1024 * 1024;
             static mut JIT_SCRATCH: [u8; MAX_FN_BYTES] = [0u8; MAX_FN_BYTES];
             let mut tmp_vec: &mut [u8] =
                 unsafe { &mut *core::ptr::addr_of_mut!(JIT_SCRATCH) };

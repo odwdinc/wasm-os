@@ -240,11 +240,8 @@ fn drag_damages_old_and_new_window_rects() {
 #[test]
 fn layout_modes() {
     let mut s = WmState::new(1280, 720);
-    s.layout(Layout::Demo);
-    assert_eq!(s.window_count(), 1);
-    let w = s.windows[0].unwrap();
-    assert_eq!((w.x, w.y), ((1280 - 320) / 2, (720 - 200) / 2));
-    assert_eq!(w.title(), b"Demo Window");
+    s.layout(Layout::Desktop);
+    assert_eq!(s.window_count(), 0); // E6: the bare desktop — no demo window
 
     s.layout(Layout::Cascade(3));
     assert_eq!(s.window_count(), 3);
@@ -476,9 +473,9 @@ fn menu_bar_hit_rects() {
     assert_eq!(s.bar_hit(10, 12), Some(BAR_APPLE));
     assert_eq!(s.bar_hit(60, 12), Some(BAR_FILE));
     assert_eq!(s.bar_hit(150, 12), Some(BAR_EDIT));
-    assert_eq!(s.bar_hit(200, 12), Some(BAR_VIEW)); // DE epic, Sprint 5
+    assert_eq!(s.bar_hit(200, 12), None); // past Edit — the View item is gone (E6)
     assert_eq!(s.bar_hit(60, MENUBAR_H), None); // below the bar
-    assert_eq!(s.bar_hit(300, 12), None); // past View
+    assert_eq!(s.bar_hit(300, 12), None); // past the bar's end
 }
 
 #[test]
@@ -488,7 +485,7 @@ fn menu_dropdown_geometry() {
     let e = dropdown_rect(BAR_EDIT);
     assert_eq!(e, Rect::new(112, MENUBAR_H, 5 * 8 + 16, 3 * 16 + 16));
     let a = dropdown_rect(BAR_APPLE);
-    assert_eq!(a, Rect::new(0, MENUBAR_H, 13 * 8 + 16, 1 * 16 + 16));
+    assert_eq!(a, Rect::new(0, MENUBAR_H, 15 * 8 + 16, 5 * 16 + 16)); // E6: 5 items, "System Settings" widest
     assert_eq!(drop_row_rect(BAR_FILE, 0), Some(Rect::new(32, MENUBAR_H + 8, 112, 16)));
     assert_eq!(drop_row_rect(BAR_FILE, 3), None); // 3 rows: 0,1,2 valid
 }
@@ -795,7 +792,7 @@ fn icon_release_away_cancels_spawn() {
 fn window_press_clears_icon_highlight() {
     let mut s = WmState::new(1280, 720);
     s.add_icon(b"hello");
-    s.layout(Layout::Demo); // one window centered
+    s.layout(Layout::Cascade(1)); // one window
     let wr = s.windows[0].unwrap().rect();
     // Highlight an icon, then press the window → highlight clears.
     s.set_pressed_icon(0);
@@ -843,7 +840,7 @@ fn closing_a_bound_window_records_a_kill() {
     assert_eq!(s.pending_kill, NO_ICON);
     // An unbound window records no kill.
     let mut s2 = WmState::new(1280, 720);
-    s2.layout(Layout::Demo);
+    s2.layout(Layout::Cascade(1));
     s2.close(0);
     assert_eq!(s2.pending_kill, NO_ICON);
 }
@@ -1511,17 +1508,200 @@ fn task_manager_opens_once_and_is_a_system_window() {
 }
 
 #[test]
-fn view_menu_opens_the_task_manager() {
+fn apple_menu_opens_the_task_manager() {
     let mut s = WmState::new(1280, 720);
-    s.press(200, 12); // the View bar item
-    assert_eq!(s.open_menu, BAR_VIEW);
-    assert_eq!(menu_items(BAR_VIEW).len(), 1);
-    assert_eq!(menu_items(BAR_VIEW)[0].action, MenuAction::TaskManager);
-    let row = drop_row_rect(BAR_VIEW, 0).unwrap();
+    s.press(10, 12); // the Apple bar item
+    assert_eq!(s.open_menu, BAR_APPLE);
+    // E6: the task manager moved here from the (deleted) View menu, alongside
+    // the settings window and the power rows.
+    let items = menu_items(BAR_APPLE);
+    assert_eq!(items.len(), 5);
+    assert_eq!(items[1].action, MenuAction::TaskManager);
+    let row = drop_row_rect(BAR_APPLE, 1).unwrap();
     s.press(row.x + 4, row.y + 4);
     assert_eq!(s.open_menu, MENU_NONE); // the click fired and closed the menu
     assert_eq!(s.window_count(), 1);
     assert!(s.task_manager_slot().is_some());
+}
+
+#[test]
+fn apple_menu_settings_and_power_rows() {
+    let mut s = WmState::new(1280, 720);
+    s.press(10, 12);
+    let items = menu_items(BAR_APPLE);
+    assert_eq!(items[2].action, MenuAction::Settings);
+    assert_eq!(items[3].action, MenuAction::Shutdown);
+    assert_eq!(items[4].action, MenuAction::Restart);
+    // Settings opens the WM-owned window (no task behind it).
+    let row = drop_row_rect(BAR_APPLE, 2).unwrap();
+    s.press(row.x + 4, row.y + 4);
+    assert_eq!(s.window_count(), 1);
+    let i = s.settings_slot().unwrap();
+    assert_eq!(s.windows[i].unwrap().kind, WindowKind::Settings);
+    assert_eq!(s.windows[i].unwrap().task, None);
+    assert_eq!(s.input_target(), None); // WM-owned: the shell keeps the keys
+    // The power rows only *ask* — the alert's OK is what records the intent.
+    s.press(10, 12);
+    let row = drop_row_rect(BAR_APPLE, 3).unwrap();
+    s.press(row.x + 4, row.y + 4);
+    assert_eq!(s.alert.map(|a| a.kind), Some(AlertKind::ConfirmShutdown));
+    assert_eq!(s.take_power(), None, "the alert is not yet a decision");
+    // Cancel drops it.
+    let (_, n) = alert_button_rects(AlertKind::ConfirmShutdown, s.alert.unwrap().rect);
+    assert_eq!(n, 2);
+    let a = s.alert.unwrap();
+    s.press(a.buttons[1].x + 2, a.buttons[1].y + 2); // Cancel
+    assert!(s.alert.is_none());
+    assert_eq!(s.take_power(), None);
+    // OK records it.
+    s.press(10, 12);
+    let row = drop_row_rect(BAR_APPLE, 4).unwrap();
+    s.press(row.x + 4, row.y + 4);
+    assert_eq!(s.alert.map(|a| a.kind), Some(AlertKind::ConfirmRestart));
+    let a = s.alert.unwrap();
+    s.press(a.buttons[0].x + 2, a.buttons[0].y + 2); // OK
+    assert!(s.alert.is_none());
+    assert_eq!(s.take_power(), Some(PowerAction::Restart));
+    assert_eq!(s.take_power(), None, "the intent is taken once");
+}
+
+#[test]
+fn settings_window_opens_once_with_kernel_defaults() {
+    let mut s = WmState::new(1280, 720);
+    let i = s.open_settings().unwrap();
+    assert_eq!(s.settings_slot(), Some(i));
+    s.open_settings(); // idempotent — the menu never stacks windows
+    assert_eq!(s.window_count(), 1);
+    let win = s.windows[i].unwrap();
+    assert_eq!(win.kind, WindowKind::Settings);
+    assert_eq!(win.task, None);
+    assert_eq!(win.title(), b"System Settings");
+    assert_eq!((win.w, win.h), (ST_W, ST_H));
+    // The defaults *are* the kernel's defaults, so a fresh WM and a fresh
+    // kernel agree without a sync round.
+    assert!(!s.settings.pattern);
+    assert_eq!(s.settings.mouse_speed, 100);
+    assert_eq!(s.settings.repeat_ms, 100);
+    assert_eq!(s.settings.volume, 80);
+    assert_eq!(s.settings.theme(), Theme::Classic);
+    // Closing kills nothing and keeps the values (they outlive the window).
+    s.close(i);
+    assert_eq!(s.pending_kill, NO_ICON);
+    assert_eq!(s.settings.mouse_speed, 100);
+    assert_eq!(s.settings_slot(), None);
+    assert_eq!(s.st_content(), None);
+}
+
+#[test]
+fn settings_steps_clamp_and_cycle() {
+    let mut sv = SettingsView::new();
+    // Mouse: ±25 steps, clamped to the kernel's 25..=400.
+    assert!(sv.step(ST_MOUSE, 1));
+    assert_eq!(sv.mouse_speed, 125);
+    for _ in 0..40 {
+        sv.step(ST_MOUSE, -1);
+    }
+    assert_eq!(sv.mouse_speed, MOUSE_MIN);
+    assert!(!sv.step(ST_MOUSE, -1), "at the floor: nothing changes");
+    for _ in 0..40 {
+        sv.step(ST_MOUSE, 1);
+    }
+    assert_eq!(sv.mouse_speed, MOUSE_MAX);
+    assert!(!sv.step(ST_MOUSE, 1), "at the ceiling: nothing changes");
+    // Repeat cycles the presets without wrapping.
+    assert_eq!(sv.repeat_ms, 100);
+    assert!(sv.step(ST_REPEAT, 1));
+    assert_eq!(sv.repeat_ms, 50);
+    assert!(!sv.step(ST_REPEAT, 1), "50 ms is the fastest preset");
+    assert!(sv.step(ST_REPEAT, -1));
+    assert_eq!(sv.repeat_ms, 100);
+    assert!(sv.step(ST_REPEAT, -1));
+    assert_eq!(sv.repeat_ms, 250);
+    assert!(sv.step(ST_REPEAT, -1));
+    assert_eq!(sv.repeat_ms, 0);
+    assert!(!sv.step(ST_REPEAT, -1), "off is the slowest preset");
+    // Volume: ±10, clamped to 0..=100.
+    assert_eq!(sv.volume, 80);
+    for _ in 0..20 {
+        sv.step(ST_VOLUME, -1);
+    }
+    assert_eq!(sv.volume, VOL_MIN as u32);
+    assert!(!sv.step(ST_VOLUME, -1));
+    for _ in 0..20 {
+        sv.step(ST_VOLUME, 1);
+    }
+    assert_eq!(sv.volume, VOL_MAX as u32);
+    // Theme cycles the three, no wrap.
+    assert_eq!(sv.theme, 0);
+    assert!(sv.step(ST_THEME, 1));
+    assert_eq!(sv.theme(), Theme::Midnight);
+    assert!(sv.step(ST_THEME, 1));
+    assert_eq!(sv.theme(), Theme::Paper);
+    assert!(!sv.step(ST_THEME, 1), "Paper is the last theme");
+    assert!(sv.step(ST_THEME, -1));
+    assert_eq!(sv.theme(), Theme::Midnight);
+    // Pattern toggles; the display rows never change.
+    assert!(!sv.pattern);
+    assert!(sv.step(ST_PATTERN, 1));
+    assert!(sv.pattern);
+    assert!(!sv.step(ST_CLOCK, 1), "display rows are read-only");
+    assert!(!sv.step(ST_NET, -1));
+}
+
+#[test]
+fn settings_press_steps_rows_and_damages() {
+    let mut s = WmState::new(1280, 720);
+    let i = s.open_settings().unwrap();
+    let c = s.st_content().unwrap();
+    // The hit region and the press agree (the cursor-shape discipline).
+    let pb = st_plus_btn(c, ST_MOUSE);
+    assert_eq!(s.windows[i].unwrap().hit(pb.x + 2, pb.y + 2), Some(HitRegion::StControl));
+    s.dirty.clear();
+    s.press(pb.x + 2, pb.y + 2);
+    assert_eq!(s.settings.mouse_speed, 125);
+    assert_eq!(s.dirty.get(0), Some(st_row_rect(c, ST_MOUSE).unwrap()));
+    // The − button steps back down.
+    let mb = st_minus_btn(c, ST_MOUSE);
+    s.press(mb.x + 2, mb.y + 2);
+    assert_eq!(s.settings.mouse_speed, 100);
+    // The pattern toggle damages the *whole screen* (desktop-wide), not a row.
+    s.dirty.clear();
+    let tb = st_toggle_btn(c, ST_PATTERN);
+    s.press(tb.x + 2, tb.y + 2);
+    assert!(s.settings.pattern);
+    assert_eq!(s.dirty.get(0), Some(Rect::new(0, 0, 1280, 720)));
+    // The theme row damages the whole screen too.
+    s.dirty.clear();
+    let tb = st_plus_btn(c, ST_THEME);
+    s.press(tb.x + 2, tb.y + 2);
+    assert_eq!(s.settings.theme(), Theme::Midnight);
+    assert_eq!(s.dirty.get(0), Some(Rect::new(0, 0, 1280, 720)));
+    // A press outside every row's buttons changes no value (it only raises):
+    // the pattern is still on from the toggle press above, the speed untouched.
+    s.press(c.x + 4, c.y + 4); // label area of row 0
+    assert!(s.settings.pattern);
+    assert_eq!(s.settings.mouse_speed, 100);
+}
+
+#[test]
+fn fmt_clock_and_net_match_the_kernel_packing() {
+    let mut b = [0u8; 24];
+    // The kernel's `host_sys_now` packing: sec | min<<8 | hour<<16 |
+    // mday<<24 | mon<<32 | (year%100)<<40 | dow<<48 | valid<<56.
+    let packed: i64 =
+        48 | (23 << 8) | (22 << 16) | (14 << 24) | (12 << 32) | (26 << 40) | (1 << 48) | (1 << 56);
+    let n = fmt_clock(&mut b, packed);
+    assert_eq!(&b[..n], b"2026-12-14 22:23:48");
+    // No valid bit → the placeholder, never a wrong date.
+    let n = fmt_clock(&mut b, packed & !(1 << 56));
+    assert_eq!(&b[..n], b"no RTC");
+    let n = fmt_net(&mut b, 0);
+    assert_eq!(&b[..n], b"no network");
+    // QEMU's usual 10.0.2.15 (little-endian: low byte first).
+    let n = fmt_net(&mut b, 0x0F02_000A);
+    assert_eq!(&b[..n], b"IP 10.0.2.15");
+    let n = fmt_net(&mut b, u32::MAX);
+    assert_eq!(&b[..n], b"IP 255.255.255.255");
 }
 
 #[test]

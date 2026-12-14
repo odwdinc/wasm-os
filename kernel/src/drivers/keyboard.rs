@@ -39,6 +39,82 @@ static SHIFT: AtomicBool = AtomicBool::new(false);
 /// Tracks whether either Ctrl key is currently held (scancode `0x1D`).
 static CTRL: AtomicBool = AtomicBool::new(false);
 
+// ── Auto-repeat (E6 epic) ─────────────────────────────────────────────────────
+//
+// A held key re-fires through [`feed`] after [`REP_DELAY`] ticks and then
+// every [`REP_INTERVAL`] ticks, so the shell editor, focused tasks and the
+// gamepad layer all see repeats exactly like fresh presses (they arrive
+// through the same decode + routing path).  [`pump_repeat`] is driven by
+// [`crate::drivers::mouse::pump`], which feeds [`set_now`] the PIT tick
+// count; host tests drive both with fake ticks.  Simplification: only the
+// *last* pressed key repeats — releasing it stops repeat even if another
+// key is still physically held (a re-press resumes).  Modifier and Escape
+// events are routing-only and never repeat; Ctrl+C and unmapped scancodes
+// are excluded too.
+
+/// Ticks (ms) a key must be held before its first repeat.
+pub const REP_DELAY: u64 = 500;
+/// Repeat-interval bounds (ms) and default; [`set_repeat_interval`] clamps
+/// into `MIN..=MAX` (0 disables repeat entirely).
+pub const REP_INTERVAL_MIN: u64 = 30;
+pub const REP_INTERVAL_MAX: u64 = 500;
+pub const REP_INTERVAL_DEFAULT: u64 = 100;
+
+/// Last decoded make scancode being held (0 = nothing held).
+static mut HELD_SC: u8 = 0;
+/// Tick count at the held key's press (or at the last repeat that did not
+/// reset it — a repeat re-feed carries the same scancode and keeps the
+/// original press time).
+static mut HELD_SINCE: u64 = 0;
+/// Tick count at which the next repeat is due.
+static mut NEXT_REP: u64 = 0;
+/// Ticks between repeats; 0 = repeat off.
+static mut REP_INTERVAL: u64 = REP_INTERVAL_DEFAULT;
+/// Latest tick count, set by [`set_now`] each pump.
+static mut NOW: u64 = 0;
+
+/// Feed the current tick count (PIT ticks are ms) — called by
+/// [`crate::drivers::mouse::pump`] before [`pump_repeat`].
+pub fn set_now(t: u64) {
+    unsafe { NOW = t; }
+}
+
+/// Set the repeat interval in ms; 0 disables repeat, otherwise clamped to
+/// [`REP_INTERVAL_MIN`]..=[`REP_INTERVAL_MAX`].  Driven by
+/// `sys.key_repeat` from the settings window.
+pub fn set_repeat_interval(ms: u64) {
+    unsafe {
+        REP_INTERVAL = if ms == 0 { 0 } else { ms.clamp(REP_INTERVAL_MIN, REP_INTERVAL_MAX) };
+    }
+}
+
+/// The current repeat interval in ms (0 = off).
+pub fn repeat_interval() -> u64 {
+    unsafe { REP_INTERVAL }
+}
+
+/// Re-fire the held key when due.  Pure timing: called from
+/// [`crate::drivers::mouse::pump`] with [`set_now`] already updated.
+pub fn pump_repeat() {
+    unsafe {
+        if HELD_SC == 0 || REP_INTERVAL == 0 {
+            return;
+        }
+        if NOW.wrapping_sub(HELD_SINCE) < REP_DELAY {
+            return;
+        }
+        if NOW.wrapping_sub(NEXT_REP) < REP_INTERVAL {
+            return;
+        }
+        let sc = HELD_SC;
+        // Re-feed the same make code: the `sc != HELD_SC` guard in `feed`
+        // keeps the original press time, and the decode/route/enqueue path
+        // is exactly the fresh-press one.
+        feed(sc);
+        NEXT_REP = NOW;
+    }
+}
+
 // ── Decode queues ─────────────────────────────────────────────────────────────
 //
 // Filled exclusively by `feed` (called from mouse::pump, kernel thread);
@@ -123,6 +199,10 @@ pub fn feed(sc: u8) {
         }
 
         if sc & 0x80 != 0 {
+            // E6 epic: a break for the held key stops auto-repeat.
+            if HELD_SC != 0 && sc & 0x7F == HELD_SC {
+                HELD_SC = 0;
+            }
             // Key-release: the shell queues never see it (unchanged), but the
             // E2 gamepad layer clears held bits from it — the break code
             // decodes through the same table as the make code, so press and
@@ -144,6 +224,20 @@ pub fn feed(sc: u8) {
             0x2E if ctrl => Key::CtrlC,
             _ => decode_key(sc, shift),
         };
+
+        // E6 epic: auto-repeat tracking.  A *new* make starts the hold timer
+        // (a repeat re-feed carries the same scancode and must not reset it);
+        // Ctrl+C (kernel kill) and unmapped scancodes never repeat.  Placed
+        // before the routing hook so a focused task's consumed keys repeat
+        // through the same path.
+        if !matches!(key, Key::CtrlC | Key::Unknown) && sc != HELD_SC {
+            HELD_SC = sc;
+            HELD_SINCE = NOW;
+            // "Eligible now" — the `REP_DELAY` guard in `pump_repeat` is what
+            // actually holds the first repeat back, so it fires at press +
+            // delay (not delay + interval) whatever the interval is.
+            NEXT_REP = NOW;
+        }
 
         // DE epic (Sprint 0): keyboard focus routing.  When the WM has set a
         // focus, every decoded key except Ctrl+C goes to the focused task's

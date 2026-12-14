@@ -121,8 +121,6 @@ pub const MENU_NONE: u32 = u32::MAX;
 pub const BAR_APPLE: u32 = 0;
 pub const BAR_FILE: u32 = 1;
 pub const BAR_EDIT: u32 = 2;
-/// DE epic (Sprint 5): `View ▸ Task Manager`.
-pub const BAR_VIEW: u32 = 3;
 
 /// One menu-bar item: its hit rect, label (empty for the glyph item), and
 /// whether it draws the apple bitmap instead of text.
@@ -138,13 +136,13 @@ pub struct BarItem {
 }
 
 /// The menu bar, left to right.  Hit rects match the draw positions in
-/// `lib.rs` (apple bitmap at 8, File text at 32, Edit at 112, View at 192;
-/// 16 px glyphs at `MENU_SCALE = 2`).
-pub const BAR_ITEMS: [BarItem; 4] = [
+/// `lib.rs` (apple bitmap at 8, File text at 32, Edit at 112; 16 px glyphs at
+/// `MENU_SCALE = 2`).  E6 epic: the DE-epic `View` item is gone — its only
+/// entry moved to the Apple menu.
+pub const BAR_ITEMS: [BarItem; 3] = [
     BarItem { id: BAR_APPLE, x: 0, w: 32, label: b"", glyph: true },
     BarItem { id: BAR_FILE, x: 32, w: 80, label: b"File", glyph: false },
     BarItem { id: BAR_EDIT, x: 112, w: 80, label: b"Edit", glyph: false },
-    BarItem { id: BAR_VIEW, x: 192, w: 80, label: b"View", glyph: false },
 ];
 
 /// What a dropdown item does when clicked.
@@ -158,9 +156,15 @@ pub enum MenuAction {
     About,
     /// File ▸ Test Alert — opens the OK/Cancel confirm alert (Sprint 5).
     AlertTest,
-    /// View ▸ Task Manager — opens (or raises) the WM's task-manager window
-    /// (DE epic, Sprint 5).
+    /// Apple ▸ Task Manager — opens (or raises) the WM's task-manager window
+    /// (DE epic, Sprint 5; moved out of the DE-epic `View` menu by E6).
     TaskManager,
+    /// Apple ▸ System Settings — opens (or raises) the settings window (E6).
+    Settings,
+    /// Apple ▸ Shut Down — confirm alert, then `sys.shutdown` (E6).
+    Shutdown,
+    /// Apple ▸ Restart — confirm alert, then `sys.reboot` (E6).
+    Restart,
 }
 
 /// One dropdown entry.
@@ -202,6 +206,9 @@ pub fn alert_footprint(r: Rect) -> Rect {
 /// `ConfirmKill` (DE epic, Sprint 5) is `Confirm`'s two-button shape with the
 /// task manager's wording — its OK turns the remembered handle into a kill
 /// intent ([`WmState::ask_kill`]).
+/// `ConfirmShutdown` / `ConfirmRestart` (E6 epic) are the Apple-menu power
+/// actions' two-button shape — their OK records [`WmState::pending_power`],
+/// which `lib.rs` executes via `sys.shutdown` / `sys.reboot`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AlertKind {
     Info,
@@ -209,6 +216,8 @@ pub enum AlertKind {
     Error,
     NoSurface,
     ConfirmKill,
+    ConfirmShutdown,
+    ConfirmRestart,
 }
 
 /// Button indices (also the recorded result: 1 = OK, 2 = Cancel).
@@ -240,7 +249,11 @@ pub fn alert_rect(screen_w: i32, screen_h: i32) -> Rect {
 /// the panel's bottom edge.  Returns the rects (unused slots empty) and the
 /// button count.
 pub fn alert_button_rects(kind: AlertKind, r: Rect) -> ([Rect; 2], u32) {
-    let n = if kind == AlertKind::Confirm || kind == AlertKind::ConfirmKill {
+    let n = if kind == AlertKind::Confirm
+        || kind == AlertKind::ConfirmKill
+        || kind == AlertKind::ConfirmShutdown
+        || kind == AlertKind::ConfirmRestart
+    {
         2
     } else {
         1
@@ -263,7 +276,17 @@ pub fn alert_button_rects(kind: AlertKind, r: Rect) -> ([Rect; 2], u32) {
 /// The dropdown contents of a menu-bar item.
 pub fn menu_items(menu: u32) -> &'static [MenuItem] {
     match menu {
-        BAR_APPLE => &[MenuItem { action: MenuAction::About, label: b"About This WM", enabled: true }],
+        // E6 epic: the Apple menu is the system menu — About, the task manager
+        // (moved here from the DE-epic `View` menu, which is now gone), the
+        // settings window, and the power actions.  Both system windows are
+        // WM-owned; neither ever spawns a task.
+        BAR_APPLE => &[
+            MenuItem { action: MenuAction::About, label: b"About This WM", enabled: true },
+            MenuItem { action: MenuAction::TaskManager, label: b"Task Manager", enabled: true },
+            MenuItem { action: MenuAction::Settings, label: b"System Settings", enabled: true },
+            MenuItem { action: MenuAction::Shutdown, label: b"Shut Down", enabled: true },
+            MenuItem { action: MenuAction::Restart, label: b"Restart", enabled: true },
+        ],
         BAR_FILE => &[
             MenuItem { action: MenuAction::NewWindow, label: b"New Window", enabled: true },
             MenuItem { action: MenuAction::CloseWindow, label: b"Close Window", enabled: true },
@@ -273,11 +296,6 @@ pub fn menu_items(menu: u32) -> &'static [MenuItem] {
             MenuItem { action: MenuAction::CloseWindow, label: b"Cut", enabled: false },
             MenuItem { action: MenuAction::CloseWindow, label: b"Copy", enabled: false },
             MenuItem { action: MenuAction::CloseWindow, label: b"Paste", enabled: false },
-        ],
-        // DE epic (Sprint 5): the task manager is a WM-owned *system* window,
-        // not an app — opening it never spawns a task.
-        BAR_VIEW => &[
-            MenuItem { action: MenuAction::TaskManager, label: b"Task Manager", enabled: true },
         ],
         _ => &[],
     }
@@ -783,6 +801,9 @@ pub enum HitRegion {
     /// Task-manager window: the **Refresh** button — press forces an immediate
     /// re-poll of `task_list` and repaints the list.
     TmRefresh,
+    /// Settings window: a row's −/+ or toggle button — the row is recovered
+    /// from the y coordinate at press time (the region carries no index).
+    StControl,
     /// Everything else — press raises only.
     Content,
 }
@@ -963,10 +984,14 @@ pub fn letterbox_rect(content: Rect, native_w: i32, native_h: i32) -> Rect {
 /// nothing, because there is no task behind it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum WindowKind {
-    /// A normal window: an unbound demo/cascade window, or one bound to a task.
+    /// A normal window: an unbound cascade window, or one bound to a task.
     User,
     /// A WM-owned system window (the task manager).
     System,
+    /// A WM-owned settings window (E6 epic) — same no-task semantics as
+    /// [`WindowKind::System`], a separate kind so the two windows' lookups
+    /// (`task_manager_slot` / `settings_slot`) stay unambiguous.
+    Settings,
 }
 
 /// A window.  `z` is the stacking order — higher is in front.  The title is a
@@ -1122,6 +1147,23 @@ impl Window {
             } else {
                 Some(HitRegion::Content)
             }
+        } else if self.kind == WindowKind::Settings {
+            // Settings window (E6): the row buttons, like the task manager's,
+            // win over the resize corner.  The row index is recovered from `y`
+            // at press time (`st_row_index`), so one region covers all rows;
+            // the checked rects mirror `st_press` exactly (only the pattern
+            // row has a toggle) so a shape never disagrees with a press.
+            let c = self.content();
+            for i in 0..ST_ROWS {
+                let toggle_hit = i == ST_PATTERN && st_toggle_btn(c, i).contains(x, y);
+                if st_plus_btn(c, i).contains(x, y)
+                    || st_minus_btn(c, i).contains(x, y)
+                    || toggle_hit
+                {
+                    return Some(HitRegion::StControl);
+                }
+            }
+            Some(HitRegion::Content)
         } else if self.resize_mask(x, y) != 0 {
             Some(HitRegion::Resize)
         } else if self.title_bar().contains(x, y) {
@@ -1426,6 +1468,422 @@ impl Default for TaskManagerView {
     }
 }
 
+// ── E6 epic: themes ───────────────────────────────────────────────────────────
+//
+// The settings window's Appearance row picks a [`Theme`]; every draw site
+// reads its colours from [`Theme::palette`] instead of hard-coded constants.
+// The constants that remain in `draw.rs`/`lib.rs` (`WIN_BG`, `HI_BG`, …) are
+// the **Classic** values — the selftests assert against them and the default
+// theme *is* Classic, so they cannot drift from what a fresh boot draws.
+
+/// A colour set, one per theme.  Every draw site reads its colours from here.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Palette {
+    /// Desktop fill.
+    pub desktop: u32,
+    /// Desktop dither squares (the pattern setting's second colour).
+    pub dither: u32,
+    /// Menu-bar strip background / text.
+    pub bar_bg: u32,
+    pub bar_fg: u32,
+    /// Window interior / text / border ring.
+    pub win_bg: u32,
+    pub win_fg: u32,
+    pub win_line: u32,
+    /// Focused window's title bar.
+    pub focus_bar: u32,
+    /// Console terminal background / text, scroll-button fill.
+    pub con_bg: u32,
+    pub con_fg: u32,
+    pub btn_bg: u32,
+    /// Inverted-video highlight (menu hover, selected row, default button).
+    pub hi_bg: u32,
+    pub hi_fg: u32,
+    /// Disabled text.
+    pub disabled_fg: u32,
+    /// Alert drop shadow.
+    pub shadow: u32,
+}
+
+/// The selectable appearance themes (the settings window's Theme row cycles
+/// through them; [`THEME_COUNT`] is its length).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Theme {
+    /// The WM-epic System-1 look: 50 % gray desktop, white windows, black bar.
+    Classic,
+    /// A dark desktop with charcoal windows — the same System-1 geometry.
+    Midnight,
+    /// Warm paper tones — a cream desktop-side, tan windows.
+    Paper,
+}
+
+pub const THEME_COUNT: u32 = 3;
+
+/// The theme's display name (the settings window's value label).
+pub fn theme_name(t: Theme) -> &'static [u8] {
+    match t {
+        Theme::Classic => b"Classic",
+        Theme::Midnight => b"Midnight",
+        Theme::Paper => b"Paper",
+    }
+}
+
+impl Theme {
+    /// The palette this theme draws with.  `Classic` is byte-identical to the
+    /// pre-E6 constants (see the section note above).  `const` so the draw
+    /// path's `static mut PAL` can initialize to it.
+    pub const fn palette(self) -> Palette {
+        match self {
+            Theme::Classic => Palette {
+                desktop: 0x55_55_55,
+                dither: 0x4A_4A_4A,
+                bar_bg: 0x00_00_00,
+                bar_fg: 0xFF_FF_FF,
+                win_bg: 0xFF_FF_FF,
+                win_fg: 0x00_00_00,
+                win_line: 0x00_00_00,
+                focus_bar: 0x80_80_80,
+                con_bg: 0x00_00_00,
+                con_fg: 0xC0_C0_C0,
+                btn_bg: 0x55_55_55,
+                hi_bg: 0x00_00_00,
+                hi_fg: 0xFF_FF_FF,
+                disabled_fg: 0x80_80_80,
+                shadow: 0x22_22_22,
+            },
+            Theme::Midnight => Palette {
+                desktop: 0x1A_1A_24,
+                dither: 0x24_24_30,
+                bar_bg: 0x05_05_0A,
+                bar_fg: 0xE0_E0_E0,
+                win_bg: 0x26_26_2E,
+                win_fg: 0xE8_E8_E8,
+                win_line: 0x0A_0A_0E,
+                focus_bar: 0x3C_3C_48,
+                con_bg: 0x10_10_14,
+                con_fg: 0xB8_B8_B8,
+                btn_bg: 0x3A_3A_44,
+                hi_bg: 0xE8_E8_E8,
+                hi_fg: 0x26_26_2E,
+                disabled_fg: 0x70_70_78,
+                shadow: 0x0C_0C_10,
+            },
+            Theme::Paper => Palette {
+                desktop: 0x8B_85_78,
+                dither: 0x7E_78_69,
+                bar_bg: 0x2E_2A_22,
+                bar_fg: 0xF2_EE_DC,
+                win_bg: 0xF5_F1_E2,
+                win_fg: 0x2A_24_1A,
+                win_line: 0x2A_24_1A,
+                focus_bar: 0xD8_D2_BC,
+                con_bg: 0x20_1C_14,
+                con_fg: 0xCF_C8_B0,
+                btn_bg: 0xD8_D2_BC,
+                hi_bg: 0x2A_24_1A,
+                hi_fg: 0xF5_F1_E2,
+                disabled_fg: 0x9A_94_84,
+                shadow: 0x4A_44_38,
+            },
+        }
+    }
+}
+
+// ── E6 epic: the settings window ──────────────────────────────────────────────
+//
+// A WM-owned system window (like the task manager: no task behind it, keys
+// stay with the shell) holding the desktop's basic controls.  Pure state here;
+// the host half in `lib.rs` reads the values back each frame and pushes the
+// kernel-side ones (`sys.mouse_speed`, `sys.key_repeat`, `audio.volume`) and
+// the two display rows (`sys.now`, `net.get_ip`).  Nothing persists across a
+// reboot — the defaults below are the kernel's own defaults, so a fresh boot
+// and a fresh WM agree.
+
+/// Settings window size.
+pub const ST_W: i32 = 340;
+pub const ST_H: i32 = 184;
+/// Row metrics: height, top/bottom padding, and the square -/+ button side.
+pub const ST_ROW_H: i32 = 20;
+pub const ST_PAD: i32 = 8;
+pub const ST_BTN: i32 = 16;
+/// Wide toggle button (the Desktop row's Solid/Dither switch).
+pub const ST_TOGGLE_W: i32 = 72;
+/// Row count and row ids.
+pub const ST_ROWS: u32 = 7;
+pub const ST_PATTERN: u32 = 0;
+pub const ST_MOUSE: u32 = 1;
+pub const ST_REPEAT: u32 = 2;
+pub const ST_VOLUME: u32 = 3;
+pub const ST_CLOCK: u32 = 4;
+pub const ST_THEME: u32 = 5;
+pub const ST_NET: u32 = 6;
+
+/// Key-repeat presets the row cycles through (ms between repeats; 0 = off).
+/// Mirrors the kernel's `sys.key_repeat` clamp (30..=500).
+pub const REPEAT_PRESETS: [u32; 4] = [0, 250, 100, 50];
+/// Mouse-speed step (percent) and bounds — the kernel clamps to the same.
+pub const MOUSE_STEP: i32 = 25;
+pub const MOUSE_MIN: i32 = 25;
+pub const MOUSE_MAX: i32 = 400;
+/// Volume step and bounds (the kernel's `audio.volume` clamps to 0..=100).
+pub const VOL_STEP: i32 = 10;
+pub const VOL_MIN: i32 = 0;
+pub const VOL_MAX: i32 = 100;
+
+/// The settings window's state: the control values plus the two display rows'
+/// text buffers (`lib.rs` fills them from `sys.now` / `net.get_ip`).
+#[derive(Clone, Copy, Debug)]
+pub struct SettingsView {
+    /// Desktop dither on/off (the pattern setting).
+    pub pattern: bool,
+    /// Cursor speed, percent.
+    pub mouse_speed: i32,
+    /// Key-repeat interval in ms (0 = off); always one of [`REPEAT_PRESETS`].
+    pub repeat_ms: u32,
+    /// Speaker volume, 0–100.
+    pub volume: u32,
+    /// Index into the theme list (0 = [`Theme::Classic`]).
+    pub theme: u8,
+    /// "YYYY-MM-DD HH:MM:SS" (or the invalid-RTC placeholder), `clock_len` bytes.
+    pub clock: [u8; 24],
+    pub clock_len: u8,
+    /// "IP 10.0.2.15" / "no network", `net_len` bytes.
+    pub net: [u8; 24],
+    pub net_len: u8,
+}
+
+impl SettingsView {
+    /// Defaults — equal to the kernel's own defaults, so a fresh WM and a
+    /// fresh kernel agree without a sync round.
+    pub const fn new() -> Self {
+        SettingsView {
+            pattern: false,
+            mouse_speed: 100,
+            repeat_ms: 100,
+            volume: 80,
+            theme: 0,
+            clock: [0u8; 24],
+            clock_len: 0,
+            net: [0u8; 24],
+            net_len: 0,
+        }
+    }
+
+    /// The theme index as a [`Theme`].
+    pub fn theme(&self) -> Theme {
+        match self.theme {
+            1 => Theme::Midnight,
+            2 => Theme::Paper,
+            _ => Theme::Classic,
+        }
+    }
+
+    /// Step the control on row `i` by `dir` (-1 / +1; the toggle row flips
+    /// regardless).  Returns true when a value changed — the caller damages
+    /// the row (or, for the desktop-wide rows, the whole screen).
+    pub fn step(&mut self, row: u32, dir: i32) -> bool {
+        match row {
+            ST_PATTERN => {
+                self.pattern = !self.pattern;
+                true
+            }
+            ST_MOUSE => {
+                let v = (self.mouse_speed + dir * MOUSE_STEP).clamp(MOUSE_MIN, MOUSE_MAX);
+                if v == self.mouse_speed {
+                    false
+                } else {
+                    self.mouse_speed = v;
+                    true
+                }
+            }
+            ST_REPEAT => {
+                let cur = REPEAT_PRESETS
+                    .iter()
+                    .position(|&p| p == self.repeat_ms)
+                    .unwrap_or(2);
+                let next = cur as i32 + dir;
+                if next < 0 || next >= REPEAT_PRESETS.len() as i32 {
+                    false
+                } else {
+                    self.repeat_ms = REPEAT_PRESETS[next as usize];
+                    true
+                }
+            }
+            ST_VOLUME => {
+                let v = (self.volume as i32 + dir * VOL_STEP).clamp(VOL_MIN, VOL_MAX);
+                if v == self.volume as i32 {
+                    false
+                } else {
+                    self.volume = v as u32;
+                    true
+                }
+            }
+            ST_THEME => {
+                let next = self.theme as i32 + dir;
+                if next < 0 || next >= THEME_COUNT as i32 {
+                    false
+                } else {
+                    self.theme = next as u8;
+                    true
+                }
+            }
+            // Clock and network rows are display-only.
+            _ => false,
+        }
+    }
+}
+
+impl Default for SettingsView {
+    fn default() -> Self {
+        SettingsView::new()
+    }
+}
+
+/// Row `i`'s rect inside a content rect, or `None` past the last row.
+pub fn st_row_rect(content: Rect, i: u32) -> Option<Rect> {
+    if i >= ST_ROWS {
+        return None;
+    }
+    Some(Rect::new(
+        content.x,
+        content.y + ST_PAD + i as i32 * ST_ROW_H,
+        content.w,
+        ST_ROW_H,
+    ))
+}
+
+/// The row whose band contains `y`, or `None` outside the rows.  The button
+/// rects sit inside their row's band, so a button press recovers its row this
+/// way — the hit region carries no index.
+pub fn st_row_index(content: Rect, y: i32) -> Option<u32> {
+    let off = y - content.y - ST_PAD;
+    if off < 0 {
+        return None;
+    }
+    let i = off / ST_ROW_H;
+    if i < ST_ROWS as i32 {
+        Some(i as u32)
+    } else {
+        None
+    }
+}
+
+/// The **+** button of row `i` (16×16, right-aligned in the row).
+pub fn st_plus_btn(content: Rect, i: u32) -> Rect {
+    let row = st_row_rect(content, i).unwrap_or(content);
+    Rect::new(
+        content.right() - 8 - ST_BTN,
+        row.y + (ST_ROW_H - ST_BTN) / 2,
+        ST_BTN,
+        ST_BTN,
+    )
+}
+
+/// The **−** button of row `i` (left of the **+**, 4 px gap).
+pub fn st_minus_btn(content: Rect, i: u32) -> Rect {
+    let p = st_plus_btn(content, i);
+    Rect::new(p.x - 4 - ST_BTN, p.y, ST_BTN, ST_BTN)
+}
+
+/// The row's wide toggle button (the Desktop row's Solid/Dither switch).
+pub fn st_toggle_btn(content: Rect, i: u32) -> Rect {
+    let row = st_row_rect(content, i).unwrap_or(content);
+    Rect::new(
+        content.right() - 8 - ST_TOGGLE_W,
+        row.y + (ST_ROW_H - ST_BTN) / 2,
+        ST_TOGGLE_W,
+        ST_BTN,
+    )
+}
+
+/// Format a packed `sys.now` reading into `buf` as "YYYY-MM-DD HH:MM:SS", or
+/// the invalid-RTC placeholder.  The packing (see the kernel's
+/// `host_sys_now`): `sec | min<<8 | hour<<16 | mday<<24 | mon<<32 |
+/// (year%100)<<40 | dow<<48 | valid<<56`.  Returns the byte count.  Pure so a
+/// host test pins the layout against the kernel's packer.
+pub fn fmt_clock(buf: &mut [u8; 24], packed: i64) -> usize {
+    if packed & (1 << 56) == 0 {
+        let msg = b"no RTC";
+        buf[..msg.len()].copy_from_slice(msg);
+        return msg.len();
+    }
+    let sec = (packed & 0xFF) as u32;
+    let min = ((packed >> 8) & 0xFF) as u32;
+    let hour = ((packed >> 16) & 0xFF) as u32;
+    let mday = ((packed >> 24) & 0xFF) as u32;
+    let mon = ((packed >> 32) & 0xFF) as u32;
+    let year = 2000 + ((packed >> 40) & 0xFF) as u32;
+    let mut n = 0usize;
+    /// Write `v` as exactly `digits` decimal digits at `buf[n..]`,
+    /// most-significant first.
+    fn put(buf: &mut [u8; 24], n: &mut usize, v: u32, digits: usize) {
+        for i in 0..digits {
+            let p = 10u32.pow((digits - 1 - i) as u32);
+            buf[*n + i] = b'0' + (v / p % 10) as u8;
+        }
+        *n += digits;
+    }
+    put(buf, &mut n, year, 4);
+    buf[n] = b'-';
+    n += 1;
+    put(buf, &mut n, mon, 2);
+    buf[n] = b'-';
+    n += 1;
+    put(buf, &mut n, mday, 2);
+    buf[n] = b' ';
+    n += 1;
+    put(buf, &mut n, hour, 2);
+    buf[n] = b':';
+    n += 1;
+    put(buf, &mut n, min, 2);
+    buf[n] = b':';
+    n += 1;
+    put(buf, &mut n, sec, 2);
+    n
+}
+
+/// Format a `net.get_ip` reading (kernel IP as u32 little-endian, 0 = not
+/// bound) as "IP a.b.c.d" or "no network".  Returns the byte count.
+pub fn fmt_net(buf: &mut [u8; 24], ip: u32) -> usize {
+    if ip == 0 {
+        let msg = b"no network";
+        buf[..msg.len()].copy_from_slice(msg);
+        return msg.len();
+    }
+    buf[..3].copy_from_slice(b"IP ");
+    let mut n = 3;
+    for i in 0..4 {
+        if i > 0 {
+            buf[n] = b'.';
+            n += 1;
+        }
+        let v = (ip >> (i * 8)) & 0xFF;
+        // Octets are 0..=255: one to three digits.
+        if v >= 100 {
+            buf[n] = b'0' + (v / 100) as u8;
+            buf[n + 1] = b'0' + ((v / 10) % 10) as u8;
+            buf[n + 2] = b'0' + (v % 10) as u8;
+            n += 3;
+        } else if v >= 10 {
+            buf[n] = b'0' + (v / 10) as u8;
+            buf[n + 1] = b'0' + (v % 10) as u8;
+            n += 2;
+        } else {
+            buf[n] = b'0' + v as u8;
+            n += 1;
+        }
+    }
+    n
+}
+
+/// A power action awaiting execution (the Apple menu's confirm alerts record
+/// one; `lib.rs` runs it via `sys.shutdown` / `sys.reboot`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PowerAction {
+    Shutdown,
+    Restart,
+}
+
 // ── Dirty-rectangle set ────────────────────────────────────────────────────────
 
 /// A small fixed-capacity set of dirty rectangles.  Overlapping rects are
@@ -1506,8 +1964,9 @@ impl Default for DirtySet {
 /// Initial window arrangement, selected by the launch argument.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Layout {
-    /// One demo window, centred.
-    Demo,
+    /// `wm` with no arguments (E6 epic): the desktop alone — icons, menu bar,
+    /// no windows.  The WM-epic demo window is gone; apps arrive by icon click.
+    Desktop,
     /// `n` cascaded windows (clamped to [`MAX_WINDOWS`]).
     Cascade(u32),
     /// Fixed positions for the deterministic selftest.
@@ -1584,6 +2043,15 @@ pub struct WmState {
     /// alert's OK turns it into [`WmState::pending_kill`] for `lib.rs` to
     /// execute; Cancel (or any other alert) drops it.
     pub kill_confirm: u32,
+    // ── E6 epic: settings window + power intents ───────────────────────────────
+    /// The settings values — **persist while the window is closed too** (the
+    /// desktop pattern and theme outlive the window that edits them).  The
+    /// kernel-side ones (`mouse_speed`, `repeat_ms`, `volume`) are diff-applied
+    /// to the host fns by `lib.rs` each frame.
+    pub settings: SettingsView,
+    /// Power action awaiting execution: a `ConfirmShutdown`/`ConfirmRestart`
+    /// alert's OK records one; `lib.rs` runs it via `sys.shutdown`/`sys.reboot`.
+    pub pending_power: Option<PowerAction>,
 }
 
 impl WmState {
@@ -1620,7 +2088,14 @@ impl WmState {
             focus_idx: FOCUS_NONE,
             tasks: TaskManagerView::new(),
             kill_confirm: NO_HANDLE,
+            settings: SettingsView::new(),
+            pending_power: None,
         }
+    }
+
+    /// Take the recorded power intent (executed by `lib.rs`), leaving `None`.
+    pub fn take_power(&mut self) -> Option<PowerAction> {
+        self.pending_power.take()
     }
 
     /// Feed a raw `env.mouse_state` reading into the cursor.  Adds the old and
@@ -1805,9 +2280,10 @@ impl WmState {
     /// * an open **dropdown** captures input for the menu system;
     /// * a **drag or resize** in progress means the press landed on window
     ///   chrome, so the app under the cursor is not the input target;
-    /// * a **system window** ([`WindowKind::System`] — the task manager, DE
-    ///   epic Sprint 5) is WM-owned and has no task, so its keys stay with the
-    ///   shell even while it is frontmost and focused;
+    /// * a **system window** ([`WindowKind::System`] / [`WindowKind::Settings`]
+    ///   — the task manager and the settings window) is WM-owned and has no
+    ///   task, so its keys stay with the shell even while it is frontmost and
+    ///   focused;
     /// * a window whose **bound task has exited** is a banner, not a target —
     ///   the kernel has no queue for a dead slot, and the task manager makes it
     ///   easy to land on one by clicking an exited row;
@@ -1827,10 +2303,11 @@ impl WmState {
         let idx = self.focus_idx as usize;
         if idx < MAX_WINDOWS {
             if let Some(win) = self.windows[idx] {
-                // DE epic (Sprint 5): a system window (the task manager) is
-                // WM-owned — it has no task, so its keys stay with the shell
-                // rather than being routed to a handle that does not exist.
-                if win.kind == WindowKind::System {
+                // DE epic (Sprint 5) / E6: a system window (the task manager,
+                // the settings window) is WM-owned — it has no task, so its keys
+                // stay with the shell rather than being routed to a handle that
+                // does not exist.
+                if matches!(win.kind, WindowKind::System | WindowKind::Settings) {
                     return None;
                 }
                 // DE epic (Sprint 5): a window whose bound task has exited is
@@ -1993,6 +2470,77 @@ impl WmState {
         self.focus_window(i as u32);
         self.tasks.request_poll();
         Some(i)
+    }
+
+    // ── E6 epic: settings window ───────────────────────────────────────────────
+
+    /// The slot of the open settings window, if any (at most one —
+    /// [`WmState::open_settings`] is idempotent).
+    pub fn settings_slot(&self) -> Option<usize> {
+        self.windows
+            .iter()
+            .position(|w| w.map_or(false, |w| w.kind == WindowKind::Settings))
+    }
+
+    /// The content rect of the open settings window — the input to every
+    /// [`st_*`] geometry helper — or `None` while it is closed.
+    pub fn st_content(&self) -> Option<Rect> {
+        self.settings_slot()
+            .map(|i| self.windows[i].unwrap().content())
+    }
+
+    /// Open the settings window: raise + focus the open window, else create one
+    /// centred on the screen.  Idempotent — the Apple menu's *System Settings*
+    /// row lands here, and it never spawns a task.
+    pub fn open_settings(&mut self) -> Option<usize> {
+        if let Some(i) = self.settings_slot() {
+            self.raise(i);
+            self.focus_window(i as u32);
+            return Some(i);
+        }
+        let mut win = win_at(
+            self.blank_window(self.z_top as u32 + 1),
+            (self.screen_w - ST_W) / 2,
+            (self.screen_h - ST_H) / 2,
+            b"System Settings",
+        );
+        win.w = ST_W;
+        win.h = ST_H;
+        win.kind = WindowKind::Settings;
+        let i = self.add_window(win)?;
+        self.focus_window(i as u32);
+        Some(i)
+    }
+
+    /// A settings row's control was pressed.  `x, y` are the press point; the
+    /// row is recovered from `y` and the button from its rect (the hit region
+    /// carries no index).  A changed value damages its row — except the
+    /// desktop-wide rows (pattern, theme), which damage the whole screen.
+    fn st_press(&mut self, x: i32, y: i32) {
+        let Some(c) = self.st_content() else {
+            return;
+        };
+        let Some(row) = st_row_index(c, y) else {
+            return;
+        };
+        let dir = if st_plus_btn(c, row).contains(x, y) {
+            1
+        } else if st_minus_btn(c, row).contains(x, y) {
+            -1
+        } else if row == ST_PATTERN && st_toggle_btn(c, row).contains(x, y) {
+            1 // the toggle flips regardless of which side was hit
+        } else {
+            return;
+        };
+        if !self.settings.step(row, dir) {
+            return;
+        }
+        if matches!(row, ST_PATTERN | ST_THEME) {
+            // Desktop-wide: the whole screen behind the window changes.
+            self.dirty.add(Rect::new(0, 0, self.screen_w, self.screen_h));
+        } else {
+            self.dirty.add(st_row_rect(c, row).unwrap_or(c));
+        }
     }
 
     /// Feed a fresh `env.task_list` snapshot (live tasks, kernel order) into the
@@ -2514,6 +3062,13 @@ impl WmState {
             MenuAction::TaskManager => {
                 self.open_task_manager();
             }
+            // E6: the settings window is likewise WM-owned; the power rows only
+            // *ask* — the alert's OK records the intent for `lib.rs`.
+            MenuAction::Settings => {
+                self.open_settings();
+            }
+            MenuAction::Shutdown => self.open_alert(AlertKind::ConfirmShutdown),
+            MenuAction::Restart => self.open_alert(AlertKind::ConfirmRestart),
         }
     }
 
@@ -2525,9 +3080,11 @@ impl WmState {
     /// DE epic (Sprint 5): also drops any pending kill confirmation — a replaced
     /// alert must not leave a stale handle that the *next* OK would kill.
     /// ([`WmState::ask_kill`] sets it *after* this, so its own alert survives.)
+    /// E6: same for a pending power intent.
     pub fn open_alert(&mut self, kind: AlertKind) {
         self.close_menu();
         self.kill_confirm = NO_HANDLE;
+        self.pending_power = None;
         let r = alert_rect(self.screen_w, self.screen_h);
         let (buttons, n_buttons) = alert_button_rects(kind, r);
         self.alert = Some(Alert {
@@ -2572,6 +3129,19 @@ impl WmState {
                     && self.kill_confirm != NO_HANDLE
                 {
                     self.pending_kill = self.kill_confirm;
+                }
+                // E6: the power alerts' OK records the intent for `lib.rs` to
+                // execute via `sys.shutdown` / `sys.reboot`.
+                if self.alert_result == ALERT_OK {
+                    match kind {
+                        Some(AlertKind::ConfirmShutdown) => {
+                            self.pending_power = Some(PowerAction::Shutdown);
+                        }
+                        Some(AlertKind::ConfirmRestart) => {
+                            self.pending_power = Some(PowerAction::Restart);
+                        }
+                        _ => {}
+                    }
                 }
                 self.kill_confirm = NO_HANDLE;
                 if let Some(a) = self.alert {
@@ -2654,6 +3224,8 @@ impl WmState {
                 }
             }
             HitRegion::TmRefresh => self.tm_refresh(),
+            // E6: the settings window's row controls (−/+ or the pattern toggle).
+            HitRegion::StControl => self.st_press(x, y),
             HitRegion::Content => self.raise(idx),
         }
     }
@@ -2847,12 +3419,9 @@ impl WmState {
         self.z_top = 0;
         self.drag_id = NO_DRAG;
         self.dirty.clear();
-        let (ww, wh) = (320, 200);
         match mode {
-            Layout::Demo => {
-                let win = self.blank_window(1);
-                self.add_window(win_at(win, (self.screen_w - ww) / 2, (self.screen_h - wh) / 2, b"Demo Window"));
-            }
+            // E6 epic: bare `wm` is the desktop alone — no demo window.
+            Layout::Desktop => {}
             Layout::Cascade(n) => {
                 for i in 0..n.min(MAX_WINDOWS as u32) {
                     let x = MENUBAR_H + 32 + i as i32 * 24;

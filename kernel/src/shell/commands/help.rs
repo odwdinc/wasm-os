@@ -24,6 +24,7 @@ pub fn run() {
     crate::println!("                     mouse <dx> <dy> <btn> injects a packet");
     crate::println!("  mem                heap / JIT usage vs their ceilings + task count");
     crate::println!("  fbperf             framebuffer draw-path benchmark (rdtsc, logged to serial)");
+    crate::println!("  date               CMOS wall-clock date and time");
     crate::println!();
     crate::println!("Tip: Ctrl-C kills the running task (works even if it hangs).");
     crate::println!("     Ctrl-A X quits QEMU itself.");

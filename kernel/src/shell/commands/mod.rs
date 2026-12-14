@@ -1,6 +1,7 @@
 pub mod cat;
 pub mod cd;
 pub mod clear;
+pub mod date;
 pub mod df;
 pub mod echo;
 pub mod edit;

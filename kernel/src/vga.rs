@@ -927,6 +927,73 @@ impl VgaBuffer {
         self.fill_rect_at(dst, len, self.info.height as i32, x, y, w, h, rgb);
     }
 
+    /// Fill a rect with a 2×2 checkerboard dither — `fg` squares on a `bg`
+    /// base, clipped like [`fill_rect`](Self::fill_rect) (E6 epic: the
+    /// desktop pattern).  Handles any `bytes_per_pixel` via the same u32 /
+    /// byte-path split as [`fill_rect_at`](Self::fill_rect_at) — the display
+    /// is Bgr24 (3 bpp), so the byte path is the live one here.
+    fn fill_pattern(&mut self, x: i32, y: i32, w: i32, h: i32, fg: u32, bg: u32) {
+        let (dst, len) = (self.buf, self.buf_len);
+        let sw = self.info.width as i32;
+        let sh = self.info.height as i32;
+        let x0 = x.max(0).min(sw);
+        let y0 = y.max(0).min(sh);
+        let x1 = x.saturating_add(w).max(x0).min(sw);
+        let y1 = y.saturating_add(h).max(y0).min(sh);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let bpp = self.info.bytes_per_pixel;
+        let count = (x1 - x0) as usize;
+        let to_front = dst == self.front;
+        let (pf, pb) = (self.pack(fg), self.pack(bg));
+        // Byte-path components of the two colors, in 0xRRGGBB form (the byte
+        // path writes them in scan order, so packed pixels can't be reused).
+        let (fr, fg_g, fb) = (((fg >> 16) & 0xFF) as u8, ((fg >> 8) & 0xFF) as u8, (fg & 0xFF) as u8);
+        let (br, bg_g, bb) = (((bg >> 16) & 0xFF) as u8, ((bg >> 8) & 0xFF) as u8, (bg & 0xFF) as u8);
+        let bgr_order = matches!(self.info.pixel_format, PixelFormat::Bgr);
+        for py in y0..y1 {
+            let row_start = (py as usize)
+                .saturating_mul(self.info.stride)
+                .saturating_add(x0 as usize)
+                .saturating_mul(bpp);
+            if row_start.saturating_add(count.saturating_mul(bpp)) > len {
+                break;
+            }
+            // SAFETY: row bounds checked above; dst is a live render target.
+            unsafe {
+                let base = dst.add(row_start);
+                if bpp == 4 {
+                    let row = base as *mut u32;
+                    for i in 0..count {
+                        let px = if (((x0 + i as i32) >> 1) ^ (py >> 1)) & 1 == 0 { pb } else { pf };
+                        if to_front {
+                            row.add(i).write_volatile(px);
+                        } else {
+                            row.add(i).write(px);
+                        }
+                    }
+                } else {
+                    for i in 0..count {
+                        let on_fg = (((x0 + i as i32) >> 1) ^ (py >> 1)) & 1 == 1;
+                        let (r, g, b) = if on_fg { (fr, fg_g, fb) } else { (br, bg_g, bb) };
+                        let (c0, c1, c2) = if bgr_order { (b, g, r) } else { (r, g, b) };
+                        let o = i * bpp;
+                        if to_front {
+                            base.add(o).write_volatile(c0);
+                            base.add(o + 1).write_volatile(c1);
+                            base.add(o + 2).write_volatile(c2);
+                        } else {
+                            base.add(o).write(c0);
+                            base.add(o + 1).write(c1);
+                            base.add(o + 2).write(c2);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Fill a rect of the **console** render target (`con`) and mark it dirty
     /// (FP-3.2).  The text paths' `fill_rect`: same clipping, same fast paths,
     /// but the erase lands in the RAM buffer [`flush_console`](Self::flush_console)
@@ -1757,6 +1824,15 @@ pub fn set_pixel(x: i32, y: i32, rgb: u32) {
 pub fn fill_rect(x: i32, y: i32, w: i32, h: i32, rgb: u32) {
     if let Some(vb) = lock_or_die("fill_rect").as_mut() {
         vb.fill_rect(x, y, w, h, rgb);
+    }
+}
+
+/// Fill a rect with a 2×2 checkerboard dither (`fg` squares on `bg`), clipped
+/// to the framebuffer.  One lock acquisition.  Backs the `fb_pattern` host fn
+/// (E6 epic: the desktop pattern setting).
+pub fn fill_pattern(x: i32, y: i32, w: i32, h: i32, fg: u32, bg: u32) {
+    if let Some(vb) = lock_or_die("fill_pattern").as_mut() {
+        vb.fill_pattern(x, y, w, h, fg, bg);
     }
 }
 

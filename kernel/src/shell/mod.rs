@@ -183,6 +183,7 @@ define_commands! {
     "mouse"     => commands::mouse::run(&argv[1..argc]),
     "mem"       => commands::mem::run(),
     "fbperf"    => commands::fbperf::run(),
+    "date"      => commands::date::run(),
 }
 
 // ─── Tokenizer ────────────────────────────────────────────────────────────────

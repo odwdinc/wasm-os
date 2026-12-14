@@ -2546,6 +2546,88 @@ fn host_audio_pcm_len(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> R
     push_result(vstack, vsp, crate::drivers::audio::pcm_len() as i64)
 }
 
+// ── E6 epic: system host API ("sys") + the desktop pattern fill ───────────────
+//
+// The desktop's Shut Down / Restart items, the settings window's mouse-speed
+// and key-repeat rows, and its Date & Time readout.  Registry 81 → 87 of 96.
+
+/// `sys.reboot()` — hard-reset the machine (keyboard-controller pulse).
+/// Diverges: on QEMU with `-no-reboot` the emulator exits instead.
+fn host_sys_reboot(_vstack: &mut [i64], _vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
+    crate::drivers::power::reboot()
+}
+
+/// `sys.shutdown()` — ACPI soft-off.  Diverges: on QEMU the guest stops at
+/// the shutdown request (and `-no-shutdown` keeps the emulator itself alive).
+fn host_sys_shutdown(_vstack: &mut [i64], _vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
+    crate::drivers::power::shutdown()
+}
+
+/// `sys.mouse_speed(n) → i32` — set (n ≥ 0, percent, clamped 25..400) or
+/// read (n < 0) the cursor movement scale; returns the current value either
+/// way.  Driven by the settings window's Mouse Speed row.
+fn host_sys_mouse_speed(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
+    if *vsp < 1 { return Err(InterpError::StackUnderflow); }
+    let n = vstack[*vsp - 1];
+    *vsp -= 1;
+    if n >= 0 {
+        crate::drivers::mouse::set_speed(n as i32);
+    }
+    push_result(vstack, vsp, crate::drivers::mouse::speed() as i64)
+}
+
+/// `sys.key_repeat(ms) → i32` — set (ms ≥ 0; 0 = off, otherwise clamped
+/// 30..500 ms between repeats) or read (ms < 0) the auto-repeat interval;
+/// returns the current interval (0 = off).  The settings window's Key Repeat
+/// row steps through a preset list.
+fn host_sys_key_repeat(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
+    if *vsp < 1 { return Err(InterpError::StackUnderflow); }
+    let ms = vstack[*vsp - 1];
+    *vsp -= 1;
+    if ms >= 0 {
+        crate::drivers::keyboard::set_repeat_interval(ms as u64);
+    }
+    push_result(vstack, vsp, crate::drivers::keyboard::repeat_interval() as i64)
+}
+
+/// `sys.now() → i64` — the CMOS wall clock, packed little-endian:
+/// `sec | min<<8 | hour<<16 | mday<<24 | mon<<32 | year2k<<40 | dow<<48 |
+/// valid<<56`, where `year2k` is the **2000-based** year byte (0..=99 — the
+/// consumer adds 2000 back) and bit 56 set means the decode was sane.  The
+/// settings window's Date & Time row; the `date` shell command reads the
+/// same driver directly.
+fn host_sys_now(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
+    if *vsp >= STACK_DEPTH { return Err(InterpError::StackOverflow); }
+    let t = crate::drivers::rtc::read();
+    let packed = t.sec as i64
+        | (t.min as i64) << 8
+        | (t.hour as i64) << 16
+        | (t.mday as i64) << 24
+        | (t.mon as i64) << 32
+        // The 2000-based CMOS byte (0..=99), not `year % 256`: the consumer
+        // adds 2000 back, so 2026 must arrive as 26, not 234.
+        | ((t.year % 100) as i64) << 40
+        | (t.dow as i64) << 48
+        | (t.valid as i64) << 56;
+    push_result(vstack, vsp, packed)
+}
+
+/// `fb_pattern(x, y, w, h, fg, bg)` — fill a clipped rect with a 2×2
+/// checkerboard dither (`fg` squares on `bg`); the desktop pattern setting
+/// (E6 epic, WM plan item 6.20).  No return value.
+fn host_fb_pattern(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
+    if *vsp < 6 { return Err(InterpError::StackUnderflow); }
+    let bg  = vstack[*vsp - 1] as u32;
+    let fg  = vstack[*vsp - 2] as u32;
+    let h   = vstack[*vsp - 3] as i32;
+    let w   = vstack[*vsp - 4] as i32;
+    let y   = vstack[*vsp - 5] as i32;
+    let x   = vstack[*vsp - 6] as i32;
+    *vsp -= 6;
+    crate::vga::fill_pattern(x, y, w, h, fg, bg);
+    Ok(())
+}
+
 /// Register the kernel's built-in host functions.  Call once at boot before
 /// running any module.
 pub fn init_host_fns() {
@@ -2656,6 +2738,15 @@ pub fn init_host_fns() {
     register_host("ipc", "func_name", host_ipc_func_name);
     register_host("ipc", "respond",   host_ipc_respond);
     register_host("ipc", "caller",    host_ipc_caller);
+
+    // E6 epic: system host API + the desktop pattern fill — registry 81 → 87
+    // of 96.  See the section above for the fn semantics.
+    register_host("env", "fb_pattern", host_fb_pattern);
+    register_host("sys", "reboot",     host_sys_reboot);
+    register_host("sys", "shutdown",   host_sys_shutdown);
+    register_host("sys", "mouse_speed", host_sys_mouse_speed);
+    register_host("sys", "key_repeat", host_sys_key_repeat);
+    register_host("sys", "now",        host_sys_now);
 }
 
 /// Print an i32 as decimal followed by a newline, without heap allocation.
