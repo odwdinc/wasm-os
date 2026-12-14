@@ -121,6 +121,22 @@ pub fn draw_window(
     }
 }
 
+/// A minimized window's collapsed title bar, docked at the bottom of the
+/// screen (E6 6.4): the title-bar chrome without the boxes — the whole bar is
+/// the restore button ([`HitRegion::DockBar`]), so no per-box hit geometry
+/// lives here.  Never shaded: focus drops when a window minimizes.
+pub fn draw_dock_bar(win: &Window, r: Rect) {
+    unsafe {
+        fb_rect(r.x, r.y, r.w, r.h, PAL.win_line as i32);
+        fb_rect(r.x + 1, r.y + 1, r.w - 2, r.h - 2, PAL.win_bg as i32);
+        let t = win.title();
+        if !t.is_empty() {
+            let tx = r.x + (r.w - t.len() as i32 * 8) / 2;
+            fb_text(tx, r.y + 8, t.as_ptr() as i32, t.len() as i32, PAL.win_fg as i32, PAL.win_bg as i32, 1);
+        }
+    }
+}
+
 /// GUI window content (DE epic, Sprint 3).  While the app runs the content
 /// area is the letterbox surround — `lib.rs` composites the app's frame into
 /// the aspect-correct sub-rect via `env.win_blit`.  Once the bound task has

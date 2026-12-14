@@ -598,6 +598,17 @@ fn paint_windows(s: &WmState) {
             }
         }
     }
+    // E6 6.4: minimized windows collapse to their title bar, docked at the
+    // bottom of the screen.  Painted after the window layer so the dock sits
+    // above any window that reaches the bottom edge — and [`WmState::hit`]
+    // gives the docked bar the same precedence.
+    for i in 0..s.windows.len() {
+        if s.windows[i].map_or(false, |w| w.minimized) {
+            if let (Some(win), Some(r)) = (s.windows[i], s.dock_rect(i)) {
+                draw::draw_dock_bar(&win, r);
+            }
+        }
+    }
 }
 
 /// Full deterministic repaint: desktop, menu bar, windows, open dropdown,
@@ -1190,11 +1201,20 @@ fn selftest(w: i32, h: i32) {
         s.minimize(0);
         check(s.windows[0].map_or(false, |w| w.minimized), b"minimized");
         check(s.hit(170, 250).is_none(), b"minimized window not hittable");
+        // The collapsed title bar docks at the bottom of the screen and is
+        // itself the restore button.
+        check(
+            s.hit(640, 708) == Some((0, wm_core::HitRegion::DockBar)),
+            b"docked bar hits",
+        );
         paint_all(&mut s);
         check(fb_pixel(170, 250) == DESKTOP_GRAY as i32, b"minimized area is desktop");
-        s.restore(0);
+        check(fb_pixel(10, 708) == draw::WIN_BG as i32, b"docked bar pixel");
+        s.press(640, 708); // clicking the docked bar restores
+        check(!s.windows[0].unwrap().minimized, b"dock click restores");
         paint_all(&mut s);
         check(fb_pixel(170, 250) == draw::WIN_BG as i32, b"restored content pixel");
+        check(fb_pixel(10, 708) == DESKTOP_GRAY as i32, b"dock gone after restore");
 
         if FAIL_LEN == 0 {
             print(b"SELFTEST PASS\n".as_ptr() as i32, 14);

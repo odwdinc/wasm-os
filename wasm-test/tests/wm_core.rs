@@ -481,10 +481,34 @@ fn minimize_hides_window_and_restore_brings_it_back() {
     // The other window survives — still hittable and painted.
     assert_eq!(s.hit(400, 300).map(|(i, _)| i), Some(1));
     assert!(s.paint_order().contains(&1));
-    s.restore(0);
+    // The collapsed title bar docks at the bottom (row 0 = lowest slot) and
+    // clicking it restores — raised and focused.
+    assert_eq!(s.dock_rect(0), Some(Rect::new(0, 720 - TITLEBAR_H, 1280, TITLEBAR_H)));
+    assert_eq!(s.hit(640, 708), Some((0, HitRegion::DockBar)));
+    s.press(640, 708);
     assert!(!s.windows[0].unwrap().minimized);
+    assert_eq!(s.focus_idx, 0);
     assert!(s.hit(150, 150).is_some());
     assert!(s.paint_order().contains(&0));
+}
+
+#[test]
+fn minimized_windows_stack_at_the_bottom_in_slot_order() {
+    let mut s = WmState::new(1280, 720);
+    s.layout(Layout::Selftest); // win0 (100,100,320,200), win1 (200,180,320,200)
+    s.minimize(1);
+    s.minimize(0);
+    // Row 0 = lowest slot at the very bottom; slot 1 stacks above it.
+    assert_eq!(s.dock_rect(0), Some(Rect::new(0, 720 - TITLEBAR_H, 1280, TITLEBAR_H)));
+    assert_eq!(
+        s.dock_rect(1),
+        Some(Rect::new(0, 720 - 2 * TITLEBAR_H, 1280, TITLEBAR_H))
+    );
+    assert_eq!(s.hit(640, 708), Some((0, HitRegion::DockBar)));
+    assert_eq!(s.hit(640, 684), Some((1, HitRegion::DockBar)));
+    s.restore(0);
+    s.restore(1);
+    assert!(s.dock_rect(0).is_none() && s.dock_rect(1).is_none());
 }
 
 #[test]

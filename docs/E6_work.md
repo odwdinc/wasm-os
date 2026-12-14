@@ -79,6 +79,18 @@ click → clean desktop → Apple ▸ Task Manager → row click → window rest
 focused (the full cycle on the pre-gate build; the gate only removes the box from
 unbound windows, and the bound minimize was re-verified on the final image).
 
+**Follow-up (same day, user request): the dock.**  "Collapse down to just its title
+bar at the bottom of the screen" replaced the fully-off-screen minimize: a
+minimized window's title bar docks at the bottom (`WmState::dock_rect` — rows stack
+in slot order, row 0 at the very bottom), painted after the window layer so the dock
+sits above any window reaching the bottom edge, and `WmState::hit` gives the docked
+bar the same precedence (`HitRegion::DockBar` — the whole bar is the restore button:
+click → restore + raise + focus).  Minimize/restore damage the dock strip
+(`dock_strip`) as well as the window rect.  The stranding gate and the tm-row /
+Apple-menu restore paths are unchanged; `wm_core` 105/105 (new: bottom-stacking
+order), SELFTEST/DE_SELFTEST PASS at 103/103, and the live cycle (icon → minimize →
+docked bar → click → restored) was verified under KVM.
+
 ## Verification (MCP QEMU, KVM)
 
 - Host suite: `wm_core` 100/100, `sys` 10/10, `keyboard_routing` 8/8; the `qemu_test_*`

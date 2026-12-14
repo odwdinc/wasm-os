@@ -785,9 +785,13 @@ pub enum HitRegion {
     CloseBox,
     /// Zoom box (right of the title bar) — press toggles maximize/restore.
     ZoomBox,
-    /// Minimize box (just left of the zoom box, E6 item 6.4) — press hides the
-    /// window off-screen ([`WmState::minimize`]); the task-manager row restores it.
+    /// Minimize box (just left of the zoom box, E6 item 6.4) — press collapses
+    /// the window to its title bar, docked at the bottom of the screen
+    /// ([`WmState::minimize`]).
     MinBox,
+    /// A minimized window's docked title bar — press restores the window
+    /// (the whole bar is the restore button).
+    DockBar,
     /// Within [`RESIZE_ZONE`] of an edge/corner (outside the boxes) — press
     /// begins a live resize of the grabbed edge(s).
     Resize,
@@ -2943,11 +2947,22 @@ impl WmState {
 
     /// Frontmost window hit at `(x, y)`, with the region pressed.
     pub fn hit(&self, x: i32, y: i32) -> Option<(usize, HitRegion)> {
+        // E6 6.4: a minimized window's docked title bar paints above every
+        // window, so it wins the hit too — before the z-ordered pass.
+        for (i, w) in self.windows.iter().enumerate() {
+            if w.map_or(false, |w| w.minimized) {
+                if let Some(r) = self.dock_rect(i) {
+                    if r.contains(x, y) {
+                        return Some((i, HitRegion::DockBar));
+                    }
+                }
+            }
+        }
         let mut best: Option<(usize, HitRegion, i32)> = None;
         for (i, w) in self.windows.iter().enumerate() {
             if let Some(win) = w {
                 if win.minimized {
-                    continue; // E6 6.4: off-screen windows are not hittable
+                    continue; // E6 6.4: the full window is off-screen
                 }
                 if let Some(region) = win.hit(x, y) {
                     match best {
@@ -3235,6 +3250,13 @@ impl WmState {
                 self.toggle_zoom(idx);
             }
             HitRegion::MinBox => self.minimize(idx),
+            // E6 6.4: clicking a docked title bar brings the window back —
+            // raised and focused, like a task-manager row click.
+            HitRegion::DockBar => {
+                self.restore(idx);
+                self.raise(idx);
+                self.focus_window(idx as u32);
+            }
             HitRegion::Resize => {
                 self.raise(idx);
                 if let Some(win) = self.windows[idx].as_ref() {
@@ -3412,9 +3434,10 @@ impl WmState {
         self.dirty.add(new);
     }
 
-    /// Minimize a window (minimize-box press, E6 item 6.4): it leaves the
-    /// screen — [`WmState::hit`] and [`WmState::paint_order`] skip it — but
-    /// its task keeps running.  Focus drops with it, like task death.
+    /// Minimize a window (minimize-box press, E6 item 6.4): it collapses to
+    /// its title bar, docked at the bottom of the screen — the full window is
+    /// neither hittable nor painted ([`WmState::hit`] / [`WmState::paint_order`])
+    /// — but its task keeps running.  Focus drops with it, like task death.
     pub fn minimize(&mut self, idx: usize) {
         let win = match self.windows[idx].as_mut() {
             Some(w) => w,
@@ -3429,6 +3452,8 @@ impl WmState {
             self.focus_window(FOCUS_NONE);
         }
         self.dirty.add(r);
+        // The dock strip grew: the new bar's row (and everything it covered).
+        self.dirty.add(self.dock_strip(self.minimized_count()));
     }
 
     /// Un-minimize (task-manager row click, or the Apple-menu open path for a
@@ -3436,16 +3461,63 @@ impl WmState {
     /// focus are the caller's job — both open paths `raise` + `focus_window`
     /// right after.
     pub fn restore(&mut self, idx: usize) {
-        let win = match self.windows[idx].as_mut() {
-            Some(w) => w,
-            None => return,
-        };
-        if !win.minimized {
+        if !self.windows[idx].map_or(false, |w| w.minimized) {
             return;
         }
-        win.minimized = false;
-        let r = win.rect();
-        self.dirty.add(r);
+        // The dock strip shrinks: damage what the bar's row covered before it
+        // goes (the strip at the pre-restore count).  Computed before the
+        // mutable borrow below, which outlives it.
+        let strip = self.dock_strip(self.minimized_count());
+        if let Some(w) = self.windows[idx].as_mut() {
+            w.minimized = false;
+        }
+        if let Some(w) = self.windows[idx] {
+            let r = w.rect();
+            self.dirty.add(r);
+        }
+        self.dirty.add(strip);
+    }
+
+    /// The number of minimized windows — the dock's row count.
+    pub fn minimized_count(&self) -> usize {
+        self.windows.iter().filter(|w| w.map_or(false, |w| w.minimized)).count()
+    }
+
+    /// The docked title-bar strip for `count` minimized windows: the bottom
+    /// `count` title bars' worth of screen height, full width.
+    fn dock_strip(&self, count: usize) -> Rect {
+        Rect::new(
+            0,
+            self.screen_h - TITLEBAR_H * count as i32,
+            self.screen_w,
+            TITLEBAR_H * count as i32,
+        )
+    }
+
+    /// A minimized window's docked title-bar rect (E6 6.4): minimized windows
+    /// stack at the bottom of the screen in slot order — row 0 (lowest slot)
+    /// sits at the very bottom, later slots above it.  `None` when the window
+    /// is not minimized.
+    pub fn dock_rect(&self, idx: usize) -> Option<Rect> {
+        let win = match self.windows.get(idx).and_then(|w| w.as_ref()) {
+            Some(w) => *w, // Window is Copy
+            None => return None,
+        };
+        if !win.minimized {
+            return None;
+        }
+        let mut row = 0;
+        for (i, w) in self.windows.iter().enumerate() {
+            if i < idx && w.map_or(false, |w| w.minimized) {
+                row += 1;
+            }
+        }
+        Some(Rect::new(
+            0,
+            self.screen_h - TITLEBAR_H * (row as i32 + 1),
+            self.screen_w,
+            TITLEBAR_H,
+        ))
     }
 
     /// Left-button release: end any drag or resize.  Releasing *outside the
