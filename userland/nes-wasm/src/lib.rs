@@ -242,10 +242,6 @@ static mut AUDIO_RING_LEN: usize = 0;
 static mut AUDIO_Q: u32 = 0;
 static mut AUDIO_D: u32 = 0;
 static mut AUDIO_P: u32 = 0;
-/// Last 16 samples the APU queued — a window into the actual output
-/// (constant DC vs quiet music vs full-scale) at report time.
-static mut AUDIO_LAST16: [i16; 16] = [0; 16];
-static mut AUDIO_LAST16_I: u32 = 0;
 
 /// The runes `Speaker`: the APU's sample sink.  Queued samples accumulate in
 /// `AUDIO_RING` until the frame loop drains them.
@@ -256,9 +252,6 @@ impl Speaker for PcmSpeaker {
     fn queue(&mut self, sample: i16) {
         unsafe {
             AUDIO_Q += 1;
-            let i = (*&raw mut AUDIO_LAST16_I) as usize;
-            (*&raw mut AUDIO_LAST16)[i] = sample;
-            (*&raw mut AUDIO_LAST16_I) = (i as u32 + 1) & 15;
             if AUDIO_RING_LEN < AUDIO_RING_SAMPLES {
                 AUDIO_RING[AUDIO_RING_LEN] = sample;
                 AUDIO_RING_LEN += 1;
@@ -605,29 +598,6 @@ pub extern "C" fn main() {
                 blit_per_frame as i32, icalls_delta as i32, miss as i32,
                 unsafe { AUDIO_Q }, unsafe { AUDIO_D }, unsafe { AUDIO_P }
             );
-            // TEMP DIAG: the APU's last 16 queued samples — is the output a
-            // constant DC, quiet music, or full-scale?
-            unsafe {
-                let mut line = [0i16; 16];
-                for i in 0..16 { line[i] = AUDIO_LAST16[i]; }
-                for i in 0..16 {
-                    dbg_printf!("{}{}", line[i], if i == 15 { "\n" } else { " " });
-                }
-                // The forced-pulse1 poke that used to live here was a false
-                // lead: `write_reg4(0x0F)` puts `0x0F & 7 = 7` in the period's
-                // high bits, so period = 0x7F2 = 2034 → 1789773/(16·2035) =
-                // **55 Hz**, not the 880 Hz its comment claimed.  Re-poked every
-                // 30 frames with a 254-quarter-frame length it was a near-
-                // continuous 55 Hz drone that masked whatever the ROM was
-                // playing — and it *did* reach the speaker, which is what
-                // proved the APU → ring → SB16 path end-to-end.
-                // TEMP DIAG: which channels the ROM has enabled (0x4015 length
-                // flags — bit0 pulse1, bit1 pulse2, bit2 triangle, bit3 noise,
-                // bit4 dmc).  All-zero means the ROM never wrote 0x4015.
-                dbg_printf!("[nes] apu_status={} (dec; bit0 p1 1 p2 2 tri 4 noise 8 dmc 16)\n",
-                    apu.read_status() as i32);
-            }
-
             last_report_frame = frame_counter;
             last_report_time  = now;
             last_report_ops   = ops_now;
