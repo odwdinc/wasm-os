@@ -467,28 +467,17 @@ static int m_btn, m_btn_prev;        // button mask state (bit0 L, bit1 R, bit2 
 
 void I_PollInput(void) {
     event_t ev;
-    int b, pressed, released, i, kind, a, bb, dx, dy;
+    int b, pressed, released, i, kind, a, bb, dx, dy, k, seen;
+    int dup[8] = {0};            // keys the routed queue posted this poll (256 bits)
     long long e;
 
-    // --- gamepad -> key down/up edges -------------------------------------
-    b = wasm_gamepad_state();
-    pressed  = b & ~gp_prev;
-    released = gp_prev & ~b;
-    gp_prev = b;
-    for (i = 0; i < (int)(sizeof(gp_map) / sizeof(gp_map[0])); i++) {
-        if (pressed & gp_map[i].btn) {
-            ev.type = ev_keydown;  ev.data1 = *gp_map[i].key;
-            ev.data2 = 0;  ev.data3 = 0;
-            D_PostEvent(&ev);
-        }
-        if (released & gp_map[i].btn) {
-            ev.type = ev_keyup;    ev.data1 = *gp_map[i].key;
-            ev.data2 = 0;  ev.data3 = 0;
-            D_PostEvent(&ev);
-        }
-    }
-
     // --- routed input (raw keys + mouse) ----------------------------------
+    // Drained first on purpose: the keyboard feeds both input layers for the
+    // same press (the router hook queues the event and sets the gamepad bit),
+    // so the gamepad pass below skips whatever this loop already posted —
+    // without that every press posted twice and menu nav moved 2 per tap.
+    // Queue-first also keeps sub-tic taps: the gamepad's per-tic sampler
+    // misses a press+release pair inside one tic, the queue does not.
     for (;;) {
         e = wasm_input_next();
         if (e == 0) break;           // queue empty (0 is not a valid pack)
@@ -522,6 +511,8 @@ void I_PollInput(void) {
             }
             ev.type = rel ? ev_keyup : ev_keydown;
             ev.data1 = bind ? bind : a;
+            if ((unsigned)ev.data1 < 256)
+                dup[ev.data1 >> 5] |= 1 << (ev.data1 & 31);
             ev.data2 = 0;  ev.data3 = 0;
             D_PostEvent(&ev);
         } else if (kind == 2) {      // move: a = x, b = y (content-local)
@@ -539,6 +530,27 @@ void I_PollInput(void) {
             if (bb) m_btn |= a;   else m_btn &= ~a;
         }
     }
+
+    // --- gamepad -> key down/up edges (skipping queue-posted bindings) ----
+    b = wasm_gamepad_state();
+    pressed  = b & ~gp_prev;
+    released = gp_prev & ~b;
+    gp_prev = b;
+    for (i = 0; i < (int)(sizeof(gp_map) / sizeof(gp_map[0])); i++) {
+        k = *gp_map[i].key;
+        if ((dup[k >> 5] >> (k & 31)) & 1) continue;   // queue posted it
+        if (pressed & gp_map[i].btn) {
+            ev.type = ev_keydown;  ev.data1 = k;
+            ev.data2 = 0;  ev.data3 = 0;
+            D_PostEvent(&ev);
+        }
+        if (released & gp_map[i].btn) {
+            ev.type = ev_keyup;    ev.data1 = k;
+            ev.data2 = 0;  ev.data3 = 0;
+            D_PostEvent(&ev);
+        }
+    }
+
     if (m_dx || m_dy || m_btn != m_btn_prev) {
         ev.type = ev_mouse;
         ev.data1 = m_btn;
