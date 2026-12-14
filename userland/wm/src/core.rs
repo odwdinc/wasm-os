@@ -866,26 +866,17 @@ impl Cursor {
 
 // ── DE epic (Sprint 3): GUI window surfaces ───────────────────────────────────
 
-/// **Fallback** GUI apps and their native render size, for apps that have not
-/// yet declared their own window.  An icon whose name matches gets a surface
-/// (`env.win_attach`) at launch; every other task-bound app stays a Sprint-2
-/// console window.
+/// **E4 epic (Sprint 4): the `GUI_APPS` table and `gui_native_size` are gone.**
 ///
-/// **E4 epic (Sprint 4): this table is on its way out.**  An app now declares
-/// its window itself with `env.win_open`, and the WM discovers it by polling
-/// `env.win_list` (`discover_gui` in `lib.rs`) — so adding a framebuffer app is
-/// no longer a WM source edit.  `nes` has migrated and is gone from the table;
-/// `doom` (C) and `gb` remain until they self-declare, at which point this whole
-/// const and `gui_native_size` can be deleted.
-const GUI_APPS: &[(&[u8], i32, i32)] = &[
-    (b"doom", 640, 400),
-    (b"gb", 160, 144),
-];
-
-/// The native `(w, h)` of a GUI app by icon name, or `None` for console apps.
-pub fn gui_native_size(name: &[u8]) -> Option<(i32, i32)> {
-    GUI_APPS.iter().find(|(n, _, _)| *n == name).map(|(_, w, h)| (*w, *h))
-}
+/// They used to be the WM's only source of "is this app a GUI app, and at what
+/// native size" — which meant adding a framebuffer app was a WM source edit.
+/// Every app now declares its own window with `env.win_open` (self-attach), and
+/// the WM discovers it by polling `env.win_list` (`discover_gui` in `lib.rs`).
+/// GUI-ness is a property the **app** declares, not one the WM looks up.
+///
+/// `nes`, `gb` and `doom` have all migrated.  If a future app needs a window and
+/// does not get one, the fix is in *that app* — call `win_present()` then
+/// `win_open(w, h)` at startup — not here.
 
 /// One GUI window's surface state (parallel to [`ConsoleView`]).
 #[derive(Clone, Copy, Debug)]

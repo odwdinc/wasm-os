@@ -115,16 +115,32 @@ desktop a platform rather than a demo.
   probe) to the new protocol end-to-end as the reference implementation.
 - Verify events route correctly (focus, resize, close) and frames composite.
 
-### Sprint 4 — Auto-discovery (retire the manual table) ◐ **half done 2026-12-14**
+### Sprint 4 — Auto-discovery (retire the manual table) ✅ **done 2026-12-14**
 - ~~Replace the hardcoded `GUI_APPS` table with **discovery**: the WM attaches a
   surface to any task that declares a window via the new protocol (item 4.2).
   This removes the "adding a framebuffer app is a WM edit" wart.~~
-  **Mechanism landed.** `discover_gui()` polls `win_list` each frame and promotes
-  a task's window to GUI when it appears with a surface, so GUI-ness is declared
-  by the *app* rather than looked up by name.  **`nes` migrated and is gone from
-  `GUI_APPS`**, live-verified by injected icon-click.  **Remaining:** migrate
-  `gb` (Rust) and `doom` (C), then delete `GUI_APPS` + `gui_native_size` — that
-  is where criterion 4 is actually met.
+  **Done.** `discover_gui()` polls `win_list` each frame and promotes a task's
+  window to GUI when it appears with a surface, so GUI-ness is declared by the
+  *app* rather than looked up by name.  All three framebuffer apps migrated
+  (`nes` Rust, `gb` Rust, `doom` C) and **`GUI_APPS` + `gui_native_size` are
+  deleted** — criterion 4 met: a new GUI app is windowed with no WM source edit.
+  Live-verified under KVM by injected PS/2 icon-click: `gb` composites inside a
+  window titled `gb` (Nintendo logo → animated POKEMON RED title), `doom` inside
+  one titled `doom`, both with the table gone.  WM compiles 87/87 (one fewer
+  function — the deleted lookup).
+- **Consequence for `qemu_test_de`:** its GUI-stomp check used `nes.wasm` as the
+  "unwindowed app" subject, which stopped being true the day nes migrated.  The
+  subject is now `userland/test/stomp.wasm`, a fixture that is unwindowed *by
+  construction* (it calls `fb_blit` and never declares) rather than by some app's
+  current policy.  No shipping module is unwindowed any more, so the guard needs
+  a dedicated subject to keep testing anything.
+- **Known gap, not this sprint's:** the WM only ever windows tasks *it* spawns
+  (`scan_tasks` detects death and syncs the manager; it never opens a window).
+  So `task-run nes.wasm` while the WM runs still shows no window — as it always
+  did — but the failure mode changed: nes now attaches a surface nobody
+  composites (invisible, desktop intact) where the stomp guard used to reject its
+  blit loudly.  Closing it means the WM opening a window for an external task,
+  which is a design decision for the SDK sprint.
 - Resolve the surface-pool budget question (item 4.3): either grow the pool, make
   it on-demand, or define a max content size with a clear error.  **Still open.**
 

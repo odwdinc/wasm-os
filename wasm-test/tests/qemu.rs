@@ -723,10 +723,12 @@ fn qemu_test_ipc() -> Result<(), Error> {
 //      anomaly's regression check: a killed WM must auto-release `GUI_TASK_SLOT`
 //      in `engine::destroy`, or the next WM dies at `gui_acquire` and prints
 //      `wm: gui_acquire failed` instead of `SELFTEST PASS`.
-//   4. the GUI-stomp guard — `nes.wasm` is not in the WM's `GUI_APPS` table, so
-//      it attaches no surface and its `env.fb_blit` takes the global path.  With
-//      the WM owning GUI mode the kernel must reject that blit (one line naming
-//      the offending slot) rather than paint over the desktop.
+//   4. the GUI-stomp guard — `stomp.wasm` declares no window, so it attaches no
+//      surface and its `env.fb_blit` takes the global path.  With the WM owning
+//      GUI mode the kernel must reject that blit (one line naming the offending
+//      slot) rather than paint over the desktop.  The subject is a dedicated
+//      fixture, not a real app: since E4 Sprint 4 every app on disk declares its
+//      own window, so no shipping module is unwindowed any more.
 
 #[test]
 #[serial]
@@ -782,19 +784,19 @@ fn qemu_test_de() -> Result<(), Error> {
     harness.send_line("tasks")?;
     harness.expect_literal("(no tasks)")?;
 
-    // ── 4. GUI-stomp guard: an unlisted framebuffer app must be rejected ──────
+    // ── 4. GUI-stomp guard: an unwindowed framebuffer app must be rejected ────
     harness.send_line("task-run wm.wasm")?;
     let wm3 = num(&cap_str(&harness.expect_capture(spawned)?, 1));
-    harness.send_line("task-run nes.wasm")?;
-    let nes = num(&cap_str(&harness.expect_capture(spawned)?, 1));
+    harness.send_line("task-run stomp.wasm")?;
+    let stomp = num(&cap_str(&harness.expect_capture(spawned)?, 1));
     let caps = harness.expect_capture(stomp_re)?;
     assert_eq!(
-        num(&cap_str(&caps, 1)), nes,
-        "the rejected blit must name nes's slot, not the WM's"
+        num(&cap_str(&caps, 1)), stomp,
+        "the rejected blit must name stomp's slot, not the WM's"
     );
 
-    harness.send_line(&format!("task-kill {}", nes))?;
-    assert_eq!(num(&cap_str(&harness.expect_capture(killed)?, 1)), nes);
+    harness.send_line(&format!("task-kill {}", stomp))?;
+    assert_eq!(num(&cap_str(&harness.expect_capture(killed)?, 1)), stomp);
     harness.send_line(&format!("task-kill {}", wm3))?;
     assert_eq!(num(&cap_str(&harness.expect_capture(killed)?, 1)), wm3);
     harness.send_line("tasks")?;

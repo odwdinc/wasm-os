@@ -203,10 +203,105 @@ next to the JIT compile the app is doing anyway.
 
 ### What is left in Sprint 4
 
-- Migrate **`gb`** (Rust — same shape as `nes`) and **`doom`** (C, via the
+- ~~Migrate **`gb`** (Rust — same shape as `nes`) and **`doom`** (C, via the
   `doom-src/i_wasm.c` platform shim), then delete `GUI_APPS` and
-  `gui_native_size` outright. That is the point E4's success criterion 4 is met.
+  `gui_native_size` outright. That is the point E4's success criterion 4 is met.~~
+  **Done — see the completion section below.**
 - The surface-pool budget question (4 × 640×400×4 ≈ 3.9 MiB BSS) — settle or
   raise with a clear error.
 - **Not verified:** the promotion path under a *console* app that happens to
   call `win_open` and fail, and two GUI apps competing for the 4 surface slots.
+
+---
+
+## Sprint 4 (completion) — `GUI_APPS` retired, 2026-12-14
+
+The remaining two apps migrated and the table deleted, which is where success
+criterion 4 ("a new GUI app is windowed with **no WM source edit**") is actually
+met.
+
+### What changed
+
+- **`userland/gb-wasm/src/lib.rs`** — the same `declare_window()` shape as `nes`,
+  at the Game Boy's native **160×144**, called beside `enable_keyboard_mode()`.
+- **`userland/doom/doom-src/i_wasm.c`** — two import decls
+  (`__attribute__((import_module("env"), import_name("win_present"/"win_open")))`)
+  and, in `I_InitGraphics()` after the framebuffer `memset`, the same
+  present-then-open pair at `screen_width × screen_height`. A negative `win_open`
+  prints one line and falls through to the global path, exactly as the Rust side
+  does.
+- **`userland/wm/src/core.rs`** — **`GUI_APPS` and `gui_native_size` deleted.**
+  The comment that replaces them says where the knowledge went: a future
+  unwindowed framebuffer app is fixed by calling `win_present()`/`win_open()` in
+  *that app*, not by editing the WM.
+- **`userland/wm/src/lib.rs`** — the icon-click launch path no longer does a
+  table lookup; every spawned task keeps its Sprint-2 console window until
+  `discover_gui` promotes it.
+- **`wasm-test/tests/wm_core.rs`** — `gui_native_size_known_and_unknown` deleted
+  with the function it pinned (96 → 95 tests).
+
+### A bug worth recording: the `#[no_mangle]` that was not
+
+The first `gb` build produced a **589-byte** module exporting only
+`declare_window`, and `[task 2] error: entry point not found in exports`. The
+cause was the edit itself: `declare_window` was inserted *between* the
+`#[no_mangle]` attribute and the `pub extern "C" fn main()` it annotated, so the
+attribute moved onto the new function and `main` lost its export. Nothing in the
+build catches this — wasm-pack succeeded, the module was valid, only the export
+was gone. Moving the attribute back above `main` restored it (122297 bytes,
+`func[215] <main>`). `nes` and `doom` were checked and unaffected.
+
+The lesson is narrow but real: when adding a function next to an attributed one
+in this codebase, re-read the two lines between the attribute and the `fn`.
+
+### `qemu_test_de` lost its stomp subject
+
+`qemu_test_de`'s GUI-stomp check picked `nes.wasm` because nes "is not in the
+WM's `GUI_APPS` table". Sprint 4 invalidated that premise twice over: the table
+is gone, and nes now declares its own window, so it is **never** rejected — the
+test would have waited forever for a line that cannot come.
+
+Rather than find another shipping app that happens not to declare (there is none,
+by design), the subject is now **`userland/test/stomp.wasm`**: it calls
+`env.fb_blit` in a yield loop and deliberately never declares, so it is
+unwindowed *by construction*. A yield per pass keeps the preemption watchdog from
+having to force-suspend it, and the loop keeps the task alive for the test's
+`task-kill`.
+
+### Verification (MCP QEMU, KVM)
+
+- **`gb` icon-clicked under the WM** — 255/255 functions, composites inside a
+  window titled `gb`, and **animates**: Nintendo logo → POKEMON RED title screen
+  across two screenshots. This is the migration that had failed earlier in the
+  session (the `#[no_mangle]` bug), re-verified after the fix.
+- **`doom`** — windowed with the title screen (marine + logo + id Software) at
+  562/562, zero rejects, `GUI_APPS` entirely absent from the build.
+- **`stomp.wasm`** — `task 1 spawned: stomp.wasm` → `STOMP blitted (unwindowed
+  on purpose)` → `[vga] fb_blit from task 1 rejected: GUI mode is owned by
+  another task (no window surface)` → `task 1 killed`. The rejection names the
+  fixture's slot, which is what the test asserts.
+- **`nes` under the WM** — golden frame-12 exact (`nz=32272 cks=17e70da5`),
+  157/157, `ops/frame=0`, and **no rejection**: it declares and attaches, which
+  is precisely why the old test could not work.
+- `SELFTEST PASS`, `DE_SELFTEST PASS`, `DE_PROBE PASS`, `WIN_PROBE PASS`; WM
+  compiles **87/87** (one fewer function than before — the deleted lookup).
+- Host suite **118/118** green.
+
+### Known gap, deliberately not closed
+
+The WM only ever windows tasks **it spawns**. `scan_tasks` decodes `task_list`
+to detect task death and feed the task manager; it never opens a window for a
+task that appeared on its own. So `task-run nes.wasm` while the WM runs shows no
+window — which was also true before Sprint 4, but the failure mode changed:
+
+- **Before:** nes blitted globally, the stomp guard rejected it loudly, desktop
+  intact.
+- **Now:** nes attaches a surface **nobody composites**. Invisible, desktop
+  intact, `blit=13–19 µs/f` (the redirected path). Quieter, not better.
+
+Two things make this acceptable to leave: the desktop is still safe either way,
+and closing it means the WM opening a window for an external task — a real design
+decision (where does it go, what size, is it focused?) that belongs with the SDK
+sprint, not bolted onto the migration. Note also that the guard's diagnostic is
+**one-shot per boot** (`STOMP_NOTED`), so even before Sprint 4 a *second*
+unwindowed blitter was silent.

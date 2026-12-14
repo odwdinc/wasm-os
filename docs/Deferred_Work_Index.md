@@ -148,8 +148,9 @@ Both the WM and DE plans name the *same* thing as "the big follow-on epic" /
 "the natural *next* epic": a real **app↔WM window protocol** — a client-SDK
 window server over IPC (content push, event channels, input methods as exported
 functions). Today's windows are kernel-mediated (surfaces, capture rings, input
-queues), and GUI apps are attached through a **manual `GUI_APPS` table** — adding
-a framebuffer app is still a WM source edit.
+queues), and GUI apps were attached through a **manual `GUI_APPS` table** —
+adding a framebuffer app was a WM source edit. *(That table is now **deleted**;
+see the second bullet.)*
 
 - ~~Real app↔WM window protocol / client SDK (`WM_Agile_plan.md:593`,
   `DE_Agile_plan.md:565`).~~ **Spec written, E4 Sprint 1** — see
@@ -158,9 +159,15 @@ a framebuffer app is still a WM source edit.
   plan's "IPC for control **and events**" is wrong for events: IPC is blocking
   request/response, events are unidirectional and lossy-tolerant. The core needs
   **zero new IPC**; the request plane is specified but deferred.
-- `GUI_APPS` is still the manual table; no discovery or auto-attach
-  (`de_work.md:749`, `architecture.md:345`). **The spec retires it** via a new
-  `env.win_list` — the WM discovers windowed tasks instead of matching names.
+- ~~`GUI_APPS` is still the manual table; no discovery or auto-attach
+  (`de_work.md:749`, `architecture.md:345`).~~ **Retired, E4 Sprint 4** —
+  `GUI_APPS` and `gui_native_size` are **deleted**. Apps declare their own window
+  (`win_present` + `win_open`) and the WM's `discover_gui` polls `win_list` each
+  frame to promote it, so GUI-ness is a property the app declares rather than a
+  name the WM looks up. `nes`, `gb` and `doom` all migrated; criterion 4 met.
+  Remaining wrinkle: the WM only windows tasks **it spawns**, so an app started
+  with `task-run` while the WM runs attaches a surface nobody composites
+  (`E4_work.md` § Sprint 4 completion).
 - Surface-pool budget question for any app larger than 640×400 (`AGENTS.md:97`).
 - Per-task blocking keyboard input (`read_line` semantics inside a task) needs
   the fiber-switch machinery re-applied to keyboard waits

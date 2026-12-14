@@ -1065,24 +1065,14 @@ fn console_reset_on_window_reuse() {
 }
 
 // ── DE epic (Sprint 3): GUI window surfaces ───────────────────────────────────
-
-#[test]
-fn gui_native_size_known_and_unknown() {
-    // E4 epic (Sprint 4): `nes` migrated to self-declaring its window
-    // (`env.win_open` → discovered via `env.win_list`), so it is no longer in
-    // the WM's fallback table.  It must now report `None` here — the table is
-    // only for apps that have *not* migrated.
-    assert_eq!(gui_native_size(b"nes"), None);
-    assert_eq!(gui_native_size(b"doom"), Some((640, 400)));
-    assert_eq!(gui_native_size(b"gb"), Some((160, 144)));
-    // Console apps get no surface — they stay terminal windows.  There is
-    // deliberately no default size: an unlisted app is *not* windowed.
-    assert_eq!(gui_native_size(b"hello"), None);
-    assert_eq!(gui_native_size(b"wm"), None);
-    assert_eq!(gui_native_size(b""), None);
-    // Case-sensitive: the FAT root names are lowercase.
-    assert_eq!(gui_native_size(b"NES"), None);
-}
+//
+// E4 epic (Sprint 4) **deleted** `GUI_APPS` and `gui_native_size`, and with them
+// the `gui_native_size_known_and_unknown` test that pinned the name→size table.
+// There is no longer a table to pin: an app declares its own window with
+// `env.win_open` and the WM discovers it via `env.win_list` (`discover_gui`).
+// The protocol's own coverage lives in `userland/test/win_probe.wat` and the
+// `surface.rs` tests below; what is *not* host-testable here is the promotion
+// itself, which needs a live task — see docs/E4_work.md § Sprint 4.
 
 #[test]
 fn letterbox_fits_by_width_then_height() {

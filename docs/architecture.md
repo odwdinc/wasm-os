@@ -335,15 +335,27 @@ marked task a private pixel buffer and the WM composites it.
   `blit_scaled_nearest` runs at ~21–22 ns per destination pixel (1370 µs for
   256×240, 5200 µs for 512×480, 11830 µs for 768×720), so a 640×400 DOOM
   window costs ~5.5 ms of the 16 ms budget.
-- **An unlisted app is rejected, not silently destructive (Sprint 5).**  An
-  app outside the WM's `GUI_APPS` table gets no surface, and GUI mode mutes
-  VGA *text* but not `fb_blit` — so it would paint over the desktop.  `host_fb_blit`
-  now checks `gui_owned_by_another(slot)` and, when another task holds GUI
-  mode, rejects the blit instead: one serial line naming the slot
+- **An unwindowed app is rejected, not silently destructive (DE Sprint 5).**  An
+  app with no surface gets none from `fb_blit`, and GUI mode mutes VGA *text*
+  but not `fb_blit` — so it would paint over the desktop.  `host_fb_blit`
+  checks `gui_owned_by_another(slot)` and, when another task holds GUI mode,
+  rejects the blit instead: one serial line naming the slot
   (`[vga] fb_blit from task N rejected: GUI mode is owned by another task`),
-  then nothing more (a one-shot `STOMP_NOTED`, so a 60 fps app cannot spam).
-  `GUI_APPS` is still the manual table — adding a framebuffer app is still a
-  WM edit, it just fails legibly now.
+  then nothing more (a one-shot `STOMP_NOTED`, so a 60 fps app cannot spam —
+  and so a *second* unwindowed blitter is silent).
+- **Declaring a window (E4 Sprint 4).**  ~~`GUI_APPS` is still the manual
+  table.~~  The table and `gui_native_size` are **deleted**.  An app declares
+  its own window — `win_present()` (is a desktop even running?) then
+  `win_open(w, h)` (self-attach) — and the WM's `discover_gui` polls `win_list`
+  each frame and *promotes* the task's window once a surface appears.  So
+  GUI-ness is a property the **app** declares, not a name the WM looks up, and
+  adding a framebuffer app needs no WM source edit.  `nes`, `gb` and `doom` all
+  migrated.  The stomp guard's only remaining subject is the `stomp.wasm` test
+  fixture, which is unwindowed by construction.
+  **Gap:** the WM windows only tasks **it spawns** (`scan_tasks` detects death
+  and feeds the task manager; it never opens a window), so `task-run nes.wasm`
+  under a running WM attaches a surface nobody composites — invisible, desktop
+  intact.
 
 Epic plan: [DE_Agile_plan.md](DE_Agile_plan.md) · work log: [de_work.md](de_work.md).
 

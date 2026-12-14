@@ -1725,34 +1725,16 @@ pub extern "C" fn main() {
             // flags bit0 = enable console capture (Sprint 2 console windows).
             let handle = unsafe { task_spawn(nbuf.as_ptr() as i32, nlen as i32, 0, 0, 1) };
             state.complete_spawn(icon, handle);
-            // DE epic (Sprint 3): known GUI apps get a window surface at their
-            // native size; the WM composites it into the window (paint_windows).
-            // Console apps (not in the GUI table) keep the Sprint-2 terminal.
-            if handle >= 0 {
-                let gui_size = state
-                    .icons
-                    .get(icon)
-                    .and_then(|o| o.as_ref())
-                    .and_then(|ic| wm_core::gui_native_size(ic.name()));
-                if let Some((nw, nh)) = gui_size {
-                    let surf = unsafe { win_attach(handle, nw, nh) };
-                    if surf >= 0 {
-                        if let Some(wi) = state
-                            .windows
-                            .iter()
-                            .position(|w| w.as_ref().map_or(false, |w| w.task == Some(handle as u32)))
-                        {
-                            state.mark_gui(wi, surf, nw, nh);
-                        }
-                    } else {
-                        // DE epic (Sprint 3): the surface pool (4 slots) is full,
-                        // or the native size is over the kernel cap.  The task is
-                        // running and its window is open — it just cannot render
-                        // windowed — so say so rather than failing silently.
-                        state.open_alert(wm_core::AlertKind::NoSurface);
-                    }
-                }
-            }
+            // E4 epic (Sprint 4): **no GUI table lookup here.**  The DE epic's
+            // Sprint-3 path attached a surface at launch for apps named in a
+            // hardcoded `GUI_APPS` const, which made adding a framebuffer app a
+            // WM source edit.  Apps now declare their own window with
+            // `env.win_open`, and `discover_gui` (each frame) promotes their
+            // window when `env.win_list` reports it — so GUI-ness is declared by
+            // the app, not looked up by name.  Every spawned task keeps its
+            // Sprint-2 console window until then; a console app never declares
+            // and stays a terminal for good.
+            let _ = handle;
         }
         if let Some(handle) = state.take_kill() {
             unsafe { task_kill(handle as i32) };

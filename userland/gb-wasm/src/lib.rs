@@ -60,6 +60,12 @@ extern "C" {
     fn args_get(ptr: i32, cap: i32) -> i32;
     fn task_self() -> i32;
     fn input_focus(handle: i32) -> i32;
+    // E4 epic (Sprint 4): the window protocol's declare plane.  `win_present`
+    // says whether a desktop exists; `win_open` self-attaches a surface at this
+    // app's *native* size so the WM can discover it (`env.win_list`) instead of
+    // matching names against a hardcoded table.
+    fn win_present() -> i32;
+    fn win_open(w: i32, h: i32) -> i32;
 }
 
 // E3 Sprint 3: the audio host API lives under its own wasm import module
@@ -573,12 +579,37 @@ fn enable_keyboard_mode() {
     }
 }
 
+/// E4 epic (Sprint 4): declare this app's window to the desktop.
+///
+/// With a window server present, `win_open` self-attaches a surface at the DMG's
+/// native 160×144 and the WM discovers it by polling `env.win_list` — no WM
+/// source edit needed to window an app.  **With no desktop it returns -1 and
+/// this is a no-op**, so `task-run gb.wasm` keeps the plain global `fb_blit`
+/// path unchanged.
+fn declare_window() {
+    const W: i32 = 160;
+    const H: i32 = 144;
+    if unsafe { win_present() } == 0 {
+        return; // no window server — render to the framebuffer directly
+    }
+    let surf = unsafe { win_open(W, H) };
+    if surf < 0 {
+        // Pool full, or a context that cannot own a surface.  The task keeps
+        // running; it just cannot render windowed.
+        let msg = b"[gb] win_open failed, rendering globally\n";
+        unsafe { print(msg.as_ptr() as i32, msg.len() as i32) };
+    }
+}
+
 // ── Entry point ───────────────────────────────────────────────────────────────
 #[no_mangle]
 pub extern "C" fn main() {
     dbg_printf!("[gb] starting\n");
 
     enable_keyboard_mode();
+    // E4 epic (Sprint 4): declare the window so the WM discovers it.  No-op
+    // with no desktop, which keeps `task-run gb.wasm` unchanged.
+    declare_window();
 
     const NAME: &[u8] = b"game.gb";
     let rom = match load_rom(NAME) {

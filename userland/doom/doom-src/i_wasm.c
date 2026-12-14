@@ -55,6 +55,16 @@ extern int wasm_gamepad_state(void);
 __attribute__((import_module("env"), import_name("input_next")))
 extern long long wasm_input_next(void);
 
+// E4 epic (Sprint 4): the window protocol's declare plane.  `win_present` says
+// whether a desktop exists; `win_open` self-attaches a surface at this app's
+// native size so the WM discovers it (env.win_list) instead of matching names
+// against a hardcoded table.
+__attribute__((import_module("env"), import_name("win_present")))
+extern int wasm_win_present(void);
+
+__attribute__((import_module("env"), import_name("win_open")))
+extern int wasm_win_open(int w, int h);
+
 // ========== Global State ==========
 static byte* screen_buffer = NULL;
 static int screen_width = 640;
@@ -124,6 +134,20 @@ void I_InitGraphics(void) {
         wasm_exit(1);
     }
     memset(screen_buffer, 0, screen_width * screen_height * 4);
+
+    // E4 epic (Sprint 4): declare the window so the WM discovers it via
+    // env.win_list — no WM source edit needed to window an app.  With no
+    // desktop this is a no-op, so `task-run doom.wasm` keeps rendering to the
+    // framebuffer byte-for-byte as before.
+    if (wasm_win_present() != 0) {
+        int surf = wasm_win_open(screen_width, screen_height);
+        if (surf < 0) {
+            // Pool full, or a context that cannot own a surface.  DOOM keeps
+            // running; it just cannot render windowed.
+            static const char msg[] = "doom: win_open failed, rendering globally\n";
+            wasm_print(msg, (int)sizeof(msg) - 1);
+        }
+    }
 }
 
 
