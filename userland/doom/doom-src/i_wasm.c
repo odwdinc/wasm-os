@@ -460,24 +460,47 @@ static const gp_map_t gp_map[] = {
     { GPBTN_SELECT,&gpe_escape },
 };
 
-static int gp_prev;                  // previous gamepad mask (edge detection)
 static int m_have, m_x, m_y;         // last content-local mouse position
 static int m_dx, m_dy;               // move delta accumulated since last poll
 static int m_btn, m_btn_prev;        // button mask state (bit0 L, bit1 R, bit2 M)
 
+// Last posted down-state per DOOM keycode (256 bits).  The same physical
+// press reaches the guest through more than one path — the routed queue, the
+// gamepad state, and in WM mode a WM re-push — and posting from each doubled
+// (or tripled) every press: menu nav moved 2+ per tap.  Collapsing all key
+// sources into one per-key state machine posts exactly one down and one up
+// per press regardless of which path delivered it or how the polls straddle
+// it; a hold keeps the state down and posts nothing further.
+static unsigned char kdown[32];
+
+static void post_key(int code, int down) {
+    event_t ev;
+    if ((unsigned)code >= 256) {          // not a DOOM key: post raw, no state
+        ev.type = down ? ev_keydown : ev_keyup;
+        ev.data1 = code;
+        ev.data2 = 0;  ev.data3 = 0;
+        D_PostEvent(&ev);
+        return;
+    }
+    unsigned char m = (unsigned char)(1u << (code & 7));
+    unsigned char* slot = &kdown[code >> 3];
+    if (((*slot & m) != 0) == down) return;   // no transition: nothing to post
+    if (down) *slot |= m;  else *slot &= (unsigned char)~m;
+    ev.type = down ? ev_keydown : ev_keyup;
+    ev.data1 = code;
+    ev.data2 = 0;  ev.data3 = 0;
+    D_PostEvent(&ev);
+}
+
 void I_PollInput(void) {
     event_t ev;
-    int b, pressed, released, i, kind, a, bb, dx, dy, k, seen;
-    int dup[8] = {0};            // keys the routed queue posted this poll (256 bits)
+    int b, i, kind, a, bb, dx, dy;
     long long e;
 
     // --- routed input (raw keys + mouse) ----------------------------------
-    // Drained first on purpose: the keyboard feeds both input layers for the
-    // same press (the router hook queues the event and sets the gamepad bit),
-    // so the gamepad pass below skips whatever this loop already posted —
-    // without that every press posted twice and menu nav moved 2 per tap.
-    // Queue-first also keeps sub-tic taps: the gamepad's per-tic sampler
-    // misses a press+release pair inside one tic, the queue does not.
+    // Every key goes through post_key's shared state machine, so a press
+    // arriving on more than one path (queue + gamepad, or a WM re-push plus
+    // the router) posts one edge, not two.
     for (;;) {
         e = wasm_input_next();
         if (e == 0) break;           // queue empty (0 is not a valid pack)
@@ -509,12 +532,7 @@ void I_PollInput(void) {
                 case 0x8005: case 0x8006: continue;
                 default: break;
             }
-            ev.type = rel ? ev_keyup : ev_keydown;
-            ev.data1 = bind ? bind : a;
-            if ((unsigned)ev.data1 < 256)
-                dup[ev.data1 >> 5] |= 1 << (ev.data1 & 31);
-            ev.data2 = 0;  ev.data3 = 0;
-            D_PostEvent(&ev);
+            post_key(bind ? bind : a, !rel);
         } else if (kind == 2) {      // move: a = x, b = y (content-local)
             if (m_have) {
                 dx = a - m_x;
@@ -531,24 +549,15 @@ void I_PollInput(void) {
         }
     }
 
-    // --- gamepad -> key down/up edges (skipping queue-posted bindings) ----
+    // --- gamepad level pass ------------------------------------------------
+    // Sampled once per tic and fed as held-state, not edges: post_key only
+    // posts on a transition, so a bit set by the queue is already down (no
+    // double), a bit the queue missed still posts, and a hold posts nothing
+    // after the first down.  Level-based also survives a press+release
+    // straddling polls, which an edge sampler would drop.
     b = wasm_gamepad_state();
-    pressed  = b & ~gp_prev;
-    released = gp_prev & ~b;
-    gp_prev = b;
     for (i = 0; i < (int)(sizeof(gp_map) / sizeof(gp_map[0])); i++) {
-        k = *gp_map[i].key;
-        if ((dup[k >> 5] >> (k & 31)) & 1) continue;   // queue posted it
-        if (pressed & gp_map[i].btn) {
-            ev.type = ev_keydown;  ev.data1 = k;
-            ev.data2 = 0;  ev.data3 = 0;
-            D_PostEvent(&ev);
-        }
-        if (released & gp_map[i].btn) {
-            ev.type = ev_keyup;    ev.data1 = k;
-            ev.data2 = 0;  ev.data3 = 0;
-            D_PostEvent(&ev);
-        }
+        post_key(*gp_map[i].key, (b & gp_map[i].btn) != 0);
     }
 
     if (m_dx || m_dy || m_btn != m_btn_prev) {
