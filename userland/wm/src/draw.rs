@@ -79,6 +79,15 @@ pub fn draw_window(
         let zb = win.zoom_box();
         fb_rect(zb.x, zb.y, zb.w, zb.h, PAL.win_line as i32);
         fb_rect(zb.x + 2, zb.y + 2, zb.w - 4, zb.h - 4, bar as i32);
+        // Minimize box (E6 6.4): same ring + centre as the others, plus a dash
+        // glyph — without it the two right-hand boxes are indistinguishable.
+        // Only on windows that can be restored (see `Window::can_minimize`).
+        if win.can_minimize() {
+            let mb = win.min_box();
+            fb_rect(mb.x, mb.y, mb.w, mb.h, PAL.win_line as i32);
+            fb_rect(mb.x + 2, mb.y + 2, mb.w - 4, mb.h - 4, bar as i32);
+            fb_rect(mb.x + 3, mb.y + 7, mb.w - 6, 2, PAL.win_line as i32);
+        }
         // Title centred in the bar (8 px glyphs, scale 1, 24 px bar).
         let t = win.title();
         if !t.is_empty() {

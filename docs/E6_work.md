@@ -45,6 +45,40 @@ row became Refresh Icons — the silent panic handler makes that trap look like 
 crash, not a stale test; and its dropdown-width golden check.  Both updated, plus the
 host tests (`wm_core` 101/101: File geometry 4 rows, hover rows, one-shot intent test).
 
+## Plan Sprint 2 — minimize / restore (6.4, same day)
+
+The plan's Sprint-2 "feel finished" trio starts with the smallest item: a minimize
+box in the title bar (2 px left of the zoom box, with a dash glyph — without it the
+two right-hand boxes are indistinguishable).  Model: `Window::minimized`; while
+minimized the window is skipped by `WmState::hit` and `WmState::paint_order`, so it
+is neither hittable nor painted, but its task keeps running.  Focus drops with it,
+like task death.  Restore paths, exactly where they exist: a task-manager row click
+(the existing window join) and the Apple-menu open paths for system windows
+(`open_task_manager` / `open_settings` now `restore` before raise).
+
+- **The stranding gate.**  An unbound window (`File ▸ New Window`, cascade demos)
+  has no restore path — tm rows join on task *handles* — so minimizing one would
+  strand it off-screen for the boot.  `Window::can_minimize()` (task-bound, or
+  System/Settings kind) gates both the hit region and the draw; unbound title bars
+  keep two boxes and the min-box region falls through to the title-bar drag.  The
+  live cycle that proved the restore path is what surfaced this: the first draft
+  minimized every window.
+- **The GUI-surface guards.**  `in_gui_content` no longer protects a minimized
+  window's content — its old area *is* the desktop's to restore, and stale app
+  pixels must not survive — and `sync_gui_frames` skips the version poll for
+  minimized windows (their damage would only re-gray the desktop under a hidden
+  window; `last_version` goes stale and the first frame after restore re-damages
+  via the diff).
+- The WM selftest minimizes/restores win1 through the model op and asserts the
+  golden pixels (minimized area = desktop, restored content = WIN_BG); the press
+  path on a bound window is covered by the host tests, since win1 there is unbound.
+
+Verification: `wm_core` 104/104; `SELFTEST PASS` and `DE_SELFTEST PASS` at 101/101
+functions; live under injected PS/2 (KVM): icon-click → `arith` window → minimize-box
+click → clean desktop → Apple ▸ Task Manager → row click → window restored and
+focused (the full cycle on the pre-gate build; the gate only removes the box from
+unbound windows, and the bound minimize was re-verified on the final image).
+
 ## Verification (MCP QEMU, KVM)
 
 - Host suite: `wm_core` 100/100, `sys` 10/10, `keyboard_routing` 8/8; the `qemu_test_*`

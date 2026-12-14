@@ -442,6 +442,65 @@ fn zoom_press_raises_damages_and_close_clears_grab() {
     assert_eq!(s.resize_id, NO_DRAG); // close cleared the grab
 }
 
+// ── E6 epic (6.4): minimize / restore ──────────────────────────────────────────
+
+#[test]
+fn min_box_sits_left_of_the_zoom_box() {
+    let mut s = WmState::new(1280, 720);
+    s.layout(Layout::Selftest); // win1 (100, 100, 320, 200)
+    let w = s.windows[0].unwrap();
+    let mb = w.min_box();
+    // 2 px left of the zoom box, fully inside the title bar.
+    assert_eq!(mb, Rect::new(w.zoom_box().x - 2 - BOX, w.y + BOX_MARGIN, BOX, BOX));
+    assert!(mb.y >= w.y && mb.bottom() <= w.y + TITLEBAR_H);
+    // win2 (200, 180, …) starts below the title bar, so win1 takes the hit.
+    // Unbound: no restore path, so no box — the region falls through to the
+    // title-bar drag, not to a minimize.
+    assert!(!w.can_minimize());
+    assert_eq!(s.hit(mb.x + 6, mb.y + 6), Some((0, HitRegion::TitleBar)));
+    let mut bound = w;
+    bound.task = Some(1);
+    s.windows[0] = Some(bound);
+    assert_eq!(s.hit(mb.x + 6, mb.y + 6), Some((0, HitRegion::MinBox)));
+    assert_eq!(
+        s.hit(bound.zoom_box().x + 6, bound.zoom_box().y + 6),
+        Some((0, HitRegion::ZoomBox))
+    );
+}
+
+#[test]
+fn minimize_hides_window_and_restore_brings_it_back() {
+    let mut s = WmState::new(1280, 720);
+    s.layout(Layout::Selftest);
+    s.focus_window(0);
+    s.minimize(0);
+    assert!(s.windows[0].unwrap().minimized);
+    assert_eq!(s.focus_idx, FOCUS_NONE); // focus drops, like task death
+    assert!(s.hit(150, 150).is_none()); // off-screen: not hittable
+    assert!(!s.paint_order().contains(&0)); // never painted
+    // The other window survives — still hittable and painted.
+    assert_eq!(s.hit(400, 300).map(|(i, _)| i), Some(1));
+    assert!(s.paint_order().contains(&1));
+    s.restore(0);
+    assert!(!s.windows[0].unwrap().minimized);
+    assert!(s.hit(150, 150).is_some());
+    assert!(s.paint_order().contains(&0));
+}
+
+#[test]
+fn tm_row_click_restores_a_minimized_window() {
+    let mut s = WmState::new(1280, 720);
+    s.add_icon(b"app");
+    s.complete_spawn(0, 7); // window 0 ↔ task 7
+    s.open_task_manager().unwrap(); // window 1
+    s.sync_tasks(&[task_row(7, b"app", TS_RUNNING, 1)], 0);
+    s.minimize(0);
+    let r = tm_row_rect(s.tm_content().unwrap(), 0).unwrap();
+    s.press(r.x + 4, r.y + 6);
+    assert!(!s.windows[0].unwrap().minimized); // the row click brings it back
+    assert_eq!(s.focus_idx, 0); // and takes focus
+}
+
 #[test]
 fn resize_damages_old_and_new_rects_each_step() {
     let mut s = WmState::new(1280, 720);
@@ -1383,6 +1442,7 @@ fn app_mouse_is_suppressed_off_content_and_when_captured() {
         title: [0u8; TITLE_MAX],
         title_len: 0,
         zoomed: false,
+        minimized: false,
         saved: Rect::new(0, 0, 0, 0),
         task: None,
         kind: WindowKind::User,

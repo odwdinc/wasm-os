@@ -785,6 +785,9 @@ pub enum HitRegion {
     CloseBox,
     /// Zoom box (right of the title bar) — press toggles maximize/restore.
     ZoomBox,
+    /// Minimize box (just left of the zoom box, E6 item 6.4) — press hides the
+    /// window off-screen ([`WmState::minimize`]); the task-manager row restores it.
+    MinBox,
     /// Within [`RESIZE_ZONE`] of an edge/corner (outside the boxes) — press
     /// begins a live resize of the grabbed edge(s).
     Resize,
@@ -1014,6 +1017,11 @@ pub struct Window {
     pub title_len: u8,
     /// True while the window is maximized (zoomed) by [`WmState::toggle_zoom`].
     pub zoomed: bool,
+    /// E6 epic (item 6.4): true while minimized — the window is off-screen
+    /// ([`WmState::hit`] and [`WmState::paint_order`] skip it), but its task
+    /// keeps running.  The task-manager row (or the Apple-menu open path for a
+    /// system window) restores it.
+    pub minimized: bool,
     /// The window's rect before the last zoom (what "restore" puts back);
     /// meaningless when [`Window::zoomed`] is false.
     pub saved: Rect,
@@ -1061,6 +1069,20 @@ impl Window {
     /// Zoom box: title-bar right — press toggles maximize/restore.
     pub fn zoom_box(&self) -> Rect {
         Rect::new(self.x + self.w - BOX_MARGIN - BOX, self.y + BOX_MARGIN, BOX, BOX)
+    }
+
+    /// Minimize box (E6 6.4): 2 px left of the zoom box — press minimizes.
+    /// At [`MIN_W`] it clears the close box (166..178 vs 104..116 on win1).
+    pub fn min_box(&self) -> Rect {
+        Rect::new(self.zoom_box().x - 2 - BOX, self.y + BOX_MARGIN, BOX, BOX)
+    }
+
+    /// Whether this window offers a minimize box (E6 6.4): only where a
+    /// restore path exists — task-bound windows come back via a task-manager
+    /// row, system windows via their Apple-menu open path.  An unbound
+    /// (demo / New Window) window would strand, so it gets no box.
+    pub fn can_minimize(&self) -> bool {
+        self.task.is_some() || self.kind == WindowKind::System || self.kind == WindowKind::Settings
     }
 
     /// Scroll-up button: bottom-right strip of the content area, left of the
@@ -1128,6 +1150,8 @@ impl Window {
             Some(HitRegion::CloseBox)
         } else if self.zoom_box().contains(x, y) {
             Some(HitRegion::ZoomBox)
+        } else if self.can_minimize() && self.min_box().contains(x, y) {
+            Some(HitRegion::MinBox)
         } else if self.task.is_some()
             && self.scroll_up_btn().contains(x, y)
         {
@@ -2468,6 +2492,7 @@ impl WmState {
     /// `None` only when the window list is full.
     pub fn open_task_manager(&mut self) -> Option<usize> {
         if let Some(i) = self.task_manager_slot() {
+            self.restore(i); // E6 6.4: the Apple menu un-minimizes it
             self.raise(i);
             self.focus_window(i as u32);
             return Some(i);
@@ -2509,6 +2534,7 @@ impl WmState {
     /// row lands here, and it never spawns a task.
     pub fn open_settings(&mut self) -> Option<usize> {
         if let Some(i) = self.settings_slot() {
+            self.restore(i); // E6 6.4: the Apple menu un-minimizes it
             self.raise(i);
             self.focus_window(i as u32);
             return Some(i);
@@ -2762,6 +2788,9 @@ impl WmState {
         let mut count = 0;
         for (i, w) in self.windows.iter().enumerate() {
             if let Some(win) = w {
+                if win.minimized {
+                    continue; // E6 6.4: off-screen windows are never painted
+                }
                 sorted[count] = (win.z, i);
                 count += 1;
             }
@@ -2917,6 +2946,9 @@ impl WmState {
         let mut best: Option<(usize, HitRegion, i32)> = None;
         for (i, w) in self.windows.iter().enumerate() {
             if let Some(win) = w {
+                if win.minimized {
+                    continue; // E6 6.4: off-screen windows are not hittable
+                }
                 if let Some(region) = win.hit(x, y) {
                     match best {
                         Some((_, _, bz)) if bz >= win.z => {}
@@ -3202,6 +3234,7 @@ impl WmState {
                 self.raise(idx);
                 self.toggle_zoom(idx);
             }
+            HitRegion::MinBox => self.minimize(idx),
             HitRegion::Resize => {
                 self.raise(idx);
                 if let Some(win) = self.windows[idx].as_ref() {
@@ -3230,6 +3263,7 @@ impl WmState {
                     if let Some(w) = self.windows.iter().position(|w| {
                         w.map_or(false, |w| w.task == Some(handle) && w.kind == WindowKind::User)
                     }) {
+                        self.restore(w); // E6 6.4: a minimized window comes back
                         self.raise(w);
                         self.focus_window(w as u32);
                     }
@@ -3378,6 +3412,42 @@ impl WmState {
         self.dirty.add(new);
     }
 
+    /// Minimize a window (minimize-box press, E6 item 6.4): it leaves the
+    /// screen — [`WmState::hit`] and [`WmState::paint_order`] skip it — but
+    /// its task keeps running.  Focus drops with it, like task death.
+    pub fn minimize(&mut self, idx: usize) {
+        let win = match self.windows[idx].as_mut() {
+            Some(w) => w,
+            None => return,
+        };
+        if win.minimized {
+            return;
+        }
+        win.minimized = true;
+        let r = win.rect();
+        if self.focus_idx == idx as u32 {
+            self.focus_window(FOCUS_NONE);
+        }
+        self.dirty.add(r);
+    }
+
+    /// Un-minimize (task-manager row click, or the Apple-menu open path for a
+    /// system window).  No-op when the window is not minimized; stacking and
+    /// focus are the caller's job — both open paths `raise` + `focus_window`
+    /// right after.
+    pub fn restore(&mut self, idx: usize) {
+        let win = match self.windows[idx].as_mut() {
+            Some(w) => w,
+            None => return,
+        };
+        if !win.minimized {
+            return;
+        }
+        win.minimized = false;
+        let r = win.rect();
+        self.dirty.add(r);
+    }
+
     /// Left-button release: end any drag or resize.  Releasing *outside the
     /// menu system* cancels the open dropdown (press-open-then-release-
     /// elsewhere is the System-1 cancel gesture); releasing inside the
@@ -3469,6 +3539,7 @@ impl WmState {
             title: [0u8; TITLE_MAX],
             title_len: 0,
             zoomed: false,
+            minimized: false,
             saved: Rect::new(0, 0, 0, 0),
             task: None,
             kind: WindowKind::User,

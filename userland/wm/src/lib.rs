@@ -506,7 +506,9 @@ fn alert_lines(kind: wm_core::AlertKind) -> (&'static [&'static [u8]], usize) {
 fn in_gui_content(s: &WmState, r: Rect) -> bool {
     for i in 0..s.windows.len() {
         if let Some(win) = s.windows[i] {
-            if s.gui[i].has_surface() {
+            // E6 6.4: a minimized window is not repainted, so its old area IS
+            // the desktop's to restore — stale app pixels must not survive.
+            if s.gui[i].has_surface() && !win.minimized {
                 let c = win.content();
                 if r.x >= c.x && r.y >= c.y && r.right() <= c.right() && r.bottom() <= c.bottom() {
                     return true;
@@ -826,6 +828,12 @@ fn deliver_mouse(s: &WmState, moved: bool, pressed: u32, released: u32) {
 fn sync_gui_frames(s: &mut WmState) {
     for i in 0..s.windows.len() {
         if !s.gui[i].has_surface() {
+            continue;
+        }
+        // E6 6.4: skip a minimized window's version poll — its damage would
+        // only re-gray the desktop under a hidden window.  `last_version` goes
+        // stale; the first frame after restore re-damages via the diff below.
+        if s.windows[i].map_or(false, |w| w.minimized) {
             continue;
         }
         let cur = unsafe { win_version(s.gui[i].surf) } as u32;
@@ -1173,6 +1181,20 @@ fn selftest(w: i32, h: i32) {
     unsafe {
         check(fb_pixel(110, 90) == draw::FOCUS_BAR as i32, b"focused title bar pixel");
         check(fb_pixel(170, 250) == draw::WIN_BG as i32, b"focused content pixel");
+
+        // E6 epic (6.4): minimize hides the window — the area goes back to the
+        // desktop and the window stops being hittable — and restore brings it
+        // back.  (win1 is the only window left; minimized through the model op
+        // because the press path needs a restorable window — the host tests
+        // cover the press on a bound one.)
+        s.minimize(0);
+        check(s.windows[0].map_or(false, |w| w.minimized), b"minimized");
+        check(s.hit(170, 250).is_none(), b"minimized window not hittable");
+        paint_all(&mut s);
+        check(fb_pixel(170, 250) == DESKTOP_GRAY as i32, b"minimized area is desktop");
+        s.restore(0);
+        paint_all(&mut s);
+        check(fb_pixel(170, 250) == draw::WIN_BG as i32, b"restored content pixel");
 
         if FAIL_LEN == 0 {
             print(b"SELFTEST PASS\n".as_ptr() as i32, 14);
