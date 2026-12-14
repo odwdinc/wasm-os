@@ -182,6 +182,26 @@ pub unsafe extern "C" fn jit_call_host(fn_ptr: usize, mem_ptr: *mut u8, mem_len:
     }
 }
 
+/// The JIT code address of the most recent `call_indirect` dispatch, recorded
+/// by `jit_ic_dispatch_stub` so the OOB trap in `jit_call_indirect_dispatch`
+/// can name the trapping call site (nearest `JIT_FN_TABLE` entry below it).
+#[no_mangle]
+pub static mut JIT_IC_RA: u64 = 0;
+
+unsafe extern "C" {
+    fn jit_ic_dispatch_stub();
+}
+
+core::arch::global_asm!(
+    ".text",
+    ".globl jit_ic_dispatch_stub",
+    "jit_ic_dispatch_stub:",
+    "    lea r11, [rip + JIT_IC_RA]",
+    "    mov r10, [rsp]",
+    "    mov [r11], r10",
+    "    jmp jit_call_indirect_dispatch",
+);
+
 /// Trampoline called from JIT code for every `call_indirect`.
 ///
 /// Performs the runtime table lookup and dispatches to either:
@@ -224,7 +244,25 @@ pub unsafe extern "C" fn jit_call_indirect_dispatch(
     // conditions (`interp.rs`, `OP_CALL_INDIRECT`).
     let tbl_size = JIT_WASM_TABLE_SIZE;
     if table_idx >= tbl_size {
-        crate::println!("[jit] indirect call OOB: idx={} >= size={}", table_idx, tbl_size);
+        // Name the trapping call site: `jit_ic_dispatch_stub` recorded the JIT
+        // code address that dispatched this call; report the nearest compiled
+        // function start at or below it (`caller_fn_abs`) so the site maps back
+        // to a wasm function via the module's function list.
+        let ra = unsafe { JIT_IC_RA } as usize;
+        let jit_tbl = &raw const crate::jit::JIT_FN_TABLE;
+        let mut best_code = 0usize;
+        let mut best_fn = usize::MAX;
+        for i in 0..crate::jit::JIT_TABLE_SIZE {
+            let p = unsafe { (*jit_tbl)[i] };
+            if p != 0 && p <= ra && p > best_code {
+                best_code = p;
+                best_fn = i;
+            }
+        }
+        crate::println!(
+            "[jit] indirect call OOB: idx={} >= size={} ra={:#x} caller_fn_abs={} caller_code={:#x}",
+            table_idx, tbl_size, ra, best_fn, best_code
+        );
         crate::wasm::engine::trap_fiber(InterpError::IndirectCallNull);
     }
 
@@ -757,7 +795,10 @@ fn jit_memory_grow_fn_addr() -> u64 {
 }
 #[inline(always)]
 fn jit_call_indirect_dispatch_addr() -> u64 {
-    jit_call_indirect_dispatch as *const () as usize as u64
+    // Emitted code calls the stub, which records the return address into
+    // JIT_IC_RA and then jumps to the trampoline — so an OOB trap can name
+    // the trapping call site.
+    jit_ic_dispatch_stub as *const () as usize as u64
 }
 #[inline(always)]
 #[allow(dead_code)]
@@ -1333,6 +1374,14 @@ pub fn jit_compile_body(
                 }
                 // Pop index; clamp to count.
                 buf.emit_pop(Reg::Rax); // index
+                // mov eax, eax — the index is an i32 and its slot may carry dirty
+                // upper bits (i32 binops are 64-bit and do not wrap; consumers
+                // mask, cf. the reinterprets below).  A dirty high half made the
+                // 64-bit clamp below read an in-range index as out-of-range — e.g.
+                // a `br_table` on (fnptr+1) with fnptr == -1 computed 0x1_0000_0000
+                // instead of 0 and fell to the default arm, dispatching the -1
+                // table index (DOOM's removed-thinker marker) as a call.
+                buf.emit_u8(0x89); buf.emit_modrm_rr(Reg::Rax, Reg::Rax);
                 // cmp rax, count; cmovae rax, count
                 buf.emit_cmp_ri32(Reg::Rax, count as i32);
                 // jb .in_range; mov rax, count (default index)
