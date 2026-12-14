@@ -155,6 +155,12 @@ impl IpcQueue {
         if self.len == 0 { None } else { Some(&self.reqs[0]) }
     }
 
+    /// The queued request with this id, wherever it sits (E7 Sprint 3 — the
+    /// peeked request is not necessarily the head any more).
+    fn find_id(&self, id: u64) -> Option<&IpcRequest> {
+        self.reqs[..self.len].iter().find(|r| r.id == id)
+    }
+
     /// Remove one request by id, returning it; `None` if it is not queued
     /// (already withdrawn or answered).  Used by [`IpcState::respond`], which
     /// must answer *the request the callee peeked* rather than whatever
@@ -317,6 +323,21 @@ impl IpcState {
             self.blocked[caller].status = status;
         }
         status
+    }
+
+    /// Pool slot of the task whose request this slot's task last **peeked** —
+    /// the `ipc.caller` host fn (E7 Sprint 3).  `None` when nothing is peeked
+    /// or that request has since left the queue (withdrawn, answered, or
+    /// swept), so a service can never be handed a stale identity.
+    ///
+    /// This is what lets a service tell *who* asked: per-caller state, or
+    /// replying to one specific caller.  E4's window server is the case that
+    /// needs it — a `win.create` request has to be attributed to an app.
+    pub fn peeked_caller(&self, slot: usize) -> Option<usize> {
+        if slot >= IPC_SLOTS { return None; }
+        let id = self.peeked[slot];
+        if id == 0 { return None; }
+        self.mailboxes[slot].find_id(id).map(|r| r.caller_slot)
     }
 
     /// Last `ipc.call` status for this slot — the `ipc.status` host fn.
@@ -621,6 +642,12 @@ pub fn note_error(caller: usize, status: i32) {
 #[allow(dead_code)] // unused in host-test builds
 pub fn last_status(caller: usize) -> i32 {
     unsafe { (*&raw mut STATE).last_status(caller) }
+}
+
+/// See [`IpcState::peeked_caller`].
+#[allow(dead_code)] // unused in host-test builds
+pub fn peeked_caller(slot: usize) -> Option<usize> {
+    unsafe { (*&raw mut STATE).peeked_caller(slot) }
 }
 
 /// See [`IpcState::take_response`].

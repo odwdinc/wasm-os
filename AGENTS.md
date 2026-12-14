@@ -35,13 +35,14 @@ Inter-task RPC (IPC epic): a task calls an exported function of another task by 
 
 | Name | Signature | Behaviour |
 |---|---|---|
-| `"call"` | `(param i32 i32 i32 i32 i32 i32 i32) → i64` | Blocking RPC: `(callee_name_ptr, callee_name_len, func_name_ptr, func_name_len, args_ptr, argc, timeout_ms)`. Copies the request into the callee's kernel mailbox and blocks the caller (`timeout_ms ≤ 0` = forever); returns the callee's result, or a negative error code (-1 no task, -2 self, -3 timeout, -4 callee died, -5 mailbox busy, -6 bad ptr, -7 argc, -8 not exported, -9 call cycle, -10 foreground context). |
+| `"call"` | `(param i32 i32 i32 i32 i32 i32 i32) → i64` | Blocking RPC: `(callee_name_ptr, callee_name_len, func_name_ptr, func_name_len, args_ptr, argc, timeout_ms)`. Copies the request into the callee's kernel mailbox and blocks the caller (`timeout_ms ≤ 0` = forever); returns the callee's result, or a negative error code (-1 no task, -2 self, -3 timeout, -4 callee died, -5 mailbox queue full, -6 bad ptr, -7 argc, -8 not exported, -9 call cycle, -10 foreground context). |
 | `"status"` | `() → i32` | Last `ipc.call` status for this task: 0 = ok, negative = error code (disambiguates a legitimately-negative result) |
 | `"recv"` | `() → i32` | 1 if a request is pending for this task, 0 if none (peek, non-blocking — the `net.recv` pattern) |
 | `"argc"` | `() → i32` | Arg count of the pending request (0 if none) |
 | `"arg"` | `(param i32) → i32` | Arg `i` of the pending request (0 if out of range) |
 | `"func_name"` | `(param i32 i32) → i32` | Copy the pending request's function name into callee memory (dst, cap); returns bytes copied, -1 if none |
 | `"respond"` | `(param i64) → i32` | Complete the pending request with `result` and unblock the caller; 0 on success, -1 if no request is pending |
+| `"caller"` | `() → i32` | *(E7 Sprint 3)* Pool slot of the task whose request this task last **peeked** (`recv`/`argc`/`arg`/`func_name`), or -1 if nothing is peeked or that request has left the queue (withdrawn / answered / swept). Lets a service tell *who* asked — per-caller state, or replying to one specific caller |
 
 ## Host Functions (registered under "env", DE epic)
 
@@ -89,11 +90,11 @@ The audio host API (E3 epic): PC-speaker tones and a pull-based PCM ring drained
 | `"active"` | `() → i32` | 1 if any sound is currently playing (a tone is on or the PCM ring is non-empty), else 0 |
 | `"pcm_len"` | `() → i32` | The number of PCM samples buffered in the ring |
 
-Registry capacity: `MAX_HOST_FUNCS = 96` (currently 50 `env` + 6 `audio` + 14 `net` + 7 `ipc` = **77** built-ins are registered).
+Registry capacity: `MAX_HOST_FUNCS = 96` (currently 50 `env` + 6 `audio` + 14 `net` + 8 `ipc` = **78** built-ins are registered).
 
 ## Implementation note
 
-All 77 built-in host functions are registered in `kernel/src/wasm/engine.rs` via `init_host_fns()`:
+All 78 built-in host functions are registered in `kernel/src/wasm/engine.rs` via `init_host_fns()`:
 - `env.print`, `env.print_int`, `env.print_i64`, `env.print_char`, `env.print_hex`
 - `env.yield`, `env.sleep_ms`, `env.uptime_ms`, `env.wasm_opcount`, `env.exit`
 - `env.jit_oob_count`, `env.jit_ci_count`, `env.jit_ci_no_jit_count`
@@ -108,7 +109,7 @@ All 77 built-in host functions are registered in `kernel/src/wasm/engine.rs` via
 - `env.gui_acquire`, `env.gui_release` — exclusive screen ownership (WM epic, Sprint 1): while held, kernel VGA `_print`/`clear_screen` are muted (serial unaffected); auto-released in `engine::destroy`, so a killed GUI task can never strand the shell
 - `net.listen`, `net.connect`, `net.accept`, `net.recv`, `net.send`, `net.close`, `net.status`
 - `net.get_ip`, `net.set_ip`, `net.udp_bind`, `net.udp_connect`, `net.udp_send`, `net.udp_recv`, `net.udp_close`
-- `ipc.call`, `ipc.status`, `ipc.recv`, `ipc.argc`, `ipc.arg`, `ipc.func_name`, `ipc.respond` — inter-task RPC (IPC epic, Sprint 0): mailbox state machine in `kernel/src/wasm/ipc.rs` (pure, host-side unit-tested); the caller blocks via the same fiber switch `env.yield` uses; `engine::destroy` unblocks waiters of a dead callee (`cancel_waiters_for`), and `scheduler.rs` expires deadlines (`ipc::pump`).  Sprint 2: `submit` rejects A→B→A wait chains at block time (`would_cycle` → -9), and the `ipc dump` shell command prints each slot's mailbox + blocked record
+- `ipc.call`, `ipc.status`, `ipc.recv`, `ipc.argc`, `ipc.arg`, `ipc.func_name`, `ipc.respond`, `ipc.caller` — inter-task RPC (IPC epic, Sprint 0): mailbox state machine in `kernel/src/wasm/ipc.rs` (pure, host-side unit-tested); the caller blocks via the same fiber switch `env.yield` uses; `engine::destroy` unblocks waiters of a dead callee (`cancel_waiters_for`), and `scheduler.rs` expires deadlines (`ipc::pump`).  Sprint 2: `submit` rejects A→B→A wait chains at block time (`would_cycle` → -9), and the `ipc dump` shell command prints each slot's mailbox + blocked record.  **E7 Sprint 1–3:** the mailbox is a FIFO **queue** (`MAX_IPC_QUEUE = 4`) instead of one slot, so several callers can be in flight and `-5` now means *queue full*; a **timeout withdraws** the request, which is only safe because requests carry an id and `respond` answers the request the callee **peeked** (peek = `recv`/`argc`/`arg`/`func_name`) rather than the head — a head-pop would hand the *next* caller the wrong result; `ipc.caller` exposes the peeked request's caller slot so a service can tell *who* asked (E4's window server needs exactly that)
 - `env.task_spawn`, `env.task_kill`, `env.task_list`, `env.task_self`, `env.fs_list`, `env.console_read`, `env.input_focus`, `env.input_push`, `env.input_next` — DE epic plumbing (Sprint 0): console-capture rings + input focus/queues in `kernel/src/wasm/console.rs` / `kernel/src/wasm/input.rs` (both pure cores + `static mut` wrappers, host-side unit-tested); keyboard routing via a fn-pointer hook (`keyboard::ROUTE_KEY_HOOK` ← `engine::route_key_hook`, which routes through `input::route_key` **and** updates the E2 gamepad state) so the driver stays pure, with **Ctrl+C never routed**; `spawn`'s JIT restore fix (re-publish the caller's `JIT_CTX` after a mid-task spawn's fresh compile) is what makes icon-click launch safe
 - `env.task_exit_code` — DE epic (Sprint 2): the exit status recorded per pool slot in `EXIT_CODES` (`kernel/src/wasm/engine.rs`).  `host_exit` records the `env.exit(code)` argument and `task_step` records a normal return's value — but only when no code is already set, so the normal-return path does not clobber an explicit `env.exit`.  Cleared on `spawn` (slot reuse); `-1` means "none" (trapped / killed / never run).  Read by the WM to render the console window's "process exited (code N)" banner
 - `env.win_attach`, `env.win_blit`, `env.win_version` — DE epic (Sprint 3): GUI window surfaces.  `kernel/src/wasm/surface.rs` (new — pure `SurfaceState` pool + `write_frame`, `static mut` wrappers, host-side unit-tested via `#[path]`); `host_fb_blit` consults `surface::surface_of_task(CURRENT_TASK_SLOT)` and redirects into the surface when attached, else takes today's global path (so `task-run nes.wasm` is unchanged).  `vga::blit_scaled_nearest` does the WM's scaled composite in one `WRITER` lock.  `engine::destroy` detaches a dying task's surface.  Side effect worth knowing: the redirected blit is a memcpy into BSS and is ~48× *cheaper* than `blit_rgb32`'s per-pixel `write_volatile` (19 µs vs ~910 µs per 256×240 frame under KVM)

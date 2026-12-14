@@ -13,20 +13,23 @@
   ;; Plan: docs/IPC_Agile_plan.md
 
   (import "env" "print"     (func $print (param i32 i32)))
+  (import "env" "print_int" (func $print_int (param i32)))
   (import "env" "yield"     (func $yield))
   (import "ipc" "recv"      (func $ipc_recv      (result i32)))
   (import "ipc" "argc"      (func $ipc_argc      (result i32)))
   (import "ipc" "arg"       (func $ipc_arg       (param i32) (result i32)))
   (import "ipc" "func_name" (func $ipc_func_name (param i32 i32) (result i32)))
   (import "ipc" "respond"   (func $ipc_respond   (param i64) (result i32)))
+  (import "ipc" "caller"    (func $ipc_caller    (result i32)))
 
   (memory 1)
 
   ;; Memory layout:
   ;;   0..31  scratch — zero-padded copy of the requested function name
   ;;   64..   NUL-terminated output strings
-  (data (i32.const 64) "IPC_SRV selftest PASS\00")
-  (data (i32.const 96) "IPC_SRV selftest FAIL\00")
+  (data (i32.const 64)  "IPC_SRV selftest PASS\00")
+  (data (i32.const 96)  "IPC_SRV selftest FAIL\00")
+  (data (i32.const 128) "IPC_SRV serving slot \00")
 
   ;; ── Output helper: print the NUL-terminated string at $p ──────────────────
   (func $puts (param $p i32)
@@ -115,9 +118,14 @@
         (br $z))))
 
   ;; Serve exactly one pending request: copy the name, dispatch, respond.
+  ;; `ipc.caller` (E7 Sprint 3) is how a service tells *who* asked — the
+  ;; window server's `win.create` needs exactly that — so the demo service
+  ;; announces the caller slot rather than leaving the host fn unexercised.
   (func $serve_request
     (call $zero_scratch)
     (drop (call $ipc_func_name (i32.const 0) (i32.const 32)))
+    (call $puts (i32.const 128))
+    (call $print_int (call $ipc_caller))
     (drop (call $ipc_respond (call $dispatch))))
 
   ;; ── Selftest (golden vectors, repo convention) ─────────────────────────────

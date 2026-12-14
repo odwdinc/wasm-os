@@ -237,7 +237,8 @@ work log repeated it at epic close:
   (`expire` withdraws it; requests carry an id so a late `respond` cannot eat
   the next caller's request).  See [E7_IPC_work.md](E7_IPC_work.md).
   (`ipc_work.md:42`).
-- **Caller identity** in the mailbox (per-caller state, auth-style services)
+- ~~**Caller identity** in the mailbox (per-caller state, auth-style services)~~
+  — **done, E7 Sprint 3** (`ipc.caller` names the peeked request's caller).
   (`IPC_Agile_plan.md:357`).
 - **Parsed-`Module` caching** in `Instance` — the callee module is re-parsed from
   raw bytes on every `ipc.call` (`IPC_Agile_plan.md:358`, `:188`).

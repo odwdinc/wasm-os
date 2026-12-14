@@ -123,6 +123,38 @@ fn withdrawal_frees_a_queue_slot() {
 }
 
 #[test]
+fn caller_identity_names_the_peeked_request() {
+    // E7 Sprint 3: a service can tell *who* asked — but only about the request
+    // it actually peeked, and only while that request is still queued.
+    const C: usize = 3;
+    let mut s = IpcState::new();
+    assert_eq!(s.peeked_caller(C), None);            // nothing peeked yet
+    s.submit(0, C, b"add", &[], NO_DEADLINE);
+    s.submit(1, C, b"add", &[], NO_DEADLINE);
+    assert_eq!(s.peeked_caller(C), None);            // queued, not yet peeked
+    assert!(s.recv_pending(C));                      // …peek the head
+    assert_eq!(s.peeked_caller(C), Some(0));
+    respond_peeked(&mut s, C, 1);                    // answers caller 0
+    assert_eq!(s.peeked_caller(C), None);            // …its identity is consumed
+    assert!(s.recv_pending(C));
+    assert_eq!(s.peeked_caller(C), Some(1));         // the next peek names caller 1
+}
+
+#[test]
+fn caller_identity_goes_stale_with_the_request() {
+    // A withdrawn request must not leave a stale identity behind — the service
+    // would attribute the next answer to a caller that is gone.
+    const C: usize = 3;
+    let mut s = IpcState::new();
+    s.submit(0, C, b"add", &[], 100);
+    assert!(s.recv_pending(C));
+    assert_eq!(s.peeked_caller(C), Some(0));
+    s.expire(100);                                   // withdrawn under the callee
+    assert_eq!(s.peeked_caller(C), None);
+    assert_eq!(s.respond(C, 7), -1);
+}
+
+#[test]
 fn late_respond_does_not_eat_the_next_callers_request() {
     // The hazard withdrawal creates, and the reason requests carry an id.
     // The callee peeked A; A times out and is withdrawn; B's request is now at

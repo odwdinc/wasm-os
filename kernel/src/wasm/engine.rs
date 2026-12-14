@@ -1880,6 +1880,18 @@ fn host_ipc_respond(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Res
     Ok(())
 }
 
+/// `ipc.caller() → i32` — pool slot of the task whose request this task last
+/// peeked (`ipc.recv` / `argc` / `arg` / `func_name`), or `-1` if nothing is
+/// peeked or that request has left the queue.  E7 Sprint 3: a service can tell
+/// *who* asked, so it can keep per-caller state or answer one specific caller.
+fn host_ipc_caller(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
+    if *vsp >= STACK_DEPTH { return Err(InterpError::StackOverflow); }
+    let c = ipc::peeked_caller(unsafe { CURRENT_TASK_SLOT });
+    vstack[*vsp] = c.map(|s| s as i64).unwrap_or(-1);
+    *vsp += 1;
+    Ok(())
+}
+
 /// `ipc.status() → i32` — the last `ipc.call` status for this task (`0` ok,
 /// negative error code).  Disambiguates a legitimately-negative result.
 fn host_ipc_status(vstack: &mut [i64], vsp: &mut usize, _mem: &mut [u8]) -> Result<(), InterpError> {
@@ -2536,6 +2548,7 @@ pub fn init_host_fns() {
     register_host("ipc", "arg",       host_ipc_arg);
     register_host("ipc", "func_name", host_ipc_func_name);
     register_host("ipc", "respond",   host_ipc_respond);
+    register_host("ipc", "caller",    host_ipc_caller);
 }
 
 /// Print an i32 as decimal followed by a newline, without heap allocation.

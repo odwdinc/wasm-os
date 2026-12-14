@@ -164,3 +164,53 @@ Caller identity (7.3) — the request already records `caller_slot`, so exposing
 (`ipc.caller`) is nearly free; what is *not* free is per-caller state or
 reply-to-a-specific-caller semantics, which need the request id work this sprint
 landed.
+
+---
+
+## Sprint 3 — Caller identity (2026-12-14)
+
+**Done.** Item 7.3.  A service can now tell *who* asked.
+
+### What changed
+
+Sprint 2 left the hard part already in place — every request records
+`caller_slot`, and the peek records *which* request a task is looking at.  So
+Sprint 3 is mostly exposure:
+
+- `IpcState::peeked_caller(slot)` — the caller of the request this slot peeked,
+  found **by id** (the peeked request is no longer necessarily the head), or
+  `None` when nothing is peeked or that request has left the queue.  Returning
+  `None` on a stale peek is the point: a service can never be handed an identity
+  for a caller that is gone.
+- `ipc.caller() → i32` — the peeked request's caller pool slot, `-1` if none.
+  Registry **77 → 78** (`MAX_HOST_FUNCS = 96`).
+- `ipc_srv` now prints `IPC_SRV serving slot N` per request, so the host fn is
+  exercised by the demo rather than sitting unexercised — and a service
+  announcing whom it serves is the natural place for it.
+
+### Why E4 needs it
+
+A window server's `win.create` has to be attributed to an app: the WM receives a
+blocking request and must bind the new window to the task that asked.  There is
+no other way to learn that today — `env.task_self` answers the *caller's* own
+handle, and nothing reports "who is calling me".
+
+### Verification
+
+- **Host:** `tests/ipc.rs` 30 → **32 tests, all pass**.  New:
+  `caller_identity_names_the_peeked_request` (queued-but-unpeeked reads `None`;
+  the identity is consumed by `respond`; the next peek names the next caller)
+  and `caller_identity_goes_stale_with_the_request` (a withdrawn request leaves
+  no stale identity).
+- **Guest (MCP QEMU, KVM):** `ipc_srv` + `ipc_cli` prints `IPC_SRV serving slot 1`
+  before each of the five results — the host fn is wired and returns the right
+  pool slot.
+- **Not run:** the `qemu.rs` suite (it spawns QEMU from a shell).  Its
+  `expect_literal` calls scan forward and the `ipc dump` regex is anchored, so
+  `ipc_srv`'s new per-request line should not disturb it — reasoned, not observed.
+
+### Left for Sprint 4
+
+Module caching (7.4) — `ipc.call` re-parses the callee's module from raw bytes on
+every call.  A pure win, and the first item in this epic that is *performance*
+rather than semantics.

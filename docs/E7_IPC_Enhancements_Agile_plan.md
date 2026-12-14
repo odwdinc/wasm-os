@@ -1,7 +1,8 @@
 # Epic E7 — IPC & Mailbox Enhancements
 
-> **Status:** In progress — **Sprints 1 (request queues) and 2 (cancellation &
-> timeout withdrawal) complete 2026-12-14**; work log: [E7_IPC_work.md](E7_IPC_work.md).
+> **Status:** In progress — **Sprints 1 (request queues), 2 (cancellation &
+> timeout withdrawal) and 3 (caller identity) complete 2026-12-14**; work log:
+> [E7_IPC_work.md](E7_IPC_work.md).
 > (Derived from a deferred-work audit, 2026-12-11.)
 > **Priority:** **P3 — RPC depth.**
 > **Consolidates deferred work from:** the IPC epic's "Future work (out of scope)"
@@ -46,9 +47,9 @@ companion to E4** — a multi-app window server wants exactly these features.
 
 | # | Item | Source | What's missing | Why it was deferred |
 |---|------|--------|----------------|---------------------|
-| 7.1 | Request queues / multiple outstanding calls per callee | `IPC_Agile_plan.md:356`, `ipc_work.md:46`, `:248` | One request per callee forever; a second caller gets `-5 busy` | "With `MAX_INSTANCES = 2` the window is tiny; a request queue is a documented future sprint" |
-| 7.2 | Timeout ≠ cancellation (no withdrawal) | `ipc_work.md:42` | A timed-out request stays in the callee mailbox until served or the caller dies; a re-submit hits `-5 busy` | Deferred to "future work" |
-| 7.3 | Caller identity in the mailbox | `IPC_Agile_plan.md:357`, `ipc_work.md:248` | Mailboxes don't record who called; no per-caller state or auth-style services | "Future work" |
+| 7.1 | ~~Request queues / multiple outstanding calls per callee~~ **done, E7 Sprint 1** | `IPC_Agile_plan.md:356`, `ipc_work.md:46`, `:248` | ~~One request per callee forever; a second caller gets `-5 busy`~~ | "With `MAX_INSTANCES = 2` the window is tiny; a request queue is a documented future sprint" |
+| 7.2 | ~~Timeout ≠ cancellation (no withdrawal)~~ **done, E7 Sprint 2** | `ipc_work.md:42` | ~~A timed-out request stays in the callee mailbox until served or the caller dies~~ | Deferred to "future work" |
+| 7.3 | ~~Caller identity in the mailbox~~ **done, E7 Sprint 3** | `IPC_Agile_plan.md:357`, `ipc_work.md:248` | ~~Mailboxes don't record who called~~ (`ipc.caller`) | "Future work" |
 | 7.4 | Parsed-`Module` caching in `Instance` | `IPC_Agile_plan.md:358`, `:188` | The callee module is re-parsed from raw bytes on every `ipc.call` | "Later optimization" — consciously left undone |
 | 7.5 | IPC over the `net` stack (host↔guest tooling) | `IPC_Agile_plan.md:359` | No network-carried IPC | Deferred to an unnamed "separate epic" |
 | 7.6 | Dedicated async send/recv API | `IPC_Agile_plan.md:91` | Async is only an accident of `timeout_ms ≤ 0` + poll; no first-class async API | Async messaging was rejected as the primary model; "stays available by simply never blocking" |
