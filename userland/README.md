@@ -23,11 +23,19 @@ Both types are embedded into the FAT volume `disk.img` at build time: `tools/bui
 | `collatz/collatz.wat` | → `collatz.wasm` | Collatz sequence for a given starting value |
 | `httpd/httpd.wat` | → `httpd.wasm` | Minimal HTTP/1.0 server on `:8080`; responds with "Hello from WASM-First OS!" |
 | `asm/src/lib.rs` | → `asm.wasm` | In-OS WAT assembler: `asm foo.wat` assembles and writes `foo.wasm` |
-| `gb-wasm/gb.wasm` | → `gb-wasm/gb.wasm` | Game Boy emulator (Rust) |
-| `nes-wasm/nes.wasm` | → `nes-wasm/nes.wasm` | NES emulator (Rust) |
-| `doom/` | → `doom.wasm` | Doom (C sources under `doom-src/`, built via stub headers) |
+| `wm/` | → `wm.wasm` | Desktop window manager (Rust): menu bar, windows, cursor, alerts; `task-run wm.wasm` (GUI mode needs the task context — `run` can't spawn apps) |
+| `ipc_srv/`, `ipc_cli/` | → `ipc_srv.wasm`, `ipc_cli.wasm` | First live cross-task RPC pair (IPC epic): callee polls `ipc.recv`/`ipc.respond`, caller blocks in `ipc.call` |
+| `kbdtest/` | → `kbdtest.wasm` | Console echo probe: prints both keyboard and mouse events the WM routes to the focused task |
+| `gb-wasm/gb.wasm` | → `gb-wasm/gb.wasm` | Game Boy emulator (Rust, `rgy`); renders via the framebuffer and the gamepad API, with E3 audio through `audio.play` |
+| `nes-wasm/nes.wasm` | → `nes-wasm/nes.wasm` | NES emulator (Rust); golden frame-12 checksum, `task-run nes.wasm keyboard` for focused-keyboard mode |
+| `doom/` | → `doom.wasm` | DOOM (C sources under `doom-src/`, built via stub headers); needs `data/doom.wad` on the FAT disk — supply a shareware WAD before `tools/pack-fs.sh` |
 | `test/src/lib.rs` | → `test.wasm` | Integration-test module (interpreter/JIT assertions); `hang.wasm` is a deliberate-hang variant |
+| `test/*.wat` | → `test/*.wasm` | Regression fixtures: traps (`trap*.wat`), div edge (`div_edge.wat`), f32 (`f32.wat`), popcnt, shadow (`shadow.wat`), DE/gamepad/audio/surface probes, exit codes |
 | `arith/arith.wat` | → `arith.wasm` | Arithmetic operations demo |
+
+Each substantial app (`wm`, `nes-wasm`, `gb-wasm`, `doom`, `asm`, `ipc_srv`,
+`ipc_cli`, `kbdtest`) has its own `README.md` with run modes, layout and known
+issues.
 
 ---
 
@@ -188,7 +196,33 @@ All imports are resolved by `(module, name)` at instantiation time.
 | `"env"."fs_size"` | `(param i32 i32) → i32` | Return file size in bytes (name_ptr, name_len), or -1 if not found |
 | `"env"."fb_set_pixel"` | `(param i32 i32 i32)` | Write one pixel to the framebuffer (x, y, rgb as 0x00RRGGBB) |
 | `"env"."fb_present"` | `()` | No-op |
+| `"env"."fb_present_area"` | `(param i32 i32 i32 i32)` | Partial framebuffer presentation (x, y, w, h) |
 | `"env"."fb_blit"` | `(param i32 i32 i32)` | Blit a packed 0x00RRGGBB pixel buffer from WASM memory to the framebuffer (ptr, width, height); blits extending past linear memory are silently ignored |
+| `"env"."fb_blit_us"` | `() → i64` | Cumulative microseconds spent inside framebuffer blits (TSC-measured) |
+| `"env"."fb_blit_calls"` | `() → i64` | Number of `fb_blit` calls since boot |
+| `"env"."fb_rect"` | `(param i32 i32 i32 i32 i32)` | Clipped solid fill (x, y, w, h, rgb) — framebuffer fast path |
+| `"env"."fb_text"` | `(param i32 i32 i32 i32)` | 8×8-font text from linear memory (ptr, len, x, y, rgb) |
+| `"env"."fb_dims"` | `() → i32` | Framebuffer dimensions (packed) |
+| `"env"."fb_pixel"` | `(param i32 i32) → i32` | Read one pixel back (x, y) |
+| `"env"."mouse_state"` | `() → i32` | Packed PS/2 cursor state: bits 0–15 x, 16–31 y, 32–34 button mask |
+| `"env"."gui_acquire"` | `() → i32` | Exclusive screen ownership — while held, kernel VGA text is muted (serial unaffected); auto-released on task death |
+| `"env"."gui_release"` | `() → i32` | Release exclusive screen ownership |
+| `"env"."task_spawn"` | `(param i32 i32 i32 i32 i32) → i32` | `(name_ptr, name_len, args_ptr, argc, flags)` — spawn `<name>.wasm` from the FAT root as a new task; returns pool handle ≥ 0 or a negative error (-1 no file, -2 pool full, -3 bad ptr, -4 bad argc, -10 foreground `run` context) |
+| `"env"."task_kill"` | `(param i32) → i32` | Kill the task at pool handle; 0 on success, -1 invalid/dead |
+| `"env"."task_list"` | `(param i32 i32) → i32` | Copy up to `cap` task records `(handle, name[32], state, uptime_ms, flags)`; returns count |
+| `"env"."task_self"` | `() → i32` | The calling task's own pool handle |
+| `"env"."task_exit_code"` | `(param i32) → i32` | Exit status recorded for the task at pool handle, or -1; survives task death until slot reuse |
+| `"env"."fs_list"` | `(param i32 i32) → i32` | Copy up to `cap` directory entries `(name[32], size, is_dir, flags)` from the FAT root; returns count |
+| `"env"."console_read"` | `(param i32 i32 i32 i32) → i32` | `(handle, dst, cap, clear)` — drain a task's 4 KiB console-capture ring; rings survive task death |
+| `"env"."input_focus"` | `(param i32) → i32` | Set the keyboard-routing target pool handle (-1 = shell keeps keys) |
+| `"env"."input_push"` | `(param i32 i32 i32 i32) → i32` | `(handle, kind, a, b)` — inject an event (kind 1 = key, 2 = mouse move, 3 = mouse button, 4 = gamepad) |
+| `"env"."input_next"` | `() → i64` | Pop the next queued event for the calling task: `(kind << 32) \| (a << 16) \| b`; 0 if none |
+| `"env"."win_attach"` | `(param i32 i32 i32) → i32` | `(handle, w, h)` — claim a 640×400 surface slot and redirect the task's `fb_blit` into it; returns surface index ≥ 0 or -1 |
+| `"env"."win_blit"` | `(param i32 i32 i32 i32 i32) → i32` | `(surf, dx, dy, dw, dh)` — nearest-neighbour scale the whole surface into the framebuffer rect |
+| `"env"."win_version"` | `(param i32) → i32` | The surface's update counter; 0 when out of range |
+| `"env"."gamepad_state"` | `() → i32` | Held controller-button bitmask (canonical `stdctl` layout: A=1<<0 … RIGHT=1<<7) |
+| `"env"."gamepad_held"` | `(param i32) → i32` | 1 if the given single button bit is held, else 0; -1 when the argument is not a single button bit |
+| `"env"."gamepad_present"` | `() → i32` | The connected-button mask (0 = no controller) |
 
 ### `"net"` — TCP/IP networking
 
@@ -210,6 +244,29 @@ Non-blocking by design: `accept` returns -1 and `recv` returns -1 (or `udp_recv`
 | `"net"."udp_send"` | `(param i32 i32 i32) → i32` | Send UDP datagram (handle, ptr, len); returns bytes sent or -1 |
 | `"net"."udp_recv"` | `(param i32 i32 i32) → i32` | Receive UDP datagram (handle, ptr, cap); returns byte count, or 0 if none pending or on error (non-blocking) |
 | `"net"."udp_close"` | `(param i32) → i32` | Close UDP socket; always returns 0 |
+
+### `"audio"` — PC speaker + PCM output (E3 epic)
+
+| Import | Signature | Description |
+|---|---|---|
+| `"audio"."tone"` | `(param i32 i32) → i32` | Square-wave tone (freq_hz, ms); `ms > 0` auto-stops, `ms <= 0` runs until `tone(0)` or `mute`; returns the PIT divisor or -1 |
+| `"audio"."play"` | `(param i32 i32 i32) → i32` | Queue little-endian i16 mono samples (ptr, len, sample_rate) into the kernel PCM ring; returns samples queued or -1 |
+| `"audio"."volume"` | `(param i32) → i32` | Set output volume (0–100) |
+| `"audio"."mute"` | `() → i32` | Silence all output (tone + PCM); returns 0 |
+| `"audio"."active"` | `() → i32` | 1 if any sound is playing, else 0 |
+| `"audio"."pcm_len"` | `() → i32` | Number of PCM samples buffered in the ring |
+
+### `"ipc"` — inter-task RPC (IPC epic)
+
+| Import | Signature | Description |
+|---|---|---|
+| `"ipc"."call"` | `(param i32 i32 i32 i32 i32 i32 i32) → i64` | Blocking RPC `(callee_name_ptr, callee_name_len, func_name_ptr, func_name_len, args_ptr, argc, timeout_ms)`; returns the callee's result or a negative error code (-1 no task, -2 self, -3 timeout, -4 callee died, -5 mailbox busy, -6 bad ptr, -7 argc, -8 not exported, -9 call cycle, -10 foreground context) |
+| `"ipc"."status"` | `() → i32` | Last `ipc.call` status for this task: 0 = ok, negative = error code |
+| `"ipc"."recv"` | `() → i32` | 1 if a request is pending for this task, 0 if none (peek, non-blocking) |
+| `"ipc"."argc"` | `() → i32` | Arg count of the pending request |
+| `"ipc"."arg"` | `(param i32) → i32` | Arg `i` of the pending request |
+| `"ipc"."func_name"` | `(param i32 i32) → i32` | Copy the pending request's function name into callee memory (dst, cap); returns bytes copied, -1 if none |
+| `"ipc"."respond"` | `(param i64) → i32` | Complete the pending request with `result` and unblock the caller; 0 on success, -1 if none |
 
 ---
 

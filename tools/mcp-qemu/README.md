@@ -23,7 +23,13 @@ manual GDB sessions use `tools/run-qemu.sh gdb` instead.
 The launched QEMU is headless (`-display none`, serial, HMP monitor, and QMP on
 unix sockets under `target/x86_64-unknown-none/debug/`), uses the debug
 `kernel-bios.img`, and attaches `disk.img` (repo root) as virtio-blk when
-present.
+present.  It picks `accel=kvm` when `/dev/kvm` exists, else falls back to TCG,
+and passes **`-cpu host`** (KVM) / **`-cpu max`** (TCG) so the guest's CPUID
+matches what the CPU can actually execute — QEMU's default `qemu64` model
+under-reports SSE4.1 even under KVM, which broke the JIT's CPUID gate.
+
+Setting `MCP_QEMU_AUDIO_WAV=<file>` gives QEMU an SB16 with that WAV backend,
+so guest audio is captured for `audio_analysis` (E3 epic).
 
 The QMP channel (connected at `qemu_start`) powers the input-injection tools:
 `mouse_move`, `mouse_button`, `key_send` route through QEMU's
@@ -51,6 +57,7 @@ once the guest boots; override with `KERNEL_RELOC` or the `reloc` tool.
 | `GDB_TIMEOUT_MS` | `15000` | per-command GDB timeout |
 | `KERNEL_RELOC` | `0x8000000000` | kernel runtime base |
 | `MCP_QEMU_TRACE` | unset | set to trace GDB/monitor traffic |
+| `MCP_QEMU_AUDIO_WAV` | unset | WAV path for SB16 audio capture (`audio_analysis`) |
 
 ## Tools
 
@@ -83,3 +90,8 @@ once the guest boots; override with `KERNEL_RELOC` or the `reloc` tool.
 | `print_symbol` | Print a GDB expression / symbol value |
 | `reloc` | Show or set the kernel relocation base; setting it reloads the symtab |
 | `screenshot` | Capture the VGA framebuffer as PNG via the HMP monitor (`screendump`); works running or halted |
+| `audio_analysis` | Analyze a captured WAV (the `MCP_QEMU_AUDIO_WAV` file, or `path=`): format, peak/RMS/DC offset, per-50 ms silence map, dominant pitch via a Goertzel scan |
+| `hmp` | Run a QEMU HMP monitor command over the monitor socket — GDB-independent escape hatch (`x/16x`, `info registers`, `stop`/`cont`); halt first for a stable memory read |
+| `guest_reset` | Reboot the guest in place via QMP `system_reset`, keeping the MCP session alive |
+| `serial_grep` | Regex-filter the pending serial buffer and return matching lines (read-only) |
+| `serial_wait` | Block until a regex appears in the pending serial buffer (default 10 s timeout), returning the line with context |
