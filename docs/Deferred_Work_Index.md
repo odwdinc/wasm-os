@@ -232,8 +232,11 @@ work log repeated it at epic close:
   (`mailbox: N queued`, FIFO; `-5` now means *queue full*).
   See [E7_IPC_work.md](E7_IPC_work.md).
   (`IPC_Agile_plan.md:356`, `ipc_work.md:46`, `:248`).
-- **Timeout ≠ cancellation** — a timed-out request lingers in the callee mailbox
-  until served or the caller dies; no withdrawal (`ipc_work.md:42`).
+- ~~**Timeout ≠ cancellation** — a timed-out request lingers in the callee mailbox
+  until served or the caller dies; no withdrawal~~ — **done, E7 Sprint 2**
+  (`expire` withdraws it; requests carry an id so a late `respond` cannot eat
+  the next caller's request).  See [E7_IPC_work.md](E7_IPC_work.md).
+  (`ipc_work.md:42`).
 - **Caller identity** in the mailbox (per-caller state, auth-style services)
   (`IPC_Agile_plan.md:357`).
 - **Parsed-`Module` caching** in `Instance` — the callee module is re-parsed from

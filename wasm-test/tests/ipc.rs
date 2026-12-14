@@ -25,6 +25,15 @@ fn state_with_request(deadline: u64) -> IpcState {
     s
 }
 
+/// A real callee peeks the head before answering it (`ipc.recv` → dispatch →
+/// `ipc.respond`), and the **peek** is what records which request the answer
+/// is for (E7 Sprint 2 — `respond` answers by id, not by head position).
+/// A test that skips the peek would be exercising a path no userland takes.
+fn respond_peeked(s: &mut IpcState, callee: usize, result: i64) -> i32 {
+    assert!(s.recv_pending(callee), "no request to answer");
+    s.respond(callee, result)
+}
+
 // ── Happy path ────────────────────────────────────────────────────────────────
 
 #[test]
@@ -61,7 +70,7 @@ fn submit_round_trip() {
 #[test]
 fn negative_results_survive() {
     let mut s = state_with_request(NO_DEADLINE);
-    s.respond(CALLEE, -42);
+    respond_peeked(&mut s, CALLEE, -42);
     let (status, result) = s.take_response(CALLER);
     // status is OK (the call succeeded); the result is legitimately negative.
     assert_eq!(status, OK);
@@ -79,28 +88,60 @@ fn self_call_rejected() {
 }
 
 #[test]
-fn timed_out_request_no_longer_blocks_a_resubmit() {
-    // E7 Sprint 1: the queue absorbs the stale request instead of rejecting
-    // the retry with -5.  Withdrawing it from the callee altogether is
-    // Sprint 2 — until then it still occupies a queue slot, which `ipc dump`
-    // shows as depth.
+fn timed_out_request_is_withdrawn() {
+    // E7 Sprint 2: a timeout now *cancels*.  The request leaves the callee's
+    // queue, so a stale one occupies no slot — and (pre-Sprint-1) cannot
+    // reject a resubmit with -5 either.
     let mut s = IpcState::new();
     assert_eq!(s.submit(CALLER, CALLEE, b"add", &[1], 100), OK);
-    s.expire(100);                   // caller unblocked with timeout…
+    s.expire(100);                    // caller unblocked with timeout…
     assert!(!s.is_blocked(CALLER));
     let (st, _) = s.take_response(CALLER);
-    assert_eq!(st, ERR_TIMEOUT);    // …and the caller sees it.
-    assert!(s.recv_pending(CALLEE)); // but the request is still queued.
-    assert_eq!(s.dump(CALLEE).queued, 1);
-
-    // A retry now queues behind it rather than hitting ERR_BUSY.
-    assert_eq!(s.submit(CALLER, CALLEE, b"add", &[1], NO_DEADLINE), OK);
-    assert_eq!(s.dump(CALLEE).queued, 2);
-    assert_eq!(s.respond(CALLEE, 1), OK); // answers the stale head
-    assert!(!s.is_blocked(CALLER));       // …the retry is still waiting
-    assert_eq!(s.dump(CALLEE).queued, 1);
-    assert_eq!(s.respond(CALLEE, 2), OK);
+    assert_eq!(st, ERR_TIMEOUT);      // …and the caller sees it.
+    assert!(!s.recv_pending(CALLEE)); // the request is withdrawn.
     assert_eq!(s.dump(CALLEE).queued, 0);
+
+    // A retry is accepted straight away, with nothing behind it.
+    assert_eq!(s.submit(CALLER, CALLEE, b"add", &[1], NO_DEADLINE), OK);
+    assert_eq!(s.dump(CALLEE).queued, 1);
+    respond_peeked(&mut s, CALLEE, 2);
+    assert_eq!(s.dump(CALLEE).queued, 0);
+}
+
+#[test]
+fn withdrawal_frees_a_queue_slot() {
+    // The point of Sprint 2: four timed-out callers do not lock the service.
+    const C: usize = 7;
+    let mut s = IpcState::new();
+    for caller in 0..MAX_IPC_QUEUE {
+        assert_eq!(s.submit(caller, C, b"add", &[], 100), OK);
+    }
+    assert_eq!(s.dump(C).queued, MAX_IPC_QUEUE);
+    s.expire(100);                    // all four time out and are withdrawn
+    assert_eq!(s.dump(C).queued, 0);
+    assert_eq!(s.submit(0, C, b"add", &[], NO_DEADLINE), OK); // not -5
+}
+
+#[test]
+fn late_respond_does_not_eat_the_next_callers_request() {
+    // The hazard withdrawal creates, and the reason requests carry an id.
+    // The callee peeked A; A times out and is withdrawn; B's request is now at
+    // the head.  Popping the head would hand **B** A's result — answering by id
+    // drops the stale answer and leaves B untouched.
+    const C: usize = 3;
+    let mut s = IpcState::new();
+    s.submit(0, C, b"add", &[1], 100);        // A → C
+    assert!(s.recv_pending(C));               // …the callee peeks A
+    s.submit(1, C, b"add", &[2], NO_DEADLINE); // B queues behind A
+    s.expire(100);                            // A times out; A is withdrawn
+    assert_eq!(s.dump(C).queued, 1);          // only B is left
+    assert_eq!(s.respond(C, 7), -1);          // the stale answer finds nothing
+    assert_eq!(s.arg(C, 0), 2);               // B's request is untouched
+    assert!(s.is_blocked(1));
+    respond_peeked(&mut s, C, 8);             // …and B is answered normally
+    let (st, r) = s.take_response(1);
+    assert_eq!((st, r), (OK, 8));
+    assert!(!s.is_blocked(1));
 }
 
 // ── Request queues (E7 Sprint 1) ───────────────────────────────────────────────
@@ -146,7 +187,7 @@ fn queue_full_rejects_with_busy() {
     assert!(!s.is_blocked(MAX_IPC_QUEUE)); // the rejected caller keeps running
 
     // Answering one frees a slot for the rejected caller.
-    assert_eq!(s.respond(C, 1), OK);
+    respond_peeked(&mut s, C, 1);
     assert_eq!(s.submit(MAX_IPC_QUEUE, C, b"add", &[], NO_DEADLINE), OK);
     assert_eq!(s.dump(C).queued, MAX_IPC_QUEUE);
 }
@@ -229,7 +270,7 @@ fn respond_without_request_fails() {
 
 #[test]
 fn accessors_on_empty_mailbox_are_inert() {
-    let s = IpcState::new();
+    let mut s = IpcState::new();
     assert!(!s.recv_pending(CALLEE));
     assert_eq!(s.argc(CALLEE), 0);
     assert_eq!(s.arg(CALLEE, 0), 0);
@@ -272,10 +313,11 @@ fn no_deadline_never_expires() {
 fn late_respond_after_timeout_is_dropped() {
     let mut s = IpcState::new();
     s.submit(CALLER, CALLEE, b"add", &[], 100);
-    s.expire(100); // caller unblocked with timeout
-    // The callee finally responds — the mailbox clears, but the caller's
-    // record (already unblocked, status=TIMEOUT) must not be overwritten.
-    assert_eq!(s.respond(CALLEE, 7), OK);
+    assert!(s.recv_pending(CALLEE)); // the callee peeks the request…
+    s.expire(100);                   // …then the caller times out and it is withdrawn.
+    // The callee finally responds — nothing is left to answer, and the
+    // caller's record (already unblocked, status=TIMEOUT) is not overwritten.
+    assert_eq!(s.respond(CALLEE, 7), -1);
     assert!(!s.recv_pending(CALLEE));
     let (status, _) = s.take_response(CALLER);
     assert_eq!(status, ERR_TIMEOUT);
@@ -355,7 +397,7 @@ fn note_error_records_fast_path_failures() {
 #[test]
 fn take_response_is_idempotent_after_unblock() {
     let mut s = state_with_request(NO_DEADLINE);
-    s.respond(CALLEE, 5);
+    respond_peeked(&mut s, CALLEE, 5);
     let (st1, r1) = s.take_response(CALLER);
     let (st2, r2) = s.take_response(CALLER); // engine takes exactly once,
     assert_eq!((st1, r1), (st2, r2));        // but repeated reads are safe.
@@ -387,7 +429,7 @@ fn cycle_probe_follows_blocked_chain() {
     assert_eq!(s.blocked_on(CALLER), Some(CALLEE));
     assert!(s.would_cycle(CALLEE, CALLER));    // the reverse direction closes A→B→A
     assert!(!s.would_cycle(9, 9));             // out-of-range probe is inert
-    s.respond(CALLEE, 0);
+    respond_peeked(&mut s, CALLEE, 0);
     assert_eq!(s.blocked_on(CALLER), None);
     assert!(!s.would_cycle(CALLEE, CALLER));   // chain cleared → free again
 }
@@ -409,17 +451,17 @@ fn dump_reflects_mailbox_and_blocked_records() {
     assert!(!c.req_valid);                     // caller's own mailbox is idle
     assert!(c.blocked && c.callee_slot == CALLEE && c.deadline == 1234);
 
-    s.respond(CALLEE, 7);
+    respond_peeked(&mut s, CALLEE, 7);
     let d2 = s.dump(CALLEE);
     assert!(!d2.req_valid);                    // mailbox cleared by respond
     assert_eq!(d2.status, OK);
 
-    // Stale-request case (timeout ≠ cancellation): the request survives in
-    // the callee mailbox while the caller's record shows the timeout.
+    // Withdrawal (E7 Sprint 2): the timeout empties the callee's queue, and
+    // the caller's record shows the timeout.
     let mut s2 = state_with_request(10);
     s2.expire(20);
     let d3 = s2.dump(CALLEE);
-    assert!(d3.req_valid && !d3.blocked);
+    assert!(!d3.req_valid && d3.queued == 0);
     let c3 = s2.dump(CALLER);
     assert!(!c3.blocked && c3.status == ERR_TIMEOUT);
 }

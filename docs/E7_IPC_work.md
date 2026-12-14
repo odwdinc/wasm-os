@@ -90,3 +90,77 @@ A timed-out request still **occupies a queue slot** until served or the caller
 dies — withdrawal (7.2) is the next sprint, and the queue makes it more visible
 than before (a stale request now costs depth, not just a busy flag).  `ipc dump`
 shows it; `ipc_cli` mode 3 demonstrates it.
+
+---
+
+## Sprint 2 — Cancellation & timeout withdrawal (2026-12-14)
+
+**Done.** Item 7.2.  A timeout now *cancels*: `expire` withdraws the request
+from the callee's queue instead of leaving it to linger.
+
+### The hazard this sprint had to solve first
+
+Withdrawal is not safe on its own, and the plan's "decide and document the
+late-response behavior" is where it hides.  A callee peeks the head, dispatches,
+and *then* calls `ipc.respond` — and `respond` answered **whatever is at the
+head**.  If the caller's deadline expires while the callee is mid-dispatch (the
+preemption watchdog can suspend it there), withdrawal moves the head, and the
+callee's late `respond` would pop the **next** caller's request and hand it the
+wrong result — silently, which is the one thing this codebase refuses to do.
+
+So requests became **nameable** before they became withdrawable:
+
+- `IpcRequest` carries an `id` (monotonic from `IpcState::next_id`, never 0).
+- Each peek — `recv` / `argc` / `arg` / `func_name` — records the head's id in
+  `IpcState::peeked[task_slot]`.  Those four accessors went `&self` → `&mut self`
+  for it.
+- `respond` answers the request the caller **peeked**, by id, wherever it now
+  sits; a request that is already gone returns `-1` and touches nothing else.
+  `IpcQueue::pop` is gone — `remove_id` replaced it.
+
+**No host-fn signature changed** (`ipc.respond` is still `(param i64) → i32`),
+so no userland edit and no registry growth (still 77/96).  The peek is implicit,
+keyed on `CURRENT_TASK_SLOT` like the rest of the engine's host state.
+
+One behavioural edge worth knowing: `respond` with **no preceding peek** now
+returns `-1` where it used to answer the head.  No userland does that (`ipc_srv`
+peeks via `ipc.recv` in its serve loop), and failing loud is the point.
+
+### What changed
+
+- `expire(now)` — two passes (Rust won't lend `&mut blocked` and `&mut mailboxes`
+  across one loop): unblock the expired callers, collect `(caller, callee)`, then
+  withdraw each request.
+- `cancel_waiters` also clears the dead slot's `peeked`.
+- `ipc_cli` mode 3: `$demo_queue` → `$demo_retry`, labels
+  `IPC_CLI queued =` / `QUEUE OK` → `IPC_CLI retry =` / `RETRY OK`.  Sprint 1's
+  version documented "the stale request stays queued"; it is withdrawn now, so
+  the demo shows the mailbox *empty* during the client's sleep and the resubmit
+  accepted rather than `-5`.
+- `qemu_test_ipc` phase 5 re-asserted: the dump during the sleep must read
+  `mailbox: idle`, and the retry must be accepted.
+
+### Verification
+
+- **Host:** `tests/ipc.rs` 28 → **30 tests, all pass**.  New:
+  `timed_out_request_is_withdrawn`, `withdrawal_frees_a_queue_slot` (four
+  timed-out callers do not lock the service), and
+  `late_respond_does_not_eat_the_next_callers_request` — the hazard above, as a
+  regression.  Existing tests that responded without peeking were updated to a
+  `respond_peeked` helper, because skipping the peek is a path no userland takes.
+- **Guest (MCP QEMU, KVM):** happy path unchanged; mode 3 prints
+  `retry = -3` / `RETRY OK`; during call #2 the mailbox reads **depth 1**, not 2
+  — a stale request cannot be swept while its caller lives, so that single
+  reading is the withdrawal proof.
+- **Not verified:** the `mailbox: idle` assertion in phase 5.  The window is the
+  client's 2 s sleep and an agent-driven serial round trip is slower than that,
+  so the rig could not land inside it; the *logic* is host-tested and the
+  depth-1 reading corroborates it, but that one assertion is unexercised.  The
+  `qemu.rs` suite itself still was not run (it spawns QEMU from a shell).
+
+### Left for Sprint 3
+
+Caller identity (7.3) — the request already records `caller_slot`, so exposing it
+(`ipc.caller`) is nearly free; what is *not* free is per-caller state or
+reply-to-a-specific-caller semantics, which need the request id work this sprint
+landed.

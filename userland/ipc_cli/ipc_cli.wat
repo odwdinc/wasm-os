@@ -8,12 +8,11 @@
   ;;   task-run ipc_cli 1    → error paths: unknown callee (-1), self-call
   ;;                           (-2), argc overflow (-7), bad pointer (-6)
   ;;   task-run ipc_cli 2    → timeout demo (-3): needs `ipc_srv 2` (hang mode)
-  ;;   task-run ipc_cli 3    → queue demo: timeout, then resubmit while this
-  ;;                           task is still alive.  Pre-E7-Sprint-1 the
-  ;;                           resubmit was rejected -5 busy (its own stale
-  ;;                           request still held the callee mailbox); the
-  ;;                           mailbox is now a queue, so it is accepted and
-  ;;                           waits behind the stale one.  Needs `ipc_srv 2`.
+  ;;   task-run ipc_cli 3    → cancellation demo: timeout, then resubmit.  The
+  ;;                           timed-out request is **withdrawn** from the
+  ;;                           callee's queue (E7 Sprint 2), so the resubmit is
+  ;;                           accepted instead of rejected -5 busy.
+  ;;                           Needs `ipc_srv 2`.
   ;;
   ;; Plan: docs/IPC_Agile_plan.md
 
@@ -54,8 +53,8 @@
   (data (i32.const 480) "IPC_CLI timeout = \00")
   (data (i32.const 512) "IPC_CLI status = \00")
   (data (i32.const 544) "IPC_CLI TIMEOUT OK\00")
-  (data (i32.const 576) "IPC_CLI queued = \00")
-  (data (i32.const 608) "IPC_CLI QUEUE OK\00")
+  (data (i32.const 576) "IPC_CLI retry = \00")
+  (data (i32.const 608) "IPC_CLI RETRY OK\00")
 
   ;; ── Output helpers ─────────────────────────────────────────────────────────
 
@@ -133,14 +132,12 @@
       (i64.extend_i32_s (call $ipc_status)))
     (call $puts (i32.const 544)))
 
-  ;; Queue path: needs `ipc_srv 2` (hang mode).  Call #1 times out (-3); the
-  ;; request STAYS in the callee's queue (withdrawal is E7 Sprint 2).  The
-  ;; 2 s sleep keeps this task alive — the window where `ipc dump` shows the
-  ;; stale request at depth 1 — then the resubmit is **accepted** and queues
-  ;; behind it (depth 2) instead of being rejected -5.  It times out too,
-  ;; because the server never answers.  (A caller that *exits* has its request
-  ;; swept by engine::destroy → cancel_waiters.)
-  (func $demo_queue
+  ;; Cancellation path: needs `ipc_srv 2` (hang mode).  Call #1 times out (-3)
+  ;; and — since E7 Sprint 2 — its request is **withdrawn** from the callee's
+  ;; queue, so `ipc dump` during the 2 s sleep shows the mailbox *idle* rather
+  ;; than a stale request.  The resubmit is then accepted (pre-queue it was
+  ;; rejected -5 busy) and times out along with the server.
+  (func $demo_retry
     (call $report (i32.const 480)
       (call $call_fn (i32.const 16) (i32.const 2) (i32.const 3) (i32.const 4) (i32.const 5000)))
     (call $sleep_ms (i32.const 2000))
@@ -162,7 +159,7 @@
         (return)))
     (if (i32.eq (local.get $mode) (i32.const 3))
       (then
-        (call $demo_queue)
+        (call $demo_retry)
         (return)))
     (call $demo_happy))
 )

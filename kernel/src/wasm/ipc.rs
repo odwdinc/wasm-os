@@ -95,6 +95,15 @@ pub const NO_DEADLINE: u64 = u64::MAX;
 /// nothing ever read them back off the request).
 #[derive(Clone, Copy)]
 pub struct IpcRequest {
+    /// Unique id (from [`IpcState::next_id`], never reused within a boot).
+    ///
+    /// E7 Sprint 2: a request must be *nameable*, because withdrawal (a
+    /// timed-out caller's request leaving the queue) can move the head
+    /// underneath a callee that has already peeked it.  Without an id, that
+    /// callee's `respond` would pop the **next** caller's request and deliver
+    /// the wrong result — silently.  [`IpcState::respond`] answers the request
+    /// the callee last *peeked*, by id, wherever it now sits.
+    pub id:  u64,
     /// Pool slot of the blocked caller.
     pub caller_slot: usize,
     /// Requested export name (truncated to [`MAX_IPC_NAME`]).
@@ -109,6 +118,7 @@ impl IpcRequest {
     /// An empty request (queue filler; never read while `len` is 0).
     const fn blank() -> Self {
         IpcRequest {
+            id:          0,
             caller_slot: usize::MAX,
             func_name:   [0u8; MAX_IPC_NAME],
             func_len:    0,
@@ -145,12 +155,22 @@ impl IpcQueue {
         if self.len == 0 { None } else { Some(&self.reqs[0]) }
     }
 
-    /// Drop the head — the callee has answered it, so the next request (if
-    /// any) is now the one to serve.
-    fn pop(&mut self) {
-        if self.len == 0 { return; }
-        for i in 0..self.len - 1 { self.reqs[i] = self.reqs[i + 1]; }
-        self.len -= 1;
+    /// Remove one request by id, returning it; `None` if it is not queued
+    /// (already withdrawn or answered).  Used by [`IpcState::respond`], which
+    /// must answer *the request the callee peeked* rather than whatever
+    /// happens to be at the head now.
+    fn remove_id(&mut self, id: u64) -> Option<IpcRequest> {
+        let mut i = 0;
+        while i < self.len {
+            if self.reqs[i].id == id {
+                let req = self.reqs[i];
+                for j in i..self.len - 1 { self.reqs[j] = self.reqs[j + 1]; }
+                self.len -= 1;
+                return Some(req);
+            }
+            i += 1;
+        }
+        None
     }
 
     /// Drop every request whose caller is `slot` (that caller died); returns
@@ -207,6 +227,13 @@ impl IpcBlocked {
 pub struct IpcState {
     mailboxes: [IpcQueue; IPC_SLOTS],
     blocked:   [IpcBlocked;  IPC_SLOTS],
+    /// Id handed to the next submitted request (E7 Sprint 2).  Starts at 1 so
+    /// `0` can mean "no request" in [`IpcState::peeked`].
+    next_id:   u64,
+    /// Per slot: the id of the request that slot's task most recently **peeked**
+    /// (`recv` / `argc` / `arg` / `func_name`).  `0` = never peeked.  This is
+    /// what makes [`IpcState::respond`] precise — see [`IpcRequest::id`].
+    peeked:    [u64; IPC_SLOTS],
 }
 
 impl IpcState {
@@ -215,6 +242,8 @@ impl IpcState {
         IpcState {
             mailboxes: [IpcQueue::blank(); IPC_SLOTS],
             blocked:   [IpcBlocked::blank();  IPC_SLOTS],
+            next_id:   1,
+            peeked:    [0u64; IPC_SLOTS],
         }
     }
 
@@ -260,7 +289,10 @@ impl IpcState {
         let mut mbox_args = [0i32; MAX_IPC_ARGS];
         mbox_args[..args.len()].copy_from_slice(args);
 
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1); // never hand out 0
         let pushed = self.mailboxes[callee].push(IpcRequest {
+            id,
             caller_slot: caller,
             func_name:   name,
             func_len:    len,
@@ -346,20 +378,32 @@ impl IpcState {
 
     // ── Callee side ───────────────────────────────────────────────────────────
 
+    /// Id of the head request, recorded as this slot's **peek** so
+    /// [`IpcState::respond`] answers that one and no other.  `0` = idle mailbox
+    /// (nothing to look at; the previous peek stays recorded).
+    fn peek_head(&mut self, slot: usize) -> u64 {
+        if slot >= IPC_SLOTS { return 0; }
+        let id = match self.mailboxes[slot].head() { Some(r) => r.id, None => 0 };
+        if id != 0 { self.peeked[slot] = id; }
+        id
+    }
+
     /// `true` if a request is pending for this slot (`ipc.recv`).  Peek; the
     /// head request survives until [`IpcState::respond`] or the callee dies.
-    pub fn recv_pending(&self, slot: usize) -> bool {
-        slot < IPC_SLOTS && self.mailboxes[slot].head().is_some()
+    pub fn recv_pending(&mut self, slot: usize) -> bool {
+        self.peek_head(slot) != 0
     }
 
     /// Arg count of the head request (`0` if none) — `ipc.argc`.
-    pub fn argc(&self, slot: usize) -> usize {
+    pub fn argc(&mut self, slot: usize) -> usize {
+        self.peek_head(slot);
         if slot >= IPC_SLOTS { return 0; }
         match self.mailboxes[slot].head() { Some(r) => r.argc, None => 0 }
     }
 
     /// Arg `i` of the head request; `0` if out of range — `ipc.arg`.
-    pub fn arg(&self, slot: usize, i: usize) -> i32 {
+    pub fn arg(&mut self, slot: usize, i: usize) -> i32 {
+        self.peek_head(slot);
         if slot >= IPC_SLOTS { return 0; }
         match self.mailboxes[slot].head() {
             Some(r) if i < r.argc => r.args[i],
@@ -372,7 +416,8 @@ impl IpcState {
     /// `ipc.func_name` host fn.  Identity for dispatch is the *name*, not a
     /// numeric export index, so it can't break when the callee's module
     /// layout changes.
-    pub fn copy_func_name(&self, slot: usize, dst: &mut [u8]) -> i32 {
+    pub fn copy_func_name(&mut self, slot: usize, dst: &mut [u8]) -> i32 {
+        self.peek_head(slot);
         if slot >= IPC_SLOTS { return -1; }
         let Some(mb) = self.mailboxes[slot].head() else { return -1; };
         let n = mb.func_len.min(dst.len());
@@ -380,18 +425,25 @@ impl IpcState {
         n as i32
     }
 
-    /// Answer the **head** request in this slot's queue with `result`, unblock
-    /// its caller and pop it — the next queued request (if any) becomes the one
-    /// to serve.  Returns `0` on success, `-1` if the queue is empty.
+    /// Answer the request this slot's task last **peeked** with `result`,
+    /// unblock its caller and remove it from the queue.  Returns `0` on
+    /// success, `-1` if nothing was peeked or that request is already gone.
+    ///
+    /// Answering *by id* rather than "whatever is at the head" is what makes
+    /// withdrawal (E7 Sprint 2) safe: a request withdrawn under a callee that
+    /// has already peeked it moves the head, and a head-pop here would hand
+    /// the **next** caller this caller's result.
     ///
     /// A response that arrives *after* the caller was unblocked (timeout) or
-    /// killed is dropped: the request is popped, but the caller's blocked
-    /// record is only touched while it is actually blocked on this callee.
+    /// killed is dropped: the request is gone from the queue, and the caller's
+    /// blocked record is only touched while it is actually blocked here.
     pub fn respond(&mut self, slot: usize, result: i64) -> i32 {
         if slot >= IPC_SLOTS { return -1; }
-        let q = &mut self.mailboxes[slot];
-        let Some(caller) = q.head().map(|r| r.caller_slot) else { return -1; };
-        q.pop();
+        let id = self.peeked[slot];
+        if id == 0 { return -1; } // never peeked — nothing to answer
+        let Some(req) = self.mailboxes[slot].remove_id(id) else { return -1; };
+        self.peeked[slot] = 0;
+        let caller = req.caller_slot;
         if caller < IPC_SLOTS {
             let b = &mut self.blocked[caller];
             if b.blocked && b.callee_slot == slot {
@@ -405,14 +457,37 @@ impl IpcState {
 
     // ── Scheduler / lifecycle ─────────────────────────────────────────────────
 
-    /// Unblock every caller whose deadline has passed (`now >= deadline`).
-    /// Called from the scheduler loop with the current PIT tick.
+    /// Unblock every caller whose deadline has passed (`now >= deadline`) and
+    /// **withdraw** its request from the callee's queue (E7 Sprint 2).  Called
+    /// from the scheduler loop with the current PIT tick.
+    ///
+    /// Withdrawal is what stops a timed-out caller from poisoning the service:
+    /// before it, the request lingered until the callee served it or the caller
+    /// died, occupying a [`MAX_IPC_QUEUE`] slot the whole time.  A callee that
+    /// had already peeked the request finds it gone and its `respond` returns
+    /// `-1` — it cannot eat the next caller's request, because
+    /// [`IpcState::respond`] answers by id.
     pub fn expire(&mut self, now: u64) {
-        for b in self.blocked.iter_mut() {
+        // Two passes: the withdrawal below needs `&mut mailboxes` while the
+        // deadline loop holds `&mut blocked`, and Rust won't lend both fields
+        // of one `&mut self` across a single loop.
+        let mut expired = [(usize::MAX, usize::MAX); IPC_SLOTS];
+        let mut n = 0;
+        for (caller, b) in self.blocked.iter_mut().enumerate() {
             if b.blocked && b.deadline != NO_DEADLINE && now >= b.deadline {
                 b.blocked = false;
                 b.status  = ERR_TIMEOUT;
                 b.result  = 0;
+                if n < IPC_SLOTS {
+                    expired[n] = (caller, b.callee_slot);
+                    n += 1;
+                }
+            }
+        }
+        for i in 0..n {
+            let (caller, callee) = expired[i];
+            if callee < IPC_SLOTS {
+                self.mailboxes[callee].remove_caller(caller);
             }
         }
     }
@@ -440,6 +515,7 @@ impl IpcState {
         if dead < IPC_SLOTS {
             self.blocked[dead]   = IpcBlocked::blank();
             self.mailboxes[dead] = IpcQueue::blank();
+            self.peeked[dead]    = 0;
         }
     }
 

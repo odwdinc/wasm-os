@@ -651,28 +651,28 @@ fn qemu_test_ipc() -> Result<(), Error> {
     harness.expect_literal("IPC_CLI status = -4")?;
     harness.expect_literal("IPC_CLI TIMEOUT OK")?;
 
-    // ── 5. Request queue (E7 Sprint 1): a resubmit queues, it is not -5 ───────
+    // ── 5. Cancellation (E7 Sprint 2): a timeout withdraws the request ────────
     // (srv3 died in phase 4; the queue is empty again.)
     harness.send_line("ipc_srv 2")?;
     let srv4 = num(&cap_str(&harness.expect_capture(spawn_srv)?, 1));
-    harness.send_line("ipc_cli 3")?;                       // timeout-then-resubmit mode
+    harness.send_line("ipc_cli 3")?;                       // timeout-then-retry mode
     let cli4 = num(&cap_str(&harness.expect_capture(spawn_cli)?, 1));
     harness.expect_literal("IPC_CLI timeout = -3")?;      // call #1: deadline expired
 
-    // While the client sleeps (its 2 s window), the stale request still sits
-    // in srv4's queue — the caller is alive, so its destroy hasn't swept it
-    // (withdrawing a timed-out request is E7 Sprint 2).
+    // While the client sleeps (its 2 s window), srv4's queue must be **empty**:
+    // the timed-out request was withdrawn, not left to occupy a slot.  Before
+    // E7 Sprint 2 it sat here until served or the caller died.
     harness.send_line("ipc dump")?;
     let dump = cap_str(&harness.expect_capture(dump_re)?, 1);
     assert!(dump.contains(&format!("slot {} (ipc_srv.wasm):", srv4)), "dump:\n{}", dump);
-    assert!(dump.contains(&format!("mailbox: 1 queued, head from slot {} - func \"add\", argc 2 3 4", cli4)), "dump:\n{}", dump);
+    assert!(dump.contains("mailbox: idle"), "expected the withdrawn request gone:\n{}", dump);
+    assert!(!dump.contains(&format!("head from slot {}", cli4)), "stale request survived:\n{}", dump);
 
-    // Call #2, client still alive: **accepted** — it queues behind the stale
-    // request instead of being rejected -5 — and times out along with it,
-    // because the hang server never answers.
-    harness.expect_literal("IPC_CLI queued = -3")?;
+    // Call #2, client still alive: **accepted** — not rejected -5 — and it
+    // times out along with the server, which never answers.
+    harness.expect_literal("IPC_CLI retry = -3")?;
     harness.expect_literal("IPC_CLI status = -3")?;
-    harness.expect_literal("IPC_CLI QUEUE OK")?;
+    harness.expect_literal("IPC_CLI RETRY OK")?;
 
     // ── 6. Two callers, one callee (E7 Sprint 1's headline) ───────────────────
     // Both block on the hang server at once, so the mailbox reads depth 2.

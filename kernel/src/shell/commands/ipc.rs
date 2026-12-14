@@ -30,9 +30,9 @@ pub fn run(argv: &[&str]) {
         let d = ipc::dump(slot);
 
         // Callee side: one mailbox queue per slot (keyed by callee), head
-        // first.  A request survives a caller timeout until E7 Sprint 2 adds
-        // withdrawal — `ipc dump` is where you see the stale one, and the
-        // depth is how you tell a busy service from a poisoned one.
+        // first.  A timed-out request is withdrawn (E7 Sprint 2), so a non-zero
+        // depth means genuinely outstanding work — not stale leftovers from a
+        // caller that gave up.
         if d.req_valid {
             let argc = d.argc.min(ipc::MAX_IPC_ARGS);
             let fname = core::str::from_utf8(&d.func_name[..d.func_len.min(ipc::MAX_IPC_NAME)])
