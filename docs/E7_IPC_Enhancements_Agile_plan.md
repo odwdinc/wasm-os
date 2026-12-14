@@ -54,7 +54,7 @@ companion to E4** — a multi-app window server wants exactly these features.
 | 7.4 | ~~Parsed-`Module` caching in `Instance`~~ **dropped, E7 Sprint 4** | `IPC_Agile_plan.md:358`, `:188` | ~~The callee module is re-parsed from raw bytes on every `ipc.call`~~ **Measured: ~1 µs, zero allocation — see § Sprint 4 below. Not worth caching.** | "Later optimization" — consciously left undone; **measurement says leave it undone** |
 | 7.5 | IPC over the `net` stack (host↔guest tooling) | `IPC_Agile_plan.md:359` | No network-carried IPC | Deferred to an unnamed "separate epic" |
 | 7.6 | Dedicated async send/recv API | `IPC_Agile_plan.md:91` | Async is only an accident of `timeout_ms ≤ 0` + poll; no first-class async API | Async messaging was rejected as the primary model; "stays available by simply never blocking" |
-| 7.7 | Cycle detection (`-9`) E2E-unexercised | `ipc_work.md:225` | The A→B→A cycle guard has never been exercised end-to-end — unit tests only | "Not reachable E2E with the current userland (only `ipc_cli` calls, and its callee name is fixed)" |
+| 7.7 | ~~Cycle detection (`-9`) E2E-unexercised~~ **done, E7 Sprint 5** | `ipc_work.md:225` | ~~The A→B→A cycle guard has never been exercised end-to-end — unit tests only~~ Now asserted E2E by `qemu_test_ipc` via `userland/ipc_cycle` + `ipc_cli 4` | "Not reachable E2E with the current userland (only `ipc_cli` calls, and its callee name is fixed)" — reachable once a fixture calls *back* |
 | 7.8 | Hard limits not configurable | `IPC_Agile_plan.md:144` | `MAX_IPC_ARGS = 8`, `MAX_IPC_NAME = 32` are fixed; not extensible without kernel edits | Fixed-size design |
 | 7.9 | Foreground `run` modules excluded from IPC | `IPC_Agile_plan.md:201` | `run`-launched modules can never be IPC callees or callers (error `-10`) | Only registered tasks can block safely; a foreground `ipc.call` would freeze the shell |
 
@@ -108,8 +108,13 @@ constraint, not the slot count.
   response) so apps don't have to abuse `timeout_ms ≤ 0` (item 7.6).
 - Make `MAX_IPC_ARGS` / `MAX_IPC_NAME` configurable or raise them with a clear
   error (item 7.8).
-- Exercise the **cycle guard E2E** with a userland that can construct A→B→A
-  (item 7.7) — e.g. a three-app demo.
+- ~~Exercise the **cycle guard E2E** with a userland that can construct A→B→A
+  (item 7.7) — e.g. a three-app demo.~~ **Done.** `userland/ipc_cycle` plus a new
+  `ipc_cli 4` mode construct the shape with two apps, not three: the callee polls
+  for the caller's request and then calls *back* into it. Asserted by
+  `qemu_test_ipc`. The plan's "callee name is fixed" obstacle dissolved — a fixed
+  name is exactly what makes the callback possible. See
+  [E7_IPC_work.md](E7_IPC_work.md) § Sprint 5.
 
 ### Sprint 6 — IPC over net (optional, larger)
 - Scope carrying IPC over the `net` stack for host↔guest tooling (item 7.5). This

@@ -13,6 +13,9 @@
   ;;                           callee's queue (E7 Sprint 2), so the resubmit is
   ;;                           accepted instead of rejected -5 busy.
   ;;                           Needs `ipc_srv 2`.
+  ;;   task-run ipc_cli 4    → cycle guard (-9): calls `ipc_cycle.wasm`, which
+  ;;                           calls back into *this* task while it is blocked.
+  ;;                           Needs `ipc_cycle`.  See E7 item 7.7.
   ;;
   ;; Plan: docs/IPC_Agile_plan.md
 
@@ -55,6 +58,11 @@
   (data (i32.const 544) "IPC_CLI TIMEOUT OK\00")
   (data (i32.const 576) "IPC_CLI retry = \00")
   (data (i32.const 608) "IPC_CLI RETRY OK\00")
+  ;; Mode 4 (cycle guard, E7 item 7.7) — kept clear of the mode 2/3 labels above.
+  (data (i32.const 704) "ipc_cycle.wasm")
+  (data (i32.const 736) "ping")
+  (data (i32.const 768) "IPC_CLI cycle = \00")
+  (data (i32.const 800) "IPC_CLI CYCLE OK\00")
 
   ;; ── Output helpers ─────────────────────────────────────────────────────────
 
@@ -147,6 +155,39 @@
       (i64.extend_i32_s (call $ipc_status)))
     (call $puts (i32.const 608)))
 
+  ;; Cycle-guard path (E7 item 7.7): call `ipc_cycle.wasm`, which calls **us**
+  ;; back while this task is blocked waiting on it.  The kernel rejects that at
+  ;; block time with -9 rather than deadlocking both sides, and `ipc_cycle` then
+  ;; responds so this task unblocks and both exit cleanly.  Needs `ipc_cycle`.
+  ;; The deadline is generous because the guard fires synchronously — it exists
+  ;; only so a regression hangs nothing forever.
+  (func $demo_cycle
+    (local $r i64)
+    (local $tries i32)
+    ;; `ipc_cycle` may not be running yet: the two halves of this demo are
+    ;; started by separate shell commands, so neither their order nor the gap
+    ;; between them is ours to control (an earlier version raced and lost — the
+    ;; callee's poll window expired before the caller even started).  Retry
+    ;; while the kernel says "no such task" (-1); ~60 × 500 ms = 30 s of grace.
+    ;; Any *other* status means the callee exists, so stop and report it.
+    (block $done
+      (loop $retry
+        (local.set $r
+          (call $ipc_call
+            (i32.const 704) (i32.const 14)    ;; callee: "ipc_cycle.wasm"
+            (i32.const 736) (i32.const 4)     ;; function: "ping"
+            (i32.const 32)  (i32.const 0)     ;; no arguments
+            (i32.const 5000)))
+        (if (i32.ne (call $ipc_status) (i32.const -1))
+          (then (br $done)))
+        (local.set $tries (i32.add (local.get $tries) (i32.const 1)))
+        (if (i32.gt_s (local.get $tries) (i32.const 60))
+          (then (br $done)))
+        (call $sleep_ms (i32.const 500))
+        (br $retry)))
+    (call $report (i32.const 768) (local.get $r))
+    (call $puts (i32.const 800)))
+
   ;; ── Entry ──────────────────────────────────────────────────────────────────
   (func (export "main") (param $mode i32)
     (if (i32.eq (local.get $mode) (i32.const 1))
@@ -160,6 +201,10 @@
     (if (i32.eq (local.get $mode) (i32.const 3))
       (then
         (call $demo_retry)
+        (return)))
+    (if (i32.eq (local.get $mode) (i32.const 4))
+      (then
+        (call $demo_cycle)
         (return)))
     (call $demo_happy))
 )

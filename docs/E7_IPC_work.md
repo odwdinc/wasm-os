@@ -265,13 +265,76 @@ E4's *"reuse the IPC mailbox for control **and events**"* was the other
 ([E4_Window_server_protocol.md](E4_Window_server_protocol.md) §0).  Worth
 measuring before building for the rest of the deferred items.
 
+---
+
+## Sprint 5 — the cycle guard, exercised end-to-end (item 7.7)
+
+The A→B→A deadlock guard had host-side unit tests (`IpcState::would_cycle`) and
+no end-to-end exercise. It is a guard against a *permanent* hang — two tasks
+each blocked on the other, and with no deadline neither can time out — so it is
+worth more than most coverage gaps.
+
+### What was built
+
+Two pieces, no kernel change:
+
+- **`userland/ipc_cycle/ipc_cycle.wat`** — the callee that calls back. It polls
+  for a request, and while the caller is still blocked on it, issues an
+  `ipc.call` *back into the caller*. Then it responds, so the caller unwinds.
+- **`ipc_cli` mode 4** — the blocked caller. Calls `ipc_cycle.wasm`'s `ping` and
+  blocks.
+
+`qemu_test_ipc` asserts `IPC_CYCLE callback = -9` → `IPC_CYCLE PASS` →
+`IPC_CLI cycle = 0` → both tasks gone without a kill. The last part is the
+"no deadlock" half: they unwind on their own.
+
+### The obstacle dissolved
+
+The plan said the shape was unreachable because "`ipc_cli` calls, and its callee
+name is fixed." A **fixed name is exactly what makes the callback possible** —
+the callee calls `"ipc_cli.wasm"` by name with no coordination. Two apps, not
+the three the plan suggested.
+
+### Two things worth recording
+
+**The `-8` check runs before the guard.** `host_ipc_call` validates the callee's
+export *before* calling `ipc::submit`, where the cycle guard lives
+(`kernel/src/wasm/engine.rs`). So a callback to a name the callee does not
+export fails `-8` and never reaches `-9` — the test would have silently asserted
+the wrong thing while looking like it passed. The fixture therefore calls
+`ipc_cli`'s `main`, its one real export; nothing is ever dispatched, since the
+call is rejected at submit.
+
+**A WAT control-flow bug cost three debug cycles.** The fixture's poll loop did
+`(br $got_request)` out of an inner block with the NO_REQUEST print immediately
+after it — but a `br` to that block *lands on the following instruction*, so the
+success path fell straight into the failure branch and every run printed
+NO_REQUEST. Two symptoms pointed away from it: the run looked like a timing
+race, and the caller reported `-4` (callee died) because the fixture exited
+instantly. Restructured to one block plus a tested flag, which cannot be got
+wrong. Lesson: in WAT, prefer `block` + flag over nested `br` when the branches
+converge.
+
+Also worth noting the fixture now distinguishes **NO_REQUEST** from **FAIL** —
+the original single FAIL label made "the caller never started" indistinguishable
+from "the guard returned the wrong code", which is precisely the confusion the
+first two runs produced.
+
+### Verification (MCP QEMU, KVM)
+
+`IPC_CYCLE callback = -9`, `IPC_CYCLE PASS`, `IPC_CLI cycle = 0`, `IPC_CLI CYCLE
+OK`, and `tasks` → `(no tasks)` unprompted. Regression-checked the modes I
+touched: `ipc_cli` happy path (add 7, sub 5, mul 42, fib(10) 55, fib(20) 6765)
+and the error matrix (`-1 -2 -7 -6`, `ERRORS OK`) both unchanged. Host suite
+118/118.
+
+---
+
 ### What is left in this epic
 
 - **7.5** IPC over the `net` stack (optional, larger — decide if it belongs here).
 - **7.6** First-class async send/recv (optional).
-- **7.7** Cycle guard E2E-unexercised — unit-tested only; needs a three-app
-  userland that can build A→B→A.
 - **7.8** `MAX_IPC_ARGS` / `MAX_IPC_NAME` not configurable.
 - **7.9** Foreground `run` modules excluded from IPC — by design.
 
-Sprints 1–3 are the ones E4 needed, and they are done.
+Sprints 1–3 are the ones E4 needed, and they are done. Sprint 5 closed 7.7.

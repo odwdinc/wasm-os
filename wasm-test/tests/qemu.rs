@@ -566,11 +566,14 @@ fn qemu_test_mouse_inject() -> Result<(), Error> {
 //   3. timeout (-3) — hang-mode server, the 5 s deadline expires; while the
 //      client is blocked, `ipc dump` shows the live mailbox + blocked record
 //   4. callee death (-4) — `task-kill` mid-call unblocks the client
-//   5. mailbox busy (-5) — a timeout leaves the request stale (timeout ≠
-//      cancellation): the client resubmits to the same hang-mode callee
-//      while still alive and is rejected.  (Two clients racing one server
-//      can't exist with the 2-slot pool, and a timed-out caller that exits
-//      has its request swept by destroy — only a live resubmitter shows -5.)
+//   5. cancellation (E7 Sprint 2) — a timeout **withdraws** the request, so
+//      `ipc dump` during the sleep shows the mailbox *idle* rather than a stale
+//      head, and a live resubmit is accepted instead of rejected -5 busy.  (The
+//      resubmit then times out again, -3, along with the hang-mode server.)
+//   6. cycle guard (-9) — `ipc_cli 4` blocks calling `ipc_cycle.wasm`, which
+//      calls back into it while it is blocked; the kernel rejects the callback
+//      at block time instead of deadlocking both sides.  E7 item 7.7 — this
+//      previously had host-side unit tests only.
 
 #[test]
 #[serial]
@@ -704,6 +707,23 @@ fn qemu_test_ipc() -> Result<(), Error> {
     harness.expect_literal("IPC_CLI timeout = -4")?;
     harness.expect_literal("IPC_CLI TIMEOUT OK")?;
     harness.expect_literal("IPC_CLI TIMEOUT OK")?;
+
+    // ── Cycle guard (-9): the A→B→A deadlock guard, end to end (E7 item 7.7) ──
+    // This had only host-side unit tests (`IpcState::would_cycle`).  `ipc_cli 4`
+    // blocks calling `ipc_cycle.wasm`, which calls back into it while it is
+    // blocked — a shape that would deadlock both sides if the kernel did not
+    // reject it at block time.  `ipc_cli` retries until the callee exists, so
+    // the two may be started in either order; both tasks then unwind on their
+    // own (the callback is rejected, the callee responds, nobody blocks forever).
+    harness.send_line("ipc_cli 4")?;
+    harness.send_line("task-run ipc_cycle.wasm")?;
+    harness.expect_literal("IPC_CYCLE callback = -9")?;
+    harness.expect_literal("IPC_CYCLE PASS")?;
+    harness.expect_literal("IPC_CLI cycle = 0")?;
+    harness.expect_literal("IPC_CLI CYCLE OK")?;
+    // Both exited unprompted — that is the "no deadlock" half of the assertion.
+    harness.send_line("tasks")?;
+    harness.expect_literal("(no tasks)")?;
 
     // ── Cleanup ───────────────────────────────────────────────────────────────
     harness.send_line("tasks")?;
