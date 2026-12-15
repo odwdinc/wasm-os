@@ -50,7 +50,7 @@ storage (`interp.rs`, `frames: Box<[Frame]>`).
 ### Host Function Registry
 
 ```
-MAX_HOST_FUNCS = 48
+MAX_HOST_FUNCS = 96   (87 registered: 54 env + 14 net + 8 ipc + 6 audio + 5 sys)
 ```
 
 At boot, `init_host_fns()` registers the kernel's built-in host
@@ -78,7 +78,7 @@ code executes.
 | `"jit_ci_no_jit_count"` | `() → i64` | `call_indirect` dispatches whose callee was not JIT-compiled |
 | `"jit_miss_count"` | `() → i64` | Interpreter entries for functions expected to be JIT-compiled since the last spawn (target: 0) |
 | `"func_call_count"` | `() → i64` | Total WASM `call` dispatches handled by the interpreter (JIT→JIT calls are not counted) |
-| `"exit"` | `(param i32)` | Terminate the module cleanly (the exit code is discarded) |
+| `"exit"` | `(param i32)` | Terminate the module cleanly (code recorded per pool slot; read via `task_exit_code`) |
 | `"read_char"` | `() → i32` | Non-blocking: returns the raw PS/2 scancode of a pressed key, or 0 if no key is pending |
 | `"read_line"` | `(param i32 i32) → i32` | Blocking line read (Enter-terminated) into memory (ptr, cap); echoes input, supports backspace; returns bytes written, or -1 if the buffer is out of bounds |
 | `"fs_read"` | `(param i32 i32 i32 i32) → i32` | Read file into memory (name_ptr, name_len, buf_ptr, buf_cap); returns byte count, or -1 if not found / buffer too small / out of bounds |
@@ -87,9 +87,48 @@ code executes.
 | `"args_get"` | `(param i32 i32) → i32` | Copy the module's argument string into memory (ptr, cap); each argument is NUL-terminated and the string ends with a second NUL.  Returns the string's byte length; if the buffer is out of bounds or too small, nothing is copied but the length is still returned |
 | `"fb_set_pixel"` | `(param i32 i32 i32)` | Set framebuffer pixel (x, y, rgb) |
 | `"fb_present"` | `()` | No-op |
-| `"fb_blit"` | `(param i32 i32 i32)` | Blit packed RGB32 pixel buffer to framebuffer (ptr, width, height); blits extending past linear memory are silently ignored |
+| `"fb_blit"` | `(param i32 i32 i32)` | Blit packed RGB32 pixel buffer (ptr, width, height); if the task is surface-attached (`win_attach`/`win_open`) the blit redirects into its surface instead of the framebuffer |
 | `"fb_blit_us"` | `() → i64` | Cumulative microseconds spent inside framebuffer blits (TSC-measured) |
 | `"fb_blit_calls"` | `() → i64` | Number of `fb_blit` calls since boot |
+| `"mouse_state"` | `() → i64` | Packed PS/2 cursor state: bits 0–15 x, 16–31 y, 32–34 button mask |
+| `"fb_rect"` | `(param i32 i32 i32 i32 i32)` | Clipped solid fill (x, y, w, h, rgb) |
+| `"fb_text"` | `(param i32 i32 i32 i32 i32 i32 i32)` | Draw ASCII 32–126 from linear memory (x, y, ptr, len, fg, bg, scale) with the kernel 8×8 font; non-printable → space; scale clamped to 1–2 |
+| `"fb_dims"` | `() → i64` | Framebuffer `width \| (height << 32)` |
+| `"fb_pixel"` | `(param i32 i32) → i32` | Read one pixel as `0x00RRGGBB`, 0 if out of bounds (WM-selftest golden-pixel hook) |
+| `"gui_acquire"` | `() → i32` | Register the calling task as exclusive screen owner — while held, kernel VGA text is muted (serial unaffected); 0 on success, -1 if another task owns it.  Auto-released in `engine::destroy`, so a killed GUI task can never strand the shell |
+| `"gui_release"` | `() → i32` | Release exclusive screen ownership (only if held by the calling task) |
+| `"fb_pattern"` | `(param i32 i32 i32 i32 i32 i32)` | Fill rect (x, y, w, h, fg, bg) with a 2×2 checkerboard dither; bpp-aware (the desktop-pattern setting) |
+
+**Task / input / window host functions (registered under `"env"` — DE, E4 epics):**
+
+| Name | Signature | Behaviour |
+|---|---|---|
+| `"task_spawn"` | `(param i32 i32 i32 i32 i32) → i32` | `(name_ptr, name_len, args_ptr, argc, flags)` — spawn `<name>.wasm` (path-qualified names since E9) as a new task; pool handle ≥ 0, or -1 no file / -2 pool full / -3 bad name / -4 bad argc / -10 foreground (`run`) context.  flags bit0 = console capture |
+| `"task_kill"` | `(param i32) → i32` | Kill the task at pool handle (full destroy funnel: GUI auto-release, IPC waiter cancel, JIT cleanup); 0 on success, -1 invalid/dead |
+| `"task_list"` | `(param i32 i32) → i32` | Copy up to `cap` records `(handle, name[32], state, uptime_ms, flags)` into caller memory; returns count |
+| `"task_self"` | `() → i32` | The calling task's own pool handle |
+| `"task_exit_code"` | `(param i32) → i32` | Exit status recorded for the pool handle (the `env.exit` code, or the entry's return value); -1 = trapped / killed / never run.  Survives task death until slot reuse |
+| `"fs_list"` | `(param i32 i32) → i32` | Copy up to `cap` dir entries `(name[32], size, is_dir, flags)`; returns count.  Names are path-qualified (E9); flags bit1 = is a `*.wasm` app |
+| `"console_read"` | `(param i32 i32 i32 i32) → i32` | `(handle, dst, cap, clear)` — drain up to `cap` bytes from a task's 4 KiB capture ring; returns bytes copied, -1 invalid handle.  Ring drops oldest on overflow and survives task death until slot reuse |
+| `"input_focus"` | `(param i32) → i32` | Set the keyboard-routing target to a pool handle (-1 = shell keeps keys); clears automatically when the focused task dies |
+| `"input_push"` | `(param i32 i32 i32 i32) → i32` | `(handle, kind, a, b)` — inject an event into a task's queue; -1 if the handle is dead.  kind: 1 = key (a = keycode, b = modifiers), 2 = mouse move (x/y), 3 = mouse button (mask, up/down), 4 = gamepad bit (a = button bit, b = down; -3 invalid bit) |
+| `"input_next"` | `() → i64` | Pop the next queued event for the *calling* task: packed `(kind << 32) \| (a << 16) \| b`; 0 if none.  Non-blocking |
+| `"win_attach"` | `(param i32 i32 i32) → i32` | `(handle, w, h)` — claim a surface slot for the task and mark it surface-redirected (`fb_blit` copies into the surface); surface index ≥ 0, or -1.  Detaches automatically on task death; re-attaching resizes in place |
+| `"win_blit"` | `(param i32 i32 i32 i32 i32) → i32` | `(surf, dx, dy, dw, dh)` — nearest-neighbour scale the whole surface into the framebuffer rect, clipped; 0, or -1 invalid/detached |
+| `"win_version"` | `(param i32) → i32` | The surface's update counter, bumped on every redirected blit; 0 when out of range |
+| `"win_present"` | `() → i32` | 1 if a window server (GUI owner) is present, else 0 — apps call this before self-attaching, so `task-run` with no desktop stays a no-op on the global path |
+| `"win_open"` | `(param i32 i32) → i32` | `(w, h)` — self-attach a surface of that logical size; ≥ 0 surface index, -1 no server / bad dims, -2 pool full, -3 not a task slot (foreground `run` context) |
+| `"win_list"` | `(param i32 i32) → i32` | `(dst, cap)` — copy 16-byte records `handle u32 \| surf u32 \| native_w u16 \| native_h u16`; returns count.  The WM's GUI-discovery source |
+
+Surface pool: 4 reusable slots × 640×400×4 (`kernel/src/wasm/surface.rs`, ~3.9 MiB BSS).
+
+**Gamepad host functions (registered under `"env"` — E2 epic):** the controller-state layer every emulator/game consumes instead of raw keys; one global 8-button bitmask in the canonical `stdctl` layout (A=1<<0 … RIGHT=1<<7, NULL=0).
+
+| Name | Signature | Behaviour |
+|---|---|---|
+| `"gamepad_state"` | `() → i32` | The held controller-button bitmask; pumps the i8042 like `read_char` so a polling task sees keys at full immediacy |
+| `"gamepad_held"` | `(param i32) → i32` | 1 if the given single button bit (1<<n) is held, else 0; **-1** when the argument is not a single button bit (fail loud) |
+| `"gamepad_present"` | `() → i32` | The connected-button mask (which buttons the current source supports; 0 = no controller) |
 
 **Network host functions (registered under `"net"`):**
 
@@ -110,10 +149,44 @@ code executes.
 | `"udp_recv"` | `(param i32 i32 i32) → i32` | Receive UDP datagram (handle, ptr, cap); returns byte count, or 0 if none pending or on error (non-blocking) |
 | `"udp_close"` | `(param i32) → i32` | Close UDP socket; always returns 0 |
 
+**IPC host functions (registered under `"ipc"`):** inter-task RPC — a task calls an exported function of another task by name; the caller blocks in a kernel mailbox and resumes with the callee's result.  The kernel only moves messages; it never re-enters another task's interpreter.
+
+| Name | Signature | Behaviour |
+|---|---|---|
+| `"call"` | `(param i32 i32 i32 i32 i32 i32 i32) → i64` | Blocking RPC: `(callee_name_ptr, callee_name_len, func_name_ptr, func_name_len, args_ptr, argc, timeout_ms)`.  Returns the callee's result, or a negative error: -1 no task, -2 self, -3 timeout, -4 callee died, -5 queue full, -6 bad ptr, -7 argc, -8 not exported, -9 call cycle, -10 foreground (`run`) context |
+| `"status"` | `() → i32` | Last `ipc.call` status for this task: 0 = ok, negative = error code (disambiguates a legitimately-negative result) |
+| `"recv"` | `() → i32` | 1 if a request is pending for this task, 0 if none (peek, non-blocking) |
+| `"argc"` | `() → i32` | Arg count of the pending request (0 if none) |
+| `"arg"` | `(param i32) → i32` | Arg `i` of the pending request (0 if out of range) |
+| `"func_name"` | `(param i32 i32) → i32` | Copy the pending request's function name into callee memory (dst, cap); returns bytes copied, -1 if none |
+| `"respond"` | `(param i64) → i32` | Complete the request the callee **peeked** with `result` and unblock the caller; 0 on success, -1 if none pending |
+| `"caller"` | `() → i32` | Pool slot of the task whose request this task last **peeked** (`recv`/`argc`/`arg`/`func_name`), or -1 — lets a service tell *who* asked |
+
+**Audio host functions (registered under `"audio"` — E3 epic):**
+
+| Name | Signature | Behaviour |
+|---|---|---|
+| `"tone"` | `(param i32 i32) → i32` | Square-wave tone on the PC speaker (freq_hz, ms); `ms > 0` schedules an auto-stop, `ms <= 0` runs until `tone(0, …)` or `mute`; returns the PIT divisor written, or -1 for an invalid frequency |
+| `"play"` | `(param i32 i32 i32) → i32` | Queue little-endian i16 mono samples (ptr, len, sample_rate) into the kernel PCM ring, which the scheduler's mixer pump drains to the audio device; returns samples queued, or -1 |
+| `"volume"` | `(param i32) → i32` | Set the master volume (0–100, clamped); the mixer applies the gain when draining PCM.  Returns 0 |
+| `"mute"` | `() → i32` | Silence all output (tone + PCM); returns 0 |
+| `"active"` | `() → i32` | 1 if any sound is playing (tone on or PCM ring non-empty), else 0 |
+| `"pcm_len"` | `() → i32` | Number of PCM samples buffered in the ring |
+
+**System host functions (registered under `"sys"` — E6 epic):**
+
+| Name | Signature | Behaviour |
+|---|---|---|
+| `"reboot"` | `() → i32` | Hard-reset the machine (keyboard-controller pulse, `hlt` fallback).  Diverges: never returns on success; `-no-reboot` rigs exit/stop instead |
+| `"shutdown"` | `() → i32` | ACPI soft-off (`PM1a_CNT ← SLP_EN`), then the same `hlt` fallback.  Diverges: never returns |
+| `"mouse_speed"` | `(param i32) → i32` | Set (n ≥ 0, percent, clamped 25..400) or read (n < 0) the cursor movement scale; returns the current value either way |
+| `"key_repeat"` | `(param i32) → i32` | Set (n ≥ 0, ms between auto-repeat, 0 = off) or read (n < 0) the keyboard auto-repeat rate; returns the current value either way |
+| `"now"` | `() → i64` | CMOS RTC packed: `sec \| min<<8 \| hour<<16 \| mday<<24 \| mon<<32 \| year2k<<40 \| dow<<48 \| valid<<56` (`year2k` is the 0..=99 CMOS byte — the consumer adds 2000); bit 56 clear = "no RTC" |
+
 ### Instance Pool
 
 ```
-MAX_INSTANCES = 2
+MAX_INSTANCES = 8
 MAX_MEM_PAGES = 512   (1 page = 64 KiB → 32 MiB per slot)
 ```
 
