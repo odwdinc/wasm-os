@@ -582,8 +582,13 @@ fn paint_windows(s: &WmState) {
                 } else {
                     None
                 };
+                let fl = if win.kind == wm_core::WindowKind::Files {
+                    Some(&s.files)
+                } else {
+                    None
+                };
                 let focused = s.focus_idx == i as u32;
-                draw::draw_window(&win, con, gui, tm, st, focused);
+                draw::draw_window(&win, con, gui, tm, st, fl, focused);
                 // DE epic (Sprint 3): composite the app's surface into the
                 // aspect-correct sub-rect (letterboxed).  The window layer is
                 // repainted wholesale on damage, so re-compositing here keeps the
@@ -855,6 +860,37 @@ fn sync_gui_frames(s: &mut WmState) {
             }
         }
     }
+}
+
+/// E6 (plan 6.3): fill the file-manager view from `fs_list` — the host half of
+/// the `files_refresh` intent.  Records are 40 bytes: `name[32]` NUL-padded,
+/// `size` u32, `flags` u32 (bit1 = `.wasm` app); the list caps at
+/// [`wm_core::FL_MAX_ROWS`] rows.
+fn sync_files(s: &mut WmState) {
+    const REC: usize = 40;
+    const MAX: usize = 64; // the FAT root holds ~30 entries; ample headroom
+    let mut buf = [0u8; MAX * REC];
+    let n = unsafe { fs_list(buf.as_mut_ptr() as i32, MAX as i32) };
+    if n <= 0 {
+        s.files.n_rows = 0;
+        return;
+    }
+    let n = (n as usize).min(MAX).min(wm_core::FL_MAX_ROWS);
+    for (i, rec) in buf[..n * REC].chunks(REC).enumerate() {
+        let size = u32::from_le_bytes([rec[32], rec[33], rec[34], rec[35]]);
+        let flags = u32::from_le_bytes([rec[36], rec[37], rec[38], rec[39]]);
+        let name = &rec[..32];
+        let name_len = name.iter().position(|&b| b == 0).unwrap_or(32) as u8;
+        let mut name_arr = [0u8; 32];
+        name_arr.copy_from_slice(name);
+        s.files.rows[i] = wm_core::FileRow {
+            name: name_arr,
+            name_len,
+            size,
+            is_app: flags & 2 != 0,
+        };
+    }
+    s.files.n_rows = n as u32;
 }
 
 /// E4 epic (Sprint 4): **window discovery.**  An app declares its own window
@@ -1215,6 +1251,23 @@ fn selftest(w: i32, h: i32) {
         paint_all(&mut s);
         check(fb_pixel(170, 250) == draw::WIN_BG as i32, b"restored content pixel");
         check(fb_pixel(10, 708) == DESKTOP_GRAY as i32, b"dock gone after restore");
+
+        // E6 (6.3): the file-manager window lists the FAT root; rows hit as
+        // FileRow.  (The row→launch intent is host-tested with controlled rows;
+        // the selftest's icon set is only hello/fib/nes.)
+        s.open_files();
+        sync_files(&mut s);
+        let fidx = s.files_slot().unwrap();
+        let fw = s.windows[fidx].unwrap();
+        check(s.files.n_rows > 0, b"files list filled");
+        paint_all(&mut s);
+        check(fb_pixel(fw.x, fw.y) == draw::WIN_LINE as i32, b"files border");
+        let r0 = wm_core::fl_row_rect(fw.content(), 0).unwrap();
+        check(s.files_row_at(r0.x + 4, r0.y + 6) == Some(0), b"row 0 hits");
+        check(
+            s.hit(r0.x + 4, r0.y + 6) == Some((fidx, wm_core::HitRegion::FileRow)),
+            b"row hit region",
+        );
 
         if FAIL_LEN == 0 {
             print(b"SELFTEST PASS\n".as_ptr() as i32, 14);
@@ -1888,6 +1941,11 @@ pub extern "C" fn main() {
         if state.take_icon_refresh() {
             state.clear_icons();
             discover_icons(&mut state);
+        }
+        // E6 (plan 6.3): the file-manager window re-reads the FAT root when it
+        // opens (the `files_refresh` intent `open_files` records).
+        if state.take_files_refresh() {
+            sync_files(&mut state);
         }
 
         // E6 epic: execute a confirmed power intent (the Apple menu's alerts).

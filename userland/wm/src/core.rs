@@ -157,6 +157,10 @@ pub enum MenuAction {
     /// The rescan is host I/O, so the action only records the intent; `lib.rs`
     /// executes it (same pattern as [`WmState::pending_power`]).
     RefreshIcons,
+    /// File ▸ Files — opens (or raises) the WM's file-manager window (E6 plan
+    /// 6.3).  The `fs_list` re-read is host I/O: `open_files` records the
+    /// `files_refresh` intent for `lib.rs` to execute.
+    Files,
     /// Apple ▸ About This WM — opens the info alert (Sprint 5).
     About,
     /// File ▸ Test Alert — opens the OK/Cancel confirm alert (Sprint 5).
@@ -297,6 +301,7 @@ pub fn menu_items(menu: u32) -> &'static [MenuItem] {
             MenuItem { action: MenuAction::CloseWindow, label: b"Close Window", enabled: true },
             MenuItem { action: MenuAction::RefreshIcons, label: b"Refresh Icons", enabled: true },
             MenuItem { action: MenuAction::AlertTest, label: b"Test Alert", enabled: true },
+            MenuItem { action: MenuAction::Files, label: b"Files", enabled: true },
         ],
         BAR_EDIT => &[
             MenuItem { action: MenuAction::CloseWindow, label: b"Cut", enabled: false },
@@ -792,6 +797,9 @@ pub enum HitRegion {
     /// A minimized window's docked title bar — press restores the window
     /// (the whole bar is the restore button).
     DockBar,
+    /// File-manager window (E6 plan 6.3): a row of the FAT listing — press
+    /// launches the row's app if it is one (`.wasm`); other rows are inert.
+    FileRow,
     /// Within [`RESIZE_ZONE`] of an edge/corner (outside the boxes) — press
     /// begins a live resize of the grabbed edge(s).
     Resize,
@@ -1005,6 +1013,9 @@ pub enum WindowKind {
     /// [`WindowKind::System`], a separate kind so the two windows' lookups
     /// (`task_manager_slot` / `settings_slot`) stay unambiguous.
     Settings,
+    /// A WM-owned file-manager window (E6 plan 6.3) — same no-task semantics;
+    /// lists the FAT root and launches `.wasm` apps on a row click.
+    Files,
 }
 
 /// A window.  `z` is the stacking order — higher is in front.  The title is a
@@ -1198,6 +1209,14 @@ impl Window {
                 }
             }
             Some(HitRegion::Content)
+        } else if self.kind == WindowKind::Files {
+            // File manager (E6 6.3): one region covers all rows (the index is
+            // recovered from `y` at press time, like the task manager's).
+            if fl_list_rect(self.content()).contains(x, y) {
+                Some(HitRegion::FileRow)
+            } else {
+                Some(HitRegion::Content)
+            }
         } else if self.resize_mask(x, y) != 0 {
             Some(HitRegion::Resize)
         } else if self.title_bar().contains(x, y) {
@@ -1406,6 +1425,97 @@ pub fn tm_kill_btn(content: Rect) -> Rect {
 /// The **Refresh** button's rect.
 pub fn tm_refresh_btn(content: Rect) -> Rect {
     tm_btn_rect(content, 1).unwrap_or_else(|| Rect::new(0, 0, 0, 0))
+}
+
+// ── E6 epic (plan 6.3): file-manager window ────────────────────────────────────
+
+/// File-manager window width; height = title bar + header + [`FL_MAX_ROWS`]
+/// rows.  Centred on open like the other system windows.
+pub const FL_W: i32 = 320;
+pub const FL_ROW_H: i32 = 12;
+pub const FL_HDR_H: i32 = 12;
+/// The FAT root holds ~30 entries; the list shows the first [`FL_MAX_ROWS`].
+pub const FL_MAX_ROWS: usize = 24;
+pub const FL_H: i32 = TITLEBAR_H + FL_HDR_H + FL_MAX_ROWS as i32 * FL_ROW_H;
+/// Name column: pad inside the content; names truncate to [`FL_NAME_MAX`]
+/// glyphs (8 px each) so the size column can never collide.
+pub const FL_NAME_PAD: i32 = 4;
+pub const FL_NAME_MAX: usize = 24;
+/// Size column: right-aligned, this many px from the content's right edge.
+pub const FL_SIZE_PAD: i32 = 4;
+
+/// One file-manager row (E6 6.3): a FAT root entry as `fs_list` reports it.
+#[derive(Clone, Copy)]
+pub struct FileRow {
+    pub name: [u8; 32],
+    pub name_len: u8,
+    pub size: u32,
+    /// `fs_list` flags bit1 — a `.wasm` app, i.e. launchable by a row click.
+    pub is_app: bool,
+}
+
+impl FileRow {
+    pub fn name(&self) -> &[u8] {
+        &self.name[..self.name_len as usize]
+    }
+}
+
+/// The file-manager list (E6 6.3).  Filled by `lib.rs` from `fs_list` when the
+/// window opens (the `files_refresh` intent) — between opens the disk only
+/// changes as far as the shell is concerned.
+#[derive(Clone, Copy)]
+pub struct FilesView {
+    pub rows: [FileRow; FL_MAX_ROWS],
+    pub n_rows: u32,
+}
+
+impl FilesView {
+    pub const fn new() -> Self {
+        FilesView {
+            rows: [
+                FileRow {
+                    name: [0; 32],
+                    name_len: 0,
+                    size: 0,
+                    is_app: false,
+                };
+                FL_MAX_ROWS
+            ],
+            n_rows: 0,
+        }
+    }
+}
+
+/// The list area inside a content rect: header row + [`FL_MAX_ROWS`] slots.
+pub fn fl_list_rect(content: Rect) -> Rect {
+    Rect::new(
+        content.x,
+        content.y + FL_HDR_H,
+        content.w,
+        FL_MAX_ROWS as i32 * FL_ROW_H,
+    )
+}
+
+/// Row `i`'s rect, or `None` when the index is out of range.
+pub fn fl_row_rect(content: Rect, i: u32) -> Option<Rect> {
+    if i >= FL_MAX_ROWS as u32 {
+        return None;
+    }
+    let l = fl_list_rect(content);
+    Some(Rect::new(l.x, l.y + i as i32 * FL_ROW_H, l.w, FL_ROW_H))
+}
+
+/// Row index under `(x, y)` inside the file list, or `None` outside it.
+pub fn fl_row_index(content: Rect, x: i32, y: i32) -> Option<u32> {
+    let l = fl_list_rect(content);
+    if !l.contains(x, y) {
+        return None;
+    }
+    let i = (y - l.y) / FL_ROW_H;
+    if i >= FL_MAX_ROWS as i32 {
+        return None;
+    }
+    Some(i as u32)
 }
 
 /// Row index under `(x, y)` inside the list area, or `None`.  The header row is
@@ -2083,12 +2193,18 @@ pub struct WmState {
     /// kernel-side ones (`mouse_speed`, `repeat_ms`, `volume`) are diff-applied
     /// to the host fns by `lib.rs` each frame.
     pub settings: SettingsView,
+    /// E6 (6.3): the file-manager window's list, filled on open.
+    pub files: FilesView,
     /// Power action awaiting execution: a `ConfirmShutdown`/`ConfirmRestart`
     /// alert's OK records one; `lib.rs` runs it via `sys.shutdown`/`sys.reboot`.
     pub pending_power: Option<PowerAction>,
     /// Icon-rescan intent (File ▸ Refresh Icons, E6 plan 6.14): `lib.rs`
     /// clears the grid and re-runs `discover_icons` when this is set.
     pub icon_refresh: bool,
+    /// E6 (6.3): set by `open_files`; `lib.rs` re-reads `fs_list` into
+    /// [`WmState::files`] and clears it (same intent pattern as
+    /// [`WmState::icon_refresh`]).
+    pub files_refresh: bool,
 }
 
 impl WmState {
@@ -2126,8 +2242,10 @@ impl WmState {
             tasks: TaskManagerView::new(),
             kill_confirm: NO_HANDLE,
             settings: SettingsView::new(),
+            files: FilesView::new(),
             pending_power: None,
             icon_refresh: false,
+            files_refresh: false,
         }
     }
 
@@ -2139,6 +2257,11 @@ impl WmState {
     /// Take the recorded icon-rescan intent (executed by `lib.rs`).
     pub fn take_icon_refresh(&mut self) -> bool {
         core::mem::replace(&mut self.icon_refresh, false)
+    }
+
+    /// Take the file-list refresh intent (E6 6.3), clearing it.
+    pub fn take_files_refresh(&mut self) -> bool {
+        core::mem::replace(&mut self.files_refresh, false)
     }
 
     /// Feed a raw `env.mouse_state` reading into the cursor.  Adds the old and
@@ -2555,6 +2678,58 @@ impl WmState {
         let i = self.add_window(win)?;
         self.focus_window(i as u32);
         Some(i)
+    }
+
+    /// The slot of the open file-manager window, if any (at most one).
+    pub fn files_slot(&self) -> Option<usize> {
+        self.windows
+            .iter()
+            .position(|w| w.map_or(false, |w| w.kind == WindowKind::Files))
+    }
+
+    /// The content rect of the open file-manager window (E6 6.3) — the input
+    /// to the `fl_*` geometry helpers — or `None` while it is closed.
+    pub fn files_content(&self) -> Option<Rect> {
+        self.files_slot().map(|i| self.windows[i].unwrap().content())
+    }
+
+    /// Open the file manager: raise + focus the open window, else create one
+    /// centred on the screen.  Idempotent, like the other system windows.
+    /// Records the refresh intent so `lib.rs` re-reads `fs_list` (both paths —
+    /// a re-open may see files added since).  Returns `None` only when the
+    /// window list is full.
+    pub fn open_files(&mut self) -> Option<usize> {
+        if let Some(i) = self.files_slot() {
+            self.raise(i);
+            self.focus_window(i as u32);
+            self.files_refresh = true;
+            return Some(i);
+        }
+        let mut win = win_at(
+            self.blank_window(self.z_top as u32 + 1),
+            (self.screen_w - FL_W) / 2,
+            (self.screen_h - FL_H) / 2,
+            b"Files",
+        );
+        win.w = FL_W;
+        win.h = FL_H;
+        win.kind = WindowKind::Files;
+        let i = self.add_window(win)?;
+        self.focus_window(i as u32);
+        self.files_refresh = true;
+        Some(i)
+    }
+
+    /// Row index under `(x, y)` in the open file-manager's list, bounded by
+    /// `n_rows` (mirrors [`WmState::tm_row_at`]).
+    pub fn files_row_at(&self, x: i32, y: i32) -> Option<u32> {
+        let content = self.files_content()?;
+        let i = fl_row_index(content, x, y)?;
+        if i < self.files.n_rows {
+            Some(i)
+        } else {
+            None
+        }
     }
 
     /// A settings row's control was pressed.  `x, y` are the press point; the
@@ -3133,6 +3308,9 @@ impl WmState {
             MenuAction::Restart => self.open_alert(AlertKind::ConfirmRestart),
             // The rescan is host I/O (`fs_list`), so only the intent is pure.
             MenuAction::RefreshIcons => self.icon_refresh = true,
+            MenuAction::Files => {
+                self.open_files();
+            }
         }
     }
 
@@ -3297,6 +3475,25 @@ impl WmState {
                 }
             }
             HitRegion::TmRefresh => self.tm_refresh(),
+            // E6 (6.3): a row click launches the row's app through the same
+            // icon-spawn intent channel — every `.wasm` app has an icon, so the
+            // icon index names it and `lib.rs`'s `task_spawn` path is reused
+            // whole (cascade window, bind, focus).  Non-app rows (dirs, data)
+            // are inert; an app without an icon (unreachable in practice) is
+            // too, via the NO_ICON sentinel.
+            HitRegion::FileRow => {
+                if let Some(i) = self.files_row_at(x, y) {
+                    let row = self.files.rows[i as usize];
+                    if row.is_app {
+                        let base = row.name().strip_suffix(b".wasm").unwrap_or(row.name());
+                        self.pending_spawn = self
+                            .icons
+                            .iter()
+                            .position(|o| o.as_ref().map_or(false, |ic| ic.name() == base))
+                            .map_or(NO_ICON, |p| p as u32);
+                    }
+                }
+            }
             // E6: the settings window's row controls (−/+ or the pattern toggle).
             HitRegion::StControl => self.st_press(x, y),
             HitRegion::Content => self.raise(idx),

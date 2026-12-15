@@ -493,6 +493,49 @@ fn minimize_hides_window_and_restore_brings_it_back() {
 }
 
 #[test]
+fn files_window_lists_rows_and_launches_apps_via_the_icon_channel() {
+    let mut s = WmState::new(1280, 720);
+    s.add_icon(b"hello");
+    s.add_icon(b"fib");
+    let fidx = s.open_files().unwrap();
+    // Idempotent: reopening raises the same window and re-arms the refresh.
+    s.open_files().unwrap();
+    assert_eq!(s.files_slot(), Some(fidx));
+    assert!(s.files_refresh);
+    // The window fits the screen and the last row slot ends at the content's
+    // bottom edge (the list rect and the window agree).
+    let c = s.files_content().unwrap();
+    assert!(FL_W <= s.screen_w && FL_H <= s.screen_h);
+    assert_eq!(fl_row_rect(c, FL_MAX_ROWS as u32 - 1).map(|r| r.bottom()), Some(c.bottom()));
+    assert_eq!(fl_row_rect(c, FL_MAX_ROWS as u32), None);
+    // Two rows: an app and a non-app.
+    let mk = |name: &[u8], is_app: bool| FileRow {
+        name: {
+            let mut n = [0u8; 32];
+            n[..name.len()].copy_from_slice(name);
+            n
+        },
+        name_len: name.len() as u8,
+        size: 42,
+        is_app,
+    };
+    s.files.rows[0] = mk(b"hello.wasm", true);
+    s.files.rows[1] = mk(b"notes.txt", false);
+    s.files.n_rows = 2;
+    let r0 = fl_row_rect(c, 0).unwrap();
+    let r1 = fl_row_rect(c, 1).unwrap();
+    assert_eq!(s.hit(r0.x + 4, r0.y + 6), Some((fidx, HitRegion::FileRow)));
+    assert_eq!(s.files_row_at(r1.x + 4, r1.y + 6), Some(1));
+    // Press on the app row: the spawn intent rides the icon channel (icon 0).
+    s.press(r0.x + 4, r0.y + 6);
+    assert_eq!(s.pending_spawn, 0);
+    // Press on the non-app row: inert.
+    s.pending_spawn = NO_ICON;
+    s.press(r1.x + 4, r1.y + 6);
+    assert_eq!(s.pending_spawn, NO_ICON);
+}
+
+#[test]
 fn minimized_windows_stack_at_the_bottom_in_slot_order() {
     let mut s = WmState::new(1280, 720);
     s.layout(Layout::Selftest); // win0 (100,100,320,200), win1 (200,180,320,200)
@@ -564,14 +607,15 @@ fn menu_bar_hit_rects() {
 #[test]
 fn menu_dropdown_geometry() {
     let f = dropdown_rect(BAR_FILE);
-    assert_eq!(f, Rect::new(32, MENUBAR_H, 13 * 8 + 16, 4 * 16 + 16)); // "Refresh Icons" widest; 4 rows
+    assert_eq!(f, Rect::new(32, MENUBAR_H, 13 * 8 + 16, 5 * 16 + 16)); // "Refresh Icons" widest; 5 rows
     let e = dropdown_rect(BAR_EDIT);
     assert_eq!(e, Rect::new(112, MENUBAR_H, 5 * 8 + 16, 3 * 16 + 16));
     let a = dropdown_rect(BAR_APPLE);
     assert_eq!(a, Rect::new(0, MENUBAR_H, 15 * 8 + 16, 5 * 16 + 16)); // E6: 5 items, "System Settings" widest
     assert_eq!(drop_row_rect(BAR_FILE, 0), Some(Rect::new(32, MENUBAR_H + 8, 120, 16)));
     assert_eq!(drop_row_rect(BAR_FILE, 3), Some(Rect::new(32, MENUBAR_H + 8 + 48, 120, 16)));
-    assert_eq!(drop_row_rect(BAR_FILE, 4), None); // 4 rows: 0..3 valid
+    assert_eq!(drop_row_rect(BAR_FILE, 4), Some(Rect::new(32, MENUBAR_H + 8 + 64, 120, 16)));
+    assert_eq!(drop_row_rect(BAR_FILE, 5), None); // 5 rows: 0..4 valid
 }
 
 #[test]
@@ -603,7 +647,9 @@ fn menu_hover_rows_and_padding() {
     assert_eq!(s.hover_item, 2);
     s.move_to(d.x + 20, d.y + 8 + 48 + 4); // row 3 (Test Alert)
     assert_eq!(s.hover_item, 3);
-    s.move_to(d.x + 20, d.y + 8 + 64 + 4); // bottom padding
+    s.move_to(d.x + 20, d.y + 8 + 64 + 4); // row 4 (Files, E6 6.3)
+    assert_eq!(s.hover_item, 4);
+    s.move_to(d.x + 20, d.y + 8 + 80 + 4); // bottom padding
     assert_eq!(s.hover_item, MENU_NONE);
     s.move_to(900, 600); // desktop
     assert_eq!(s.hover_item, MENU_NONE);

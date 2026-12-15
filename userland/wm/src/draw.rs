@@ -9,11 +9,12 @@
 //! buttons.  Immediate mode via `fb_rect`/`fb_text` only.
 //! (The optional 2 px drop shadow is a stretch item — skipped.)
 use crate::wm_core::{
-    format_exit_banner, fmt_u32, letterbox_rect, theme_name, ConsoleView, GuiView, Palette, Rect,
-    SettingsView, TaskManagerView, Theme, Window, FOCUS_NONE, LINE_MAX, ST_CLOCK, ST_MOUSE,
-    ST_PATTERN, ST_REPEAT, ST_ROWS, ST_THEME, ST_VOLUME, ST_ROW_H, TITLEBAR_H,
+    format_exit_banner, fmt_u32, letterbox_rect, theme_name, ConsoleView, FilesView, GuiView,
+    Palette, Rect, SettingsView, TaskManagerView, Theme, Window, FOCUS_NONE, LINE_MAX, ST_CLOCK,
+    ST_MOUSE, ST_PATTERN, ST_REPEAT, ST_ROWS, ST_THEME, ST_VOLUME, ST_ROW_H, TITLEBAR_H,
     TM_COL_ID, TM_COL_NAME, TM_COL_STATE, TM_COL_UP, TM_COL_WIN, TM_HDR_H, TM_HEADERS, TM_ROW_H,
     st_minus_btn, st_plus_btn, st_row_rect, st_toggle_btn, tm_kill_btn, tm_refresh_btn, tm_row_rect,
+    FL_NAME_PAD, FL_NAME_MAX, FL_ROW_H, FL_SIZE_PAD, FL_HDR_H, fl_row_rect,
 };
 
 extern "C" {
@@ -60,6 +61,7 @@ pub fn draw_window(
     gui: Option<&GuiView>,
     tm: Option<&TaskManagerView>,
     settings: Option<&SettingsView>,
+    files: Option<&FilesView>,
     focused: bool,
 ) {
     let (x, y, w, h) = (win.x, win.y, win.w, win.h);
@@ -100,6 +102,9 @@ pub fn draw_window(
         } else if let Some(st) = settings {
             // Settings window (E6 epic): the control rows.
             draw_settings(win, st);
+        } else if let Some(f) = files {
+            // File manager (E6 plan 6.3): the FAT listing.
+            draw_files(win, f);
         } else {
             match (gui, con) {
                 // GUI surface window (DE epic, Sprint 3): the content area is the
@@ -393,6 +398,67 @@ fn draw_tm_button(r: Rect, label: &[u8], fill: u32, fg: u32) {
 /// text on the two display rows (clock, network).  Every rect comes from the
 /// `st_*` geometry helpers, so what is drawn and what [`Window::hit`] reports
 /// cannot disagree (the same discipline as the task manager).
+/// File-manager window content (E6 plan 6.3): a header row ("NAME" over the
+/// names, right-aligned "SIZE") and the FAT listing.  No selection state — a
+/// row click launches `.wasm` apps and leaves every other row inert, so rows
+/// never invert.  Names truncate to [`FL_NAME_MAX`] glyphs; sizes are decimal
+/// bytes, right-aligned so the column reads top-down.
+fn draw_files(win: &Window, f: &FilesView) {
+    unsafe {
+        let c = win.content();
+        let hy = c.y + (FL_HDR_H - 8) / 2;
+        fb_text(
+            c.x + FL_NAME_PAD,
+            hy,
+            b"NAME".as_ptr() as i32,
+            4,
+            PAL.win_fg as i32,
+            PAL.win_bg as i32,
+            1,
+        );
+        fb_text(
+            c.right() - FL_SIZE_PAD - 32,
+            hy,
+            b"SIZE".as_ptr() as i32,
+            4,
+            PAL.win_fg as i32,
+            PAL.win_bg as i32,
+            1,
+        );
+        fb_rect(c.x + 1, c.y + FL_HDR_H - 1, c.w - 2, 1, PAL.win_line as i32);
+        let mut num = [0u8; 12];
+        for i in 0..f.n_rows {
+            let row = match fl_row_rect(c, i) {
+                Some(r) => r,
+                None => break,
+            };
+            let fr = &f.rows[i as usize];
+            let ty = row.y + (FL_ROW_H - 8) / 2;
+            let name = fr.name();
+            let n = name.len().min(FL_NAME_MAX);
+            fb_text(
+                row.x + FL_NAME_PAD,
+                ty,
+                name.as_ptr() as i32,
+                n as i32,
+                PAL.win_fg as i32,
+                PAL.win_bg as i32,
+                1,
+            );
+            let len = fmt_u32(&mut num, fr.size);
+            fb_text(
+                row.right() - FL_SIZE_PAD - len as i32 * 8,
+                ty,
+                num.as_ptr() as i32,
+                len as i32,
+                PAL.win_fg as i32,
+                PAL.win_bg as i32,
+                1,
+            );
+        }
+    }
+}
+
 fn draw_settings(win: &Window, sv: &SettingsView) {
     unsafe {
         let c = win.content();

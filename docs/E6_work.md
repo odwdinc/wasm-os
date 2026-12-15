@@ -91,6 +91,36 @@ Apple-menu restore paths are unchanged; `wm_core` 105/105 (new: bottom-stacking
 order), SELFTEST/DE_SELFTEST PASS at 103/103, and the live cycle (icon → minimize →
 docked bar → click → restored) was verified under KVM.
 
+## Plan Sprint 2 — file-manager window (6.3, same day)
+
+`File ▸ Files` (row 4, appended after Test Alert so no existing row index moves)
+opens a WM-owned system window (`WindowKind::Files`, no task) listing the FAT
+root: `NAME` / right-aligned `SIZE` header over up to [`FL_MAX_ROWS`] = 24 rows
+of `fs_list` records, filled by `lib.rs::sync_files` on open through the
+`files_refresh` intent (same pattern as `icon_refresh`).  A row click launches
+the row's app **through the existing icon-spawn intent channel** — every `.wasm`
+app has an icon, so the row sets `pending_spawn` to the matching icon index and
+`lib.rs`'s `task_spawn` + `complete_spawn` path is reused whole (cascade window,
+task bind, focus); dirs and data files are inert.  No selection state: rows never
+invert, because a click either launches or does nothing.
+
+- The list geometry (`fl_list_rect` / `fl_row_rect` / `fl_row_index`) mirrors the
+  task manager's exactly, and `Window::hit` gives the window one `FileRow` region
+  whose index is recovered from `y` at press time — the drawn rect and the hit
+  rect are the same function.
+- Host tests: `files_window_lists_rows_and_launches_apps_via_the_icon_channel`
+  (idempotent open, geometry fits the screen and the last row slot ends at the
+  content's bottom edge, app row records the spawn intent, non-app row inert).
+  The two menu tests moved with the new row (File dropdown 5 rows).
+- The WM selftest opens Files against the real disk (`sync_files` in-guest),
+  checks the border pixel and that row 0 hits as `FileRow`; the row→launch
+  assertion stays host-side because the selftest's icon set is only hello/fib/nes.
+
+Verification: `wm_core` 106/106; `SELFTEST PASS` and `DE_SELFTEST PASS` at
+109/109 functions; live under injected PS/2 (KVM): `File ▸ Files` → the FAT
+listing with sizes → row click on `arith.wasm` → the app launches and its window
+cascades over the still-open Files window.
+
 ## Verification (MCP QEMU, KVM)
 
 - Host suite: `wm_core` 100/100, `sys` 10/10, `keyboard_routing` 8/8; the `qemu_test_*`
