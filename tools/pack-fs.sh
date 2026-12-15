@@ -100,10 +100,34 @@ export MTOOLS_SKIP_CHECK=1
 COUNT=0
 
 for f in "${FILES[@]}"; do
-    name="$(basename "$f")"
-    size="$(wc -c < "$f")"
-    mcopy -o -i "$DISKIMG" "$f" "::/$name"
-    echo "  packed: $name ($size bytes)"
+    # E9: `DEST=SRC` packs SRC at the disk-relative path DEST (e.g.
+    # `apps/hello.wasm=userland/hello/hello.wasm`); a bare argument keeps the
+    # old behaviour — its **basename** into the disk root, never its source
+    # path (source paths contain `/`, which would mkdir the tree on disk).
+    if [[ "$f" == *=* ]]; then
+        dest="${f%%=*}"
+        src="${f#*=}"
+    else
+        src="$f"
+        dest="$(basename "$src")"
+    fi
+    name="$(basename "$dest")"
+    size="$(wc -c < "$src")"
+    dir_on_disk="$(dirname "$dest")"
+    if [[ "$dir_on_disk" == "." || "$dir_on_disk" == "/" ]]; then
+        mcopy -o -i "$DISKIMG" "$src" "::/$name"
+        echo "  packed: $name ($size bytes)"
+    else
+        # mmd creates one level at a time; ignore "already exists".
+        path="::"
+        IFS='/' read -ra parts <<< "$dir_on_disk"
+        for part in "${parts[@]}"; do
+            path="$path/$part"
+            mmd -i "$DISKIMG" "$path" 2>/dev/null || true
+        done
+        mcopy -o -i "$DISKIMG" "$src" "$path/$name"
+        echo "  packed: ${dir_on_disk#./}/$name ($size bytes)"
+    fi
     COUNT=$((COUNT + 1))
 done
 

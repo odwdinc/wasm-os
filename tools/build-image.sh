@@ -34,10 +34,20 @@ if [ -d "$ROOT/data" ]; then
     mapfile -d '' DATA_FILES < <(find "$ROOT/data" -type f -name "*.*" -print0 | sort -z)
 fi
 
+# E9: folder-support fixtures — packed under a subdirectory on disk with the
+# `DEST=SRC` syntax pack-fs.sh understands.  Copies of the root fixtures: the
+# root names stay put (shell paths, docs and tests all reference them).
+EXTRA_FS_FILES=(
+    "apps/hello.wasm=userland/hello/hello.wasm"
+    "apps/fib.wasm=userland/fib/fib.wasm"
+)
+
 ALL_FS_FILES=("${WASM_FILES[@]}" "${DATA_FILES[@]}")
 
-# Compute combined hash
-NEW_HASH=$(printf '%s\0' "${ALL_FS_FILES[@]}" | xargs -0 sha256sum 2>/dev/null | sha256sum | cut -d ' ' -f1)
+# Compute combined hash — DEST=SRC entries contribute their SRC path.
+HASH_FILES=("${ALL_FS_FILES[@]}")
+for e in "${EXTRA_FS_FILES[@]}"; do HASH_FILES+=("${e#*=}"); done
+NEW_HASH=$(printf '%s\0' "${HASH_FILES[@]}" | xargs -0 sha256sum 2>/dev/null | sha256sum | cut -d ' ' -f1)
 
 OLD_HASH=""
 [ -f "$STAMP_FILE" ] && OLD_HASH=$(cat "$STAMP_FILE")
@@ -46,7 +56,7 @@ if [[ "$NEW_HASH" == "$OLD_HASH" ]]; then
     echo "Filesystem unchanged, skipping build."
 else
     echo "Changes detected, rebuilding disk.img..."
-    "$SCRIPT_DIR/pack-fs.sh" "${ALL_FS_FILES[@]}"
+    "$SCRIPT_DIR/pack-fs.sh" "${ALL_FS_FILES[@]}" "${EXTRA_FS_FILES[@]}"
     echo "$NEW_HASH" > "$STAMP_FILE"
 fi
 

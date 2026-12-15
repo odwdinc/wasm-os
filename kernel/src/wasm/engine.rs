@@ -2057,7 +2057,9 @@ fn host_task_list(vstack: &mut [i64], vsp: &mut usize, mem: &mut [u8]) -> Result
 
 /// One `fs_list` record, 40 bytes, little-endian:
 /// `name[32] NUL-padded | size u32 | flags u32` (bit0 is_dir — always 0,
-/// the boot table holds files only; bit1 is_wasm).
+/// the boot table holds files only; bit1 is_wasm).  E9: names inside
+/// subdirectories are **path-qualified** (`"apps/hello.wasm"`), so a caller
+/// derives directories from the prefixes — there is no dir entry to report.
 const FS_LIST_RECORD: usize = 40;
 
 /// `fs_list(dst, cap) → i32` — copy up to `cap` directory entries (the

@@ -212,13 +212,22 @@ pub fn alloc_disk_slot(len: usize) -> Option<*mut u8> {
 /// Read every file from the mounted FAT volume into the static file-data arena
 /// and register each one in the in-memory table.
 ///
+/// The walk is whole-volume and depth-first (E9): files inside subdirectories
+/// are registered under their **path-qualified** name (`"apps/hello.wasm"`),
+/// so `find_file` — and with it `fs_read`, `fs_size` and `task_spawn` — reach
+/// any depth with no path parsing of their own.  Directories themselves are
+/// not table entries.
+///
 /// Must be called once at boot after a successful FAT mount.  Files that
 /// exceed the arena's remaining capacity are silently skipped.
 pub fn load_fat_files_to_table() {
     // Collect names first to avoid holding the FAT lock while writing to pool.
     let mut names: [Option<([u8; 64], usize)>; DISK_SLOTS] = [None; DISK_SLOTS];
     let mut count = 0usize;
-    fat::fat_list(|name, _size| {
+    fat::fat_walk_all(|name, _size, is_dir| {
+        if is_dir { return; } // shortcut: the table holds files only; a
+                              // path-qualified name's directory prefix is how
+                              // callers (and the WM's Files window) see folders
         if count < DISK_SLOTS {
             let mut buf = [0u8; 64];
             let len = name.len().min(64);
@@ -232,7 +241,7 @@ pub fn load_fat_files_to_table() {
         let (buf, len) = slot;
         let name = core::str::from_utf8(&buf[..*len]).unwrap_or(""); // buf is 64 bytes
         if name.is_empty() { continue; }
-        if let Some(data) = fat::fat_read_file(name) {
+        if let Some(data) = fat::fat_read_path(name) {
             if let Some(ptr) = alloc_disk_slot(data.len()) {
                 // Safety: ptr is valid, unique, static-lifetime (backed by FILE_BUF).
                 unsafe {

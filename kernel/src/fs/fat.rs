@@ -210,32 +210,6 @@ pub fn mount_ramdisk(img: &[u8]) -> bool {
 
 // ── FAT operations ───────────────────────────────────────────────────────────
 
-/// List all files in the root directory.
-///
-/// Calls `cb(name, size_bytes)` for each file entry (directories are skipped).
-/// Does nothing if no filesystem is mounted.
-pub fn fat_list<F: FnMut(&str, u32)>(mut cb: F) {
-    let mut guard = FS.lock();
-    match guard.as_mut() {
-        None => {}
-        // Some(MountedFs::Ram(fs))    => do_list(fs, &mut cb),
-        Some(MountedFs::Virtio(fs)) => do_list(fs, &mut cb),
-    }
-}
-
-fn do_list<IO>(fs: &mut FileSystem<IO>, cb: &mut dyn FnMut(&str, u32))
-where IO: IoBase<Error=()> + FatRead + FatWrite + FatSeek
-{
-    for entry in fs.root_dir().iter() {
-        if let Ok(e) = entry {
-            if e.is_file() {
-                let name: String = e.file_name();
-                cb(name.as_str(), e.len() as u32);
-            }
-        }
-    }
-}
-
 /// Read a file from the root directory into a freshly allocated `Vec<u8>`.
 ///
 /// Returns `None` if the file is not found or the filesystem is not mounted.
@@ -421,6 +395,62 @@ where IO: IoBase<Error=()> + FatRead + FatWrite + FatSeek
                     cb(n.as_str(), if d { 0 } else { e.len() as u32 }, d);
                 }
             }
+        }
+    }
+}
+
+// ── Whole-volume walk ────────────────────────────────────────────────────────
+
+/// Walk the entire volume depth-first, calling `cb(path, size_bytes, is_dir)`
+/// for every entry at every depth.  `path` is volume-relative with `/`
+/// separators and no leading slash (e.g. `"apps"`, `"apps/hello.wasm"`);
+/// directories are reported too, with size 0.  `.` and `..` are skipped.
+///
+/// The fatfs crate's `open_dir`/`open_file` traverse `/`-separated paths
+/// themselves, so any depth works.  The whole walk holds the FS lock once;
+/// children are collected per level before recursing so no directory
+/// iterator is alive across the recursive call.
+pub fn fat_walk_all<F: FnMut(&str, u32, bool)>(mut cb: F) {
+    let mut guard = FS.lock();
+    match guard.as_mut() {
+        None                        => {}
+        // Some(MountedFs::Ram(fs))    => do_walk_all(fs, "", &mut cb),
+        Some(MountedFs::Virtio(fs)) => do_walk_all(fs, "", &mut cb),
+    }
+}
+
+fn do_walk_all<IO>(fs: &mut FileSystem<IO>, prefix: &str, cb: &mut dyn FnMut(&str, u32, bool))
+where IO: IoBase<Error=()> + FatRead + FatWrite + FatSeek
+{
+    let mut children: alloc::vec::Vec<(String, bool, u32)> = alloc::vec::Vec::new();
+    {
+        let root = fs.root_dir();
+        let dir = if prefix.is_empty() {
+            root
+        } else {
+            match root.open_dir(prefix) {
+                Ok(d)  => d,
+                Err(_) => return,
+            }
+        };
+        for entry in dir.iter() {
+            if let Ok(e) = entry {
+                let n: String = e.file_name();
+                if n == "." || n == ".." { continue; }
+                let d = e.is_dir();
+                children.push((n, d, if d { 0 } else { e.len() as u32 }));
+            }
+        }
+    }
+    for (name, is_dir, size) in children.iter() {
+        let path = if prefix.is_empty() {
+            name.clone()
+        } else {
+            alloc::format!("{}/{}", prefix, name)
+        };
+        cb(path.as_str(), *size, *is_dir);
+        if *is_dir {
+            do_walk_all(fs, &path, cb);
         }
     }
 }
