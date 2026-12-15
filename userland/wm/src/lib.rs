@@ -890,22 +890,27 @@ fn sync_files(s: &mut WmState) {
         s.files.n_rows = 0;
         return;
     }
-    let n = (n as usize).min(MAX).min(wm_core::FL_MAX_ROWS);
+    let n = (n as usize).min(MAX);
+    let mut recs = [wm_core::FileRec {
+        name: [0; 32],
+        name_len: 0,
+        size: 0,
+        is_app: false,
+    }; MAX];
     for (i, rec) in buf[..n * REC].chunks(REC).enumerate() {
         let size = u32::from_le_bytes([rec[32], rec[33], rec[34], rec[35]]);
         let flags = u32::from_le_bytes([rec[36], rec[37], rec[38], rec[39]]);
         let name = &rec[..32];
-        let name_len = name.iter().position(|&b| b == 0).unwrap_or(32) as u8;
         let mut name_arr = [0u8; 32];
         name_arr.copy_from_slice(name);
-        s.files.rows[i] = wm_core::FileRow {
+        recs[i] = wm_core::FileRec {
             name: name_arr,
-            name_len,
+            name_len: name.iter().position(|&b| b == 0).unwrap_or(32) as u8,
             size,
             is_app: flags & 2 != 0,
         };
     }
-    s.files.n_rows = n as u32;
+    s.files.fill(&recs[..n]);
 }
 
 /// E4 epic (Sprint 4): **window discovery.**  An app declares its own window
@@ -1921,7 +1926,13 @@ pub extern "C" fn main() {
         // The core records the intent (pure); this is the host half of the
         // core/lib split — `task_spawn` then `complete_spawn` opens the bound
         // window (or the launch-failed alert).
-        if let Some(icon) = state.take_spawn() {
+        // E9 sprint 4: the Files window's name-keyed intent first — an icon
+        // index can't name a path-qualified row anymore (icons are
+        // manifest-limited), and the two intents never coexist.
+        if let Some(sn) = state.take_spawn_name() {
+            let handle = unsafe { task_spawn(sn.buf.as_ptr() as i32, sn.len as i32, 0, 0, 1) };
+            state.complete_spawn_name(sn.bytes(), handle);
+        } else if let Some(icon) = state.take_spawn() {
             let mut nbuf = [0u8; 32];
             let nlen = {
                 let name = state

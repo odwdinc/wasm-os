@@ -37,9 +37,12 @@ fn fib_output(n: i32) -> i64 {
 
 #[test]
 fn fib_base_cases() {
-    assert_eq!(fib_output(0), 0);
+    // Entry arg 0 means "no argument" (E6 6.13 convention, shared with
+    // collatz), so fib(0) is not reachable through args — base cases start
+    // at 1.
     assert_eq!(fib_output(1), 1);
     assert_eq!(fib_output(2), 1);
+    assert_eq!(fib_output(3), 2);
 }
 
 #[test]

@@ -518,6 +518,7 @@ fn files_window_lists_rows_and_launches_apps_via_the_icon_channel() {
         name_len: name.len() as u8,
         size: 42,
         is_app,
+        is_dir: false,
     };
     s.files.rows[0] = mk(b"hello.wasm", true);
     s.files.rows[1] = mk(b"notes.txt", false);
@@ -526,13 +527,103 @@ fn files_window_lists_rows_and_launches_apps_via_the_icon_channel() {
     let r1 = fl_row_rect(c, 1).unwrap();
     assert_eq!(s.hit(r0.x + 4, r0.y + 6), Some((fidx, HitRegion::FileRow)));
     assert_eq!(s.files_row_at(r1.x + 4, r1.y + 6), Some(1));
-    // Press on the app row: the spawn intent rides the icon channel (icon 0).
+    // Press on the app row: the spawn intent rides the name channel (E9
+    // sprint 4) with the row's basename — an icon index can't name it.
     s.press(r0.x + 4, r0.y + 6);
-    assert_eq!(s.pending_spawn, 0);
+    let sn = s.take_spawn_name().expect("name spawn intent");
+    assert_eq!(sn.bytes(), b"hello");
     // Press on the non-app row: inert.
-    s.pending_spawn = NO_ICON;
     s.press(r1.x + 4, r1.y + 6);
-    assert_eq!(s.pending_spawn, NO_ICON);
+    assert!(s.take_spawn_name().is_none());
+}
+
+#[test]
+fn files_view_browses_folders_via_dir_rows_and_up() {
+    let rec = |name: &[u8], is_app: bool| wm_core::FileRec {
+        name: {
+            let mut n = [0u8; 32];
+            n[..name.len()].copy_from_slice(name);
+            n
+        },
+        name_len: name.len() as u8,
+        size: 7,
+        is_app,
+    };
+    let recs = [
+        rec(b"hello.wasm", true),
+        rec(b"apps/hello.wasm", true),
+        rec(b"apps/fib.wasm", true),
+        rec(b"desktop.list", false),
+    ];
+    // Root view: the `apps/` prefix collapses into one dir row, deduped, and
+    // dirs sort above files so the cap never hides them below root files.
+    let mut f = FilesView::new();
+    f.fill(&recs);
+    assert_eq!(f.n_rows, 3);
+    assert!(f.rows[0].is_dir && f.rows[0].name() == b"apps");
+    assert_eq!(f.rows[1].name(), b"hello.wasm");
+    assert_eq!(f.rows[2].name(), b"desktop.list");
+    // Enter `apps`: `..` leads, foreign records drop out, dirs vanish.
+    let (full, n) = join_path(f.cwd(), b"apps");
+    f.set_cwd(&full[..n]);
+    f.fill(&recs);
+    assert_eq!(f.cwd(), b"apps");
+    assert_eq!(f.n_rows, 3);
+    assert_eq!(f.rows[0].name(), b"..");
+    assert_eq!(f.rows[1].name(), b"hello.wasm");
+    assert_eq!(f.rows[2].name(), b"fib.wasm");
+    // Up: back to the root, dir row returns.
+    f.go_up();
+    f.fill(&recs);
+    assert_eq!(f.cwd(), b"");
+    assert_eq!(f.n_rows, 3);
+}
+
+#[test]
+fn files_row_clicks_navigate_and_spawn_by_path() {
+    let mut s = WmState::new(1280, 720);
+    let fidx = s.open_files().unwrap();
+    let c = s.files_content().unwrap();
+    // Root view with one dir row and one app row (path-qualified under apps).
+    let rec = |name: &[u8], is_app: bool| wm_core::FileRec {
+        name: {
+            let mut n = [0u8; 32];
+            n[..name.len()].copy_from_slice(name);
+            n
+        },
+        name_len: name.len() as u8,
+        size: 7,
+        is_app,
+    };
+    let mut f = FilesView::new();
+    f.fill(&[rec(b"apps/hello.wasm", true)]);
+    s.files = f;
+    let rdir = fl_row_rect(c, 0).unwrap();
+    // Dir row: enter, refresh intent fires, no spawn.
+    s.press(rdir.x + 4, rdir.y + 6);
+    assert_eq!(s.files.cwd(), b"apps");
+    assert!(s.files_refresh);
+    assert!(s.take_spawn_name().is_none());
+    // Inside `apps`, row 0 is `..` and the app row spawns by path name.
+    let rapp = fl_row_rect(c, 1).unwrap();
+    let mut f2 = FilesView::new();
+    f2.set_cwd(b"apps");
+    f2.fill(&[rec(b"apps/hello.wasm", true)]);
+    s.files = f2;
+    s.press(rapp.x + 4, rapp.y + 6);
+    let sn = s.take_spawn_name().expect("path-qualified spawn name");
+    assert_eq!(sn.bytes(), b"apps/hello");
+    // `..` returns to the root and re-fires the refresh.
+    let rup = fl_row_rect(c, 0).unwrap();
+    let mut f3 = FilesView::new();
+    f3.set_cwd(b"apps");
+    f3.fill(&[rec(b"apps/hello.wasm", true)]);
+    s.files = f3;
+    s.files_refresh = false;
+    s.press(rup.x + 4, rup.y + 6);
+    assert_eq!(s.files.cwd(), b"");
+    assert!(s.files_refresh);
+    let _ = fidx;
 }
 
 #[test]

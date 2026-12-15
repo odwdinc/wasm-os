@@ -1482,6 +1482,8 @@ pub const FL_NAME_MAX: usize = 24;
 pub const FL_SIZE_PAD: i32 = 4;
 
 /// One file-manager row (E6 6.3): a FAT root entry as `fs_list` reports it.
+/// E9 sprint 4: names are relative to [`FilesView::cwd`], and a row can be a
+/// derived directory instead of a disk entry.
 #[derive(Clone, Copy)]
 pub struct FileRow {
     pub name: [u8; 32],
@@ -1489,6 +1491,9 @@ pub struct FileRow {
     pub size: u32,
     /// `fs_list` flags bit1 — a `.wasm` app, i.e. launchable by a row click.
     pub is_app: bool,
+    /// A derived directory row (the first `/` component of a path-qualified
+    /// name); `fs_list` reports no dirs, so entering one is the only way in.
+    pub is_dir: bool,
 }
 
 impl FileRow {
@@ -1499,11 +1504,47 @@ impl FileRow {
 
 /// The file-manager list (E6 6.3).  Filled by `lib.rs` from `fs_list` when the
 /// window opens (the `files_refresh` intent) — between opens the disk only
-/// changes as far as the shell is concerned.
+/// changes as far as the shell is concerned.  E9 sprint 4: it browses one
+/// directory at a time ([`Self::cwd`]); a row click on a dir row or `..`
+/// rewrites the cwd and re-fires the refresh intent.
 #[derive(Clone, Copy)]
 pub struct FilesView {
     pub rows: [FileRow; FL_MAX_ROWS],
     pub n_rows: u32,
+    /// The directory being browsed (empty = the FAT root).  Row names are
+    /// relative to it; a click re-joins them back into path-qualified names
+    /// with [`join_path`].
+    pub cwd: [u8; FL_PATH_MAX],
+    pub cwd_len: u8,
+}
+
+/// Path-length cap for [`FilesView::cwd`] (FAT 8.3 plus subdirs stays far
+/// below; a longer path is truncated, never split).
+pub const FL_PATH_MAX: usize = 32;
+
+/// One `fs_list` record as [`FilesView::fill`] consumes it (E9 sprint 4): the
+/// path-qualified name plus the two bits `lib.rs` decodes from the raw bytes.
+#[derive(Clone, Copy)]
+pub struct FileRec {
+    pub name: [u8; 32],
+    pub name_len: u8,
+    pub size: u32,
+    pub is_app: bool,
+}
+
+/// A taken name-keyed spawn intent (E9 sprint 4) — an owned copy of the name
+/// bytes so the caller can hand them to `task_spawn` and to
+/// [`WmState::complete_spawn_name`] without borrowing the state.
+#[derive(Clone, Copy)]
+pub struct SpawnName {
+    pub buf: [u8; 32],
+    pub len: u8,
+}
+
+impl SpawnName {
+    pub fn bytes(&self) -> &[u8] {
+        &self.buf[..self.len as usize]
+    }
 }
 
 impl FilesView {
@@ -1515,11 +1556,143 @@ impl FilesView {
                     name_len: 0,
                     size: 0,
                     is_app: false,
+                    is_dir: false,
                 };
                 FL_MAX_ROWS
             ],
             n_rows: 0,
+            cwd: [0; FL_PATH_MAX],
+            cwd_len: 0,
         }
+    }
+
+    pub fn cwd(&self) -> &[u8] {
+        &self.cwd[..self.cwd_len as usize]
+    }
+
+    pub fn set_cwd(&mut self, path: &[u8]) {
+        let n = path.len().min(FL_PATH_MAX);
+        self.cwd = [0; FL_PATH_MAX];
+        self.cwd[..n].copy_from_slice(&path[..n]);
+        self.cwd_len = n as u8;
+    }
+
+    /// E9 sprint 4: return to the parent directory (no-op at the root).  The
+    /// path is copied locally first — passing a borrowed slice of `self.cwd`
+    /// into `set_cwd` would borrow `self` twice.
+    pub fn go_up(&mut self) {
+        let cl = self.cwd_len as usize;
+        let mut cur = [0u8; FL_PATH_MAX];
+        cur[..cl].copy_from_slice(&self.cwd[..cl]);
+        let up = parent_path(&cur[..cl]);
+        self.set_cwd(up);
+    }
+
+    /// E9 sprint 4 (pure): rebuild the rows for the current cwd from `fs_list`
+    /// records.  A record whose name starts with the cwd contributes the rest
+    /// as a row; the first `/` component of the rest becomes a deduped dir row;
+    /// a non-empty cwd gets a leading `..` row.  Names stay relative, so the
+    /// renderer needs no prefix stripping and the cwd is the only state that
+    /// moves.
+    pub fn fill(&mut self, recs: &[FileRec]) {
+        // Local copy: the row assignments below would conflict with a borrow of
+        // `self.cwd` kept alive by a slice.
+        let cl = self.cwd_len as usize;
+        let mut cwd_buf = [0u8; FL_PATH_MAX];
+        cwd_buf[..cl].copy_from_slice(&self.cwd[..cl]);
+        let cwd = &cwd_buf[..cl];
+        let mut n = 0usize;
+        if !cwd.is_empty() {
+            self.rows[n] = FileRow {
+                name: {
+                    let mut d = [0u8; 32];
+                    d[..2].copy_from_slice(b"..");
+                    d
+                },
+                name_len: 2,
+                size: 0,
+                is_app: false,
+                is_dir: false,
+            };
+            n += 1;
+        }
+        // Two passes, dirs first: the row list is capped and a dir discovered
+        // after a dozen root files would otherwise sit below the fold with no
+        // scroll to reach it.  Dirs keep first-seen order; files keep record
+        // order.
+        for rec in recs {
+            if n >= FL_MAX_ROWS {
+                break;
+            }
+            let name = &rec.name[..rec.name_len as usize];
+            let Some(rest) = name.strip_prefix(cwd) else { continue };
+            let rest = rest.strip_prefix(b"/").unwrap_or(rest);
+            let Some(p) = rest.iter().position(|&b| b == b'/') else { continue };
+            let dir = &rest[..p];
+            let dup = self.rows[..n].iter().any(|r| r.is_dir && r.name() == dir);
+            if !dup {
+                let l = dir.len().min(32);
+                let mut dn = [0u8; 32];
+                dn[..l].copy_from_slice(&dir[..l]);
+                self.rows[n] = FileRow {
+                    name: dn,
+                    name_len: l as u8,
+                    size: 0,
+                    is_app: false,
+                    is_dir: true,
+                };
+                n += 1;
+            }
+        }
+        for rec in recs {
+            if n >= FL_MAX_ROWS {
+                break;
+            }
+            let name = &rec.name[..rec.name_len as usize];
+            let Some(rest) = name.strip_prefix(cwd) else { continue };
+            let rest = rest.strip_prefix(b"/").unwrap_or(rest);
+            if rest.is_empty() || rest.contains(&b'/') {
+                continue;
+            }
+            let l = rest.len().min(32);
+            let mut fn_ = [0u8; 32];
+            fn_[..l].copy_from_slice(&rest[..l]);
+            self.rows[n] = FileRow {
+                name: fn_,
+                name_len: l as u8,
+                size: rec.size,
+                is_app: rec.is_app,
+                is_dir: false,
+            };
+            n += 1;
+        }
+        self.n_rows = n as u32;
+    }
+}
+
+/// E9 sprint 4: `cwd` + "/" + `name` (an empty cwd yields just `name`) — the
+/// join that turns a relative row back into the path-qualified name the host
+/// fns want.  Returns the bytes and their length.
+pub fn join_path(cwd: &[u8], name: &[u8]) -> ([u8; 64], usize) {
+    let mut out = [0u8; 64];
+    let mut l = 0;
+    if !cwd.is_empty() {
+        let n = cwd.len().min(63);
+        out[..n].copy_from_slice(&cwd[..n]);
+        l = n;
+        out[l] = b'/';
+        l += 1;
+    }
+    let n = name.len().min(64 - l);
+    out[l..l + n].copy_from_slice(&name[..n]);
+    (out, l + n)
+}
+
+/// The parent directory of `cwd`, or empty for a one-component path.
+pub fn parent_path(cwd: &[u8]) -> &[u8] {
+    match cwd.iter().rposition(|&b| b == b'/') {
+        Some(p) => &cwd[..p],
+        None => &[],
     }
 }
 
@@ -2199,6 +2372,11 @@ pub struct WmState {
     /// Icon index of a recorded spawn intent (executed by `lib.rs` via
     /// `task_spawn`), or [`NO_ICON`].
     pub pending_spawn: u32,
+    /// E9 sprint 4: name-keyed spawn intent (Files-window rows, where an icon
+    /// index names nothing) — path-qualified, `.wasm` already stripped; zero
+    /// length = none.  `lib.rs` checks it before [`Self::pending_spawn`].
+    pub pending_spawn_name: [u8; 32],
+    pub pending_name_len: u8,
     /// Pool handle of a recorded kill intent (executed by `lib.rs` via
     /// `task_kill`), or [`NO_ICON`] (reused as the "none" sentinel).
     pub pending_kill: u32,
@@ -2272,6 +2450,8 @@ impl WmState {
             icon_count: 0,
             pressed_icon: NO_ICON,
             pending_spawn: NO_ICON,
+            pending_spawn_name: [0; 32],
+            pending_name_len: 0,
             pending_kill: NO_ICON,
             console: [ConsoleView::new(); MAX_WINDOWS],
             gui: [GuiView::new(); MAX_WINDOWS],
@@ -3116,6 +3296,29 @@ impl WmState {
         }
     }
 
+    /// Record a name-keyed spawn intent (E9 sprint 4, Files-window rows).
+    pub fn set_spawn_name(&mut self, name: &[u8]) {
+        let n = name.len().min(32);
+        self.pending_spawn_name = [0; 32];
+        self.pending_spawn_name[..n].copy_from_slice(&name[..n]);
+        self.pending_name_len = n as u8;
+    }
+
+    /// Take the pending name-keyed spawn intent, clearing it (E9 sprint 4).
+    /// `lib.rs` checks it before the icon intent.
+    pub fn take_spawn_name(&mut self) -> Option<SpawnName> {
+        if self.pending_name_len == 0 {
+            return None;
+        }
+        let sn = SpawnName {
+            buf: self.pending_spawn_name,
+            len: self.pending_name_len,
+        };
+        self.pending_spawn_name = [0; 32];
+        self.pending_name_len = 0;
+        Some(sn)
+    }
+
     /// Take the pending kill intent (pool handle), clearing it.  `lib.rs`
     /// executes it via `task_kill`.
     pub fn take_kill(&mut self) -> Option<u32> {
@@ -3133,12 +3336,30 @@ impl WmState {
     /// the pressed-icon highlight.  Pure — `lib.rs` has already called
     /// `task_spawn` and passes its result.
     pub fn complete_spawn(&mut self, icon: usize, result: i32) {
+        let mut nb = [0u8; 32];
+        let nlen = match self.icons.get(icon).and_then(|o| o.as_ref()) {
+            Some(ic) => {
+                let n = ic.name().len().min(32);
+                nb[..n].copy_from_slice(&ic.name()[..n]);
+                n
+            }
+            None => {
+                self.set_pressed_icon(NO_ICON);
+                return;
+            }
+        };
+        self.finish_spawn(&nb[..nlen], result);
+    }
+
+    /// E9 sprint 4: the name-keyed half of [`Self::complete_spawn`] — the same
+    /// window cascade, the name from the spawn intent instead of an icon slot.
+    pub fn complete_spawn_name(&mut self, name: &[u8], result: i32) {
+        self.finish_spawn(name, result);
+    }
+
+    fn finish_spawn(&mut self, name: &[u8], result: i32) {
         self.set_pressed_icon(NO_ICON);
         if result >= 0 {
-            let name = match self.icons.get(icon).and_then(|o| o.as_ref()) {
-                Some(ic) => ic.name(),
-                None => return,
-            };
             // Cascade to the right of the icon grid so the desktop stays visible.
             let n = self.window_count() as u32;
             let x = ICON_GRID_X + ICON_COLS * ICON_CELL_W + 24 + n as i32 * 28;
@@ -3524,22 +3745,27 @@ impl WmState {
                 }
             }
             HitRegion::TmRefresh => self.tm_refresh(),
-            // E6 (6.3): a row click launches the row's app through the same
-            // icon-spawn intent channel — every `.wasm` app has an icon, so the
-            // icon index names it and `lib.rs`'s `task_spawn` path is reused
-            // whole (cascade window, bind, focus).  Non-app rows (dirs, data)
-            // are inert; an app without an icon (unreachable in practice) is
-            // too, via the NO_ICON sentinel.
+            // E6 (6.3) row clicks, E9 sprint 4 folder navigation: `..` goes up,
+            // a derived dir row enters it (cwd + refresh intent), and an app row
+            // records the *name-keyed* spawn intent — the icon index can't name
+            // a path-qualified row anymore, since icons are manifest-limited.
+            // Data rows stay inert.
             HitRegion::FileRow => {
                 if let Some(i) = self.files_row_at(x, y) {
                     let row = self.files.rows[i as usize];
-                    if row.is_app {
-                        let base = row.name().strip_suffix(b".wasm").unwrap_or(row.name());
-                        self.pending_spawn = self
-                            .icons
-                            .iter()
-                            .position(|o| o.as_ref().map_or(false, |ic| ic.name() == base))
-                            .map_or(NO_ICON, |p| p as u32);
+                    let nm = row.name();
+                    if nm == b".." {
+                        self.files.go_up();
+                        self.files_refresh = true;
+                    } else if row.is_dir {
+                        let (full, n) = join_path(self.files.cwd(), nm);
+                        self.files.set_cwd(&full[..n]);
+                        self.files_refresh = true;
+                    } else if row.is_app {
+                        let (full, n) = join_path(self.files.cwd(), nm);
+                        let full = &full[..n];
+                        let base = full.strip_suffix(b".wasm").unwrap_or(full);
+                        self.set_spawn_name(base);
                     }
                 }
             }

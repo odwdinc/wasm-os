@@ -124,3 +124,32 @@ Verified: host suite `wm_core` 108/108; `SELFTEST PASS` + `DE_SELFTEST PASS`
 at 111/111 functions; live under KVM — desktop shows exactly term/nes/gb/doom/
 taskmgr, term-icon click spawns a working terminal window, typed `help` echoes
 once, Apple ▸ Terminal spawns a second term window raised and focused.
+
+## Sprint 4 — Files-window folder navigation + the name-keyed spawn channel
+
+**The file manager browses.**  `FilesView` gained `cwd` (empty = FAT root) and
+a pure `fill(&[FileRec])`: a record whose name starts with the cwd contributes
+the rest as a row; the first `/` component of the rest becomes a deduped **dir
+row**; a non-empty cwd gets a leading `..` row.  Row names stay relative, so the
+renderer needed no change and the cwd is the only state that moves.  Two passes,
+**dirs first**: the row list caps at 24 and a dir discovered after a dozen root
+files would sit below the fold with no scroll to reach it (found live — the
+first build listed root files only, `apps` below the cap).
+
+**Row clicks navigate; app rows spawn by name.**  `..` → `go_up`, a dir row →
+`set_cwd` + the `files_refresh` intent, an app row → the new **name-keyed spawn
+intent** (`pending_spawn_name`, `take_spawn_name`, `complete_spawn_name`).  The
+icon-index channel can't name a path-qualified row anymore — icons are
+manifest-limited since Sprint 3 — so this closes the hole Sprint 3 opened for
+the Files window (a row for an unregistered app would have found no icon and
+done nothing).  `lib.rs` checks the name intent before the icon one; both funnel
+into the same `finish_spawn` window cascade.  `join_path`/`parent_path` are pure
+helpers; the borrow checker's two traps (a `cwd` slice alive across row
+assignments; a borrowed slice passed into `set_cwd`) are why `fill` copies the
+cwd locally and `go_up` exists.
+
+Verified: host suite `wm_core` **110/110** (three new tests: dir derivation +
+dedupe, cwd filtering + `..` row, click navigation + path-qualified spawn name);
+WM compiles **124/124**; live under KVM — Files ▸ root view shows `apps` first,
+clicking it lists `..`/hello/fib, `..` returns, an app-row click spawns the task
+and opens its bound console window with the exit banner.
