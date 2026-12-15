@@ -139,6 +139,7 @@
     (local $ev i64)
     (local $kind i32)
     (local $a i32)
+    (local $b i32)
     (local $len i32)
     (call $print (i32.const 4096) (i32.const 31))   ;; banner
     (call $prompt)
@@ -155,10 +156,15 @@
         (i32.and
           (i32.wrap_i64 (i64.shr_u (local.get $ev) (i64.const 16)))
           (i32.const 0xFFFF)))
+      (local.set $b
+        (i32.and (i32.wrap_i64 (local.get $ev)) (i32.const 0xFFFF)))
 
       ;; kind 1 = key; mouse events (2/3) are ignored — a terminal has no
-      ;; pointer.
-      (if (i32.eq (local.get $kind) (i32.const 1))
+      ;; pointer.  Key *releases* (bit 15 of the modifiers word) are ignored
+      ;; too: the kernel queues release edges to the focused task so held
+      ;; bindings can see them, and a terminal must not echo them as presses.
+      (if (i32.and (i32.eq (local.get $kind) (i32.const 1))
+                   (i32.eqz (i32.and (local.get $b) (i32.const 0x8000))))
         (then
           (if (i32.and (i32.ge_u (local.get $a) (i32.const 32))
                        (i32.le_u (local.get $a) (i32.const 126)))

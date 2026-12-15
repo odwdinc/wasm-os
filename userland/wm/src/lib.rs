@@ -46,6 +46,9 @@ extern "C" {
     fn print_int(x: i32);
     // DE epic (Sprint 1): disk enumeration + task lifecycle from a task.
     fn fs_list(dst: i32, cap: i32) -> i32;
+    // E9: read a file (the desktop registration manifest) — bytes read, -1
+    // on a bad name or a missing file.
+    fn fs_read(name_ptr: i32, name_len: i32, buf_ptr: i32, cap: i32) -> i32;
     fn task_self() -> i32;
     fn task_spawn(name_ptr: i32, name_len: i32, args_ptr: i32, argc: i32, flags: i32) -> i32;
     fn task_kill(handle: i32) -> i32;
@@ -631,38 +634,50 @@ fn paint_all(s: &WmState) {
 
 // ── Desktop icon discovery (DE epic, Sprint 1) ─────────────────────────────────
 
-/// Enumerate the FAT root and add an icon per `.wasm` app (excluding the WM
-/// itself).  `fs_list` records are 40 bytes: `name[32]` (NUL-padded), `size`
-/// u32, `flags` u32 (bit1 = `.wasm`).  The icon stores the basename without
-/// `.wasm` — `task_spawn` re-appends it.
+/// Rebuild the icon grid from the **registration manifest** (E9 desktop
+/// cleanup): `desktop.list` in the FAT root holds one app basename per line
+/// (`#` comments allowed), and an app gets an icon only if it is listed *and*
+/// its `<name>.wasm` exists on disk (validated against the `fs_list` records —
+/// 40 bytes: `name[32]` NUL-padded, `size` u32, `flags` u32).  No manifest (or
+/// no disk) → no app icons; the task-manager system icon remains.  The icon
+/// stores the basename without `.wasm` — `task_spawn` re-appends it.
 fn discover_icons(s: &mut WmState) {
     const REC: usize = 40;
-    const MAX: usize = 64; // the FAT root holds ~18 apps; ample headroom
+    const MAX: usize = 64; // the FAT root holds ~50 entries; ample headroom
     let mut buf = [0u8; MAX * REC];
     let n = unsafe { fs_list(buf.as_mut_ptr() as i32, MAX as i32) };
-    if n <= 0 {
-        return;
-    }
-    let n = (n as usize).min(MAX);
-    const WM: &[u8] = b"wm";
-    for i in 0..n {
-        let rec = &buf[i * REC..(i + 1) * REC];
-        let flags = u32::from_le_bytes([rec[36], rec[37], rec[38], rec[39]]);
-        if flags & 2 == 0 {
-            continue; // not a .wasm file
-        }
-        let name = &rec[..32];
-        let name_len = name.iter().position(|&b| b == 0).unwrap_or(32);
-        let full = &name[..name_len];
-        // Strip the extension; skip the WM itself and anything degenerate.
-        let base = match full.strip_suffix(b".wasm") {
-            Some(b) if !b.is_empty() => b,
-            _ => continue,
-        };
-        if base == WM {
+    let mut names: [&[u8]; wm_core::MANIFEST_MAX] = [&[]; wm_core::MANIFEST_MAX];
+    let mut mbuf = [0u8; 512];
+    let mn = if n > 0 {
+        unsafe { fs_read(b"desktop.list".as_ptr() as i32, 12, mbuf.as_mut_ptr() as i32, 512) }
+    } else {
+        0
+    };
+    let count = if mn > 0 {
+        wm_core::parse_manifest(&mbuf[..mn as usize], &mut names)
+    } else {
+        0
+    };
+    for &base in names[..count].iter() {
+        if base.is_empty() || base == b"wm" {
             continue;
         }
-        s.add_icon(base);
+        // Validate: `<base>.wasm` must be a record on disk.
+        let wl = base.len() + 5;
+        if wl > 32 {
+            continue; // would not fit a record name anyway
+        }
+        let mut want = [0u8; 32];
+        want[..base.len()].copy_from_slice(base);
+        want[base.len()..wl].copy_from_slice(b".wasm");
+        let found = (0..n as usize).any(|i| {
+            let rec = &buf[i * REC..(i + 1) * REC];
+            let nl = rec[..32].iter().position(|&b| b == 0).unwrap_or(32);
+            nl == wl && rec[..wl] == want[..wl]
+        });
+        if found {
+            s.add_icon(base);
+        }
     }
     // DE epic (Sprint 5): the task manager's own icon, after the apps.  It is
     // WM-owned — clicking it opens the manager instead of spawning anything,

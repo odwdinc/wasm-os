@@ -37,9 +37,11 @@ fi
 # E9: folder-support fixtures — packed under a subdirectory on disk with the
 # `DEST=SRC` syntax pack-fs.sh understands.  Copies of the root fixtures: the
 # root names stay put (shell paths, docs and tests all reference them).
+# `desktop.list` (E9 icon registration) packs to the root as a bare argument.
 EXTRA_FS_FILES=(
     "apps/hello.wasm=userland/hello/hello.wasm"
     "apps/fib.wasm=userland/fib/fib.wasm"
+    "desktop.list"
 )
 
 ALL_FS_FILES=("${WASM_FILES[@]}" "${DATA_FILES[@]}")

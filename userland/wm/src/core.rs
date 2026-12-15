@@ -170,6 +170,10 @@ pub enum MenuAction {
     TaskManager,
     /// Apple ▸ System Settings — opens (or raises) the settings window (E6).
     Settings,
+    /// Apple ▸ Terminal (E9) — launches the `term` app through the
+    /// icon-spawn channel (the icon exists iff `desktop.list` registered it
+    /// and `term.wasm` is on disk); without the icon, a loud error alert.
+    Terminal,
     /// Apple ▸ Shut Down — confirm alert, then `sys.shutdown` (E6).
     Shutdown,
     /// Apple ▸ Restart — confirm alert, then `sys.reboot` (E6).
@@ -293,6 +297,7 @@ pub fn menu_items(menu: u32) -> &'static [MenuItem] {
             MenuItem { action: MenuAction::About, label: b"About This WM", enabled: true },
             MenuItem { action: MenuAction::TaskManager, label: b"Task Manager", enabled: true },
             MenuItem { action: MenuAction::Settings, label: b"System Settings", enabled: true },
+            MenuItem { action: MenuAction::Terminal, label: b"Terminal", enabled: true },
             MenuItem { action: MenuAction::Shutdown, label: b"Shut Down", enabled: true },
             MenuItem { action: MenuAction::Restart, label: b"Restart", enabled: true },
         ],
@@ -366,6 +371,38 @@ pub const ICON_GRID_Y: i32 = MENUBAR_H + 12;
 pub const ICON_COLS: i32 = 6;
 /// Sentinel: "no icon" (pressed / pending-spawn / pending-kill index).
 pub const NO_ICON: u32 = u32::MAX;
+
+/// E9 desktop registration: the manifest (`desktop.list`, FAT root) holds one
+/// app basename per line; only listed apps get desktop icons.  Pure parse so
+/// the host tests cover it — `lib.rs` feeds it the `fs_read` bytes.
+pub const MANIFEST_MAX: usize = 16;
+
+/// Parse a `desktop.list` buffer: each line trimmed of spaces/`\r`, empty
+/// lines and `#` comments skipped.  Names are slices of `buf`; fills up to
+/// `out.len()` slots and returns how many.
+pub fn parse_manifest<'a>(buf: &'a [u8], out: &mut [&'a [u8]; MANIFEST_MAX]) -> usize {
+    let mut n = 0;
+    let mut off = 0;
+    while off < buf.len() && n < MANIFEST_MAX {
+        let mut end = off;
+        while end < buf.len() && buf[end] != b'\n' {
+            end += 1;
+        }
+        let mut line = &buf[off..end];
+        while matches!(line.last(), Some(&b'\r') | Some(&b' ')) {
+            line = &line[..line.len() - 1];
+        }
+        while line.first() == Some(&b' ') {
+            line = &line[1..];
+        }
+        if !line.is_empty() && line[0] != b'#' {
+            out[n] = line;
+            n += 1;
+        }
+        off = end + 1;
+    }
+    n
+}
 
 /// Tile background palette — fixed, deterministic, dark/saturated so a white
 /// monogram reads on every swatch.  Indexed by [`name_hash`] of the app name.
@@ -3304,6 +3341,18 @@ impl WmState {
             MenuAction::Settings => {
                 self.open_settings();
             }
+            // E9: the terminal launches through the icon-spawn channel — the
+            // icon exists iff `desktop.list` registered `term` and `term.wasm`
+            // is on disk; `lib.rs`'s existing spawn path does the rest.  No
+            // icon → fail loud, never a silent no-op.
+            MenuAction::Terminal => match self
+                .icons
+                .iter()
+                .position(|o| o.as_ref().map_or(false, |ic| ic.name() == b"term"))
+            {
+                Some(i) => self.pending_spawn = i as u32,
+                None => self.open_alert(AlertKind::Error),
+            },
             MenuAction::Shutdown => self.open_alert(AlertKind::ConfirmShutdown),
             MenuAction::Restart => self.open_alert(AlertKind::ConfirmRestart),
             // The rescan is host I/O (`fs_list`), so only the intent is pure.

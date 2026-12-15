@@ -82,3 +82,45 @@ Ctrl (evdev 29) held + `c` (46) tapped — **right** Ctrl (evdev 97) leaks the
 `c` to the shell as plain text on the current kernel (the E0-prefixed scancode
 never reaches `keyboard::feed` as the bare `0x1D` that sets the CTRL flag).
 The saved memory note claiming 97 works is stale; corrected.
+
+## Sprint 3 — icon registration + the Apple-menu Terminal entry
+
+**The desktop manifest is `desktop.list` on the FAT root.**  One app basename
+per line (`#` comments, blank lines skipped); an app shows a desktop icon only
+if it is listed **and** `<name>.wasm` exists on disk (the WM validates each
+listed name against the `fs_list` records, so a listed-but-missing app is
+skipped, not fatal).  No manifest → no app icons; the task-manager system icon
+is always present.  This is the "registration" mechanism: icons must exist
+before an app runs, so registration lives on disk, not in app code.  Packed to
+the root by `tools/build-image.sh` (`EXTRA_FS_FILES`).
+
+**Pure parser, host-tested.**  `wm_core::parse_manifest(buf, out) -> usize`
+(`userland/wm/src/core.rs`, `MANIFEST_MAX = 16`) trims trailing `\r`/spaces and
+leading spaces, skips empty and `#` lines; `lib.rs::discover_icons` reads the
+file with `fs_read` into a 512 B buffer, parses, and for each name builds
+`base + ".wasm"` (≤ 32 B) and scans the `fs_list` records for a
+NUL-terminated match before `add_icon`.  Host test:
+`manifest_parse_skips_comments_blanks_and_crlf`.
+
+**Apple ▸ Terminal reuses the icon-spawn channel.**  New
+`MenuAction::Terminal` at Apple-menu row 3; `fire()` looks up the `term` icon
+index and sets `pending_spawn` — the same channel an icon click uses, so the
+spawn/complete cascade (capture, window, bind, focus) is shared code, not a
+copy.  With no `term` icon on the desktop it raises the error alert instead of
+silently doing nothing.  Host test:
+`apple_menu_terminal_uses_the_icon_channel` (with icon → `take_spawn()`
+Some(0); without → None + `AlertKind::Error`).  Apple-menu row tests updated
+for six items (About, Task Manager, System Settings, Terminal, Shut Down,
+Restart).
+
+**term release-edge fix (found live).**  The kernel queues key *release*
+edges to the focused task (E2, so held bindings see them) with `KEY_RELEASE`
+(0x8000) in the modifiers word; `term` decoded only kind/a and echoed **both**
+edges, so every typed character doubled (`hheellff` for `help`+Enter).  The
+kind-1 handler now also requires bit 15 of `b` clear.  Verified live: `help`
+echoes once and the command list renders.
+
+Verified: host suite `wm_core` 108/108; `SELFTEST PASS` + `DE_SELFTEST PASS`
+at 111/111 functions; live under KVM — desktop shows exactly term/nes/gb/doom/
+taskmgr, term-icon click spawns a working terminal window, typed `help` echoes
+once, Apple ▸ Terminal spawns a second term window raised and focused.

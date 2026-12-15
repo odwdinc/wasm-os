@@ -1,0 +1,8 @@
+# Desktop registration manifest (E9).  One app name per line (basename
+# without .wasm); an app shows a desktop icon only if it is listed here
+# AND <name>.wasm exists on disk.  The task-manager system icon is always
+# present regardless of this file.
+term
+nes
+gb
+doom

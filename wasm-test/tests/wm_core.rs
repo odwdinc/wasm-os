@@ -611,7 +611,7 @@ fn menu_dropdown_geometry() {
     let e = dropdown_rect(BAR_EDIT);
     assert_eq!(e, Rect::new(112, MENUBAR_H, 5 * 8 + 16, 3 * 16 + 16));
     let a = dropdown_rect(BAR_APPLE);
-    assert_eq!(a, Rect::new(0, MENUBAR_H, 15 * 8 + 16, 5 * 16 + 16)); // E6: 5 items, "System Settings" widest
+    assert_eq!(a, Rect::new(0, MENUBAR_H, 15 * 8 + 16, 6 * 16 + 16)); // E9: 6 items (Terminal added), "System Settings" widest
     assert_eq!(drop_row_rect(BAR_FILE, 0), Some(Rect::new(32, MENUBAR_H + 8, 120, 16)));
     assert_eq!(drop_row_rect(BAR_FILE, 3), Some(Rect::new(32, MENUBAR_H + 8 + 48, 120, 16)));
     assert_eq!(drop_row_rect(BAR_FILE, 4), Some(Rect::new(32, MENUBAR_H + 8 + 64, 120, 16)));
@@ -1662,7 +1662,7 @@ fn apple_menu_opens_the_task_manager() {
     // E6: the task manager moved here from the (deleted) View menu, alongside
     // the settings window and the power rows.
     let items = menu_items(BAR_APPLE);
-    assert_eq!(items.len(), 5);
+    assert_eq!(items.len(), 6);
     assert_eq!(items[1].action, MenuAction::TaskManager);
     let row = drop_row_rect(BAR_APPLE, 1).unwrap();
     s.press(row.x + 4, row.y + 4);
@@ -1677,8 +1677,9 @@ fn apple_menu_settings_and_power_rows() {
     s.press(10, 12);
     let items = menu_items(BAR_APPLE);
     assert_eq!(items[2].action, MenuAction::Settings);
-    assert_eq!(items[3].action, MenuAction::Shutdown);
-    assert_eq!(items[4].action, MenuAction::Restart);
+    assert_eq!(items[3].action, MenuAction::Terminal); // E9
+    assert_eq!(items[4].action, MenuAction::Shutdown);
+    assert_eq!(items[5].action, MenuAction::Restart);
     // Settings opens the WM-owned window (no task behind it).
     let row = drop_row_rect(BAR_APPLE, 2).unwrap();
     s.press(row.x + 4, row.y + 4);
@@ -1688,8 +1689,9 @@ fn apple_menu_settings_and_power_rows() {
     assert_eq!(s.windows[i].unwrap().task, None);
     assert_eq!(s.input_target(), None); // WM-owned: the shell keeps the keys
     // The power rows only *ask* — the alert's OK is what records the intent.
+    // (E9: Terminal took row 3, so Shut Down moved to row 4.)
     s.press(10, 12);
-    let row = drop_row_rect(BAR_APPLE, 3).unwrap();
+    let row = drop_row_rect(BAR_APPLE, 4).unwrap();
     s.press(row.x + 4, row.y + 4);
     assert_eq!(s.alert.map(|a| a.kind), Some(AlertKind::ConfirmShutdown));
     assert_eq!(s.take_power(), None, "the alert is not yet a decision");
@@ -1702,7 +1704,7 @@ fn apple_menu_settings_and_power_rows() {
     assert_eq!(s.take_power(), None);
     // OK records it.
     s.press(10, 12);
-    let row = drop_row_rect(BAR_APPLE, 4).unwrap();
+    let row = drop_row_rect(BAR_APPLE, 5).unwrap();
     s.press(row.x + 4, row.y + 4);
     assert_eq!(s.alert.map(|a| a.kind), Some(AlertKind::ConfirmRestart));
     let a = s.alert.unwrap();
@@ -1710,6 +1712,44 @@ fn apple_menu_settings_and_power_rows() {
     assert!(s.alert.is_none());
     assert_eq!(s.take_power(), Some(PowerAction::Restart));
     assert_eq!(s.take_power(), None, "the intent is taken once");
+}
+
+#[test]
+fn apple_menu_terminal_uses_the_icon_channel() {
+    // E9: Apple ▸ Terminal launches through the icon-spawn channel — with a
+    // `term` icon it records the pending spawn (lib.rs executes task_spawn);
+    // without one it fails loud with an error alert, never a silent no-op.
+    let mut s = WmState::new(1280, 720);
+    assert!(s.add_icon(b"term"));
+    s.press(10, 12);
+    let row = drop_row_rect(BAR_APPLE, 3).unwrap();
+    s.press(row.x + 4, row.y + 4);
+    assert_eq!(s.open_menu, MENU_NONE);
+    assert_eq!(s.take_spawn(), Some(0));
+
+    let mut s2 = WmState::new(1280, 720);
+    s2.press(10, 12);
+    let row = drop_row_rect(BAR_APPLE, 3).unwrap();
+    s2.press(row.x + 4, row.y + 4);
+    assert_eq!(s2.take_spawn(), None);
+    assert_eq!(s2.alert.map(|a| a.kind), Some(AlertKind::Error));
+}
+
+#[test]
+fn manifest_parse_skips_comments_blanks_and_crlf() {
+    // E9: the desktop.list parse — comments, blank lines, CRLF endings and
+    // leading spaces; names are slices of the buffer.
+    let buf = b"# registration\n\nterm\r\n  nes  \ngb\ndoom\n";
+    let mut out: [&[u8]; MANIFEST_MAX] = [&[]; MANIFEST_MAX];
+    let n = parse_manifest(buf, &mut out);
+    assert_eq!(n, 4);
+    assert_eq!(out[0], b"term");
+    assert_eq!(out[1], b"nes");
+    assert_eq!(out[2], b"gb");
+    assert_eq!(out[3], b"doom");
+    // A buffer with no names fills nothing.
+    let mut out2: [&[u8]; MANIFEST_MAX] = [&[]; MANIFEST_MAX];
+    assert_eq!(parse_manifest(b"# only a comment\n\n", &mut out2), 0);
 }
 
 #[test]
