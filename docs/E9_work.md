@@ -53,3 +53,32 @@ missing=-1, spawn h=1); `task-run de_probe.wasm` → **DE_PROBE PASS** unregress
 batched together make de_probe FAIL its console-capture check — the shell's
 foreground `run` competes with the task scheduler and hello's output misses the
 capture window.  Run de_probe alone (it passes).
+## Sprint 2 — the terminal app (`userland/term`)
+
+`term.wat` — a console task on the `kbdtest` model (same `input_next` poll,
+same event packing): banner + `> ` prompt, line buffer (cap 250), printable
+32–126 append+echo, backspace (keycode 8) delete + `\b \b` echo, Enter (13)
+executes.  Three commands:
+
+- `help` — the command list.
+- `ls` — `fs_list`, one path-qualified name per line (E9 folders show as
+  `apps/` prefixes).
+- `run <app>` — `task_spawn(name, no args, no capture)`; prints the pool
+  handle or `run: failed`.  The spawned task runs, but the WM does not open
+  windows for task-spawned tasks (the known E4 gap), so its output goes to
+  serial.
+
+Command match is exact (length + bytes) via a `$eq` helper; `run` takes the
+rest of the line minus leading spaces.  Mouse events (kind 2/3) are ignored —
+a terminal has no pointer.
+
+Verified: 7/7 functions JIT-compiled, banner + prompt render, idle loop stable
+under `task-run`, Ctrl+C kills (`[task 0] killed (Ctrl-C)`).  Full interactive
+verification (typed input through the WM window) lands with Sprint 3, which
+gives it the icon and the Apple-menu entry.
+
+**Ctrl+C injection note:** the MCP rig kills a foreground task with **left**
+Ctrl (evdev 29) held + `c` (46) tapped — **right** Ctrl (evdev 97) leaks the
+`c` to the shell as plain text on the current kernel (the E0-prefixed scancode
+never reaches `keyboard::feed` as the bare `0x1D` that sets the CTRL flag).
+The saved memory note claiming 97 works is stale; corrected.
